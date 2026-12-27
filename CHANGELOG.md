@@ -1,5 +1,17 @@
 # 更新日志 (Changelog)
 
+## [v0.2.11] - 2026-12-27
+
+> 修复 2560×1440 高刷新率（120/144/165/170/185 Hz，如优派 VX2758-2K-PRO）外接 DP 全屏红色（`INTF0` 持续欠载）问题。改动已通过 `baldur_dp_host` 新增高刷双 LM 回归测试与 EDID/AUX 压测，**尚待实机验收**；启动异常时重启即自动回退 Android。
+
+### 修复
+- **高刷 2K 外接 DP 全屏红色 / `INTF0` 持续欠载 (`Sm8750Dp` / `BaldurDpEngine.h`)**：
+  - 根因：此前 `enableDpu13Scanout()` 仅按水平分辨率 `outW > 2560` 决定是否启用双 Layer Mixer（`dual_lm`），导致 `2560×1440 @ 185 Hz`（像素时钟 `734.26 MHz`，以及 `120–170 Hz` 的 `483–680 MHz`）仍以单 LM（`dual=0`）运行；而 SM8850 MDP 核心时钟为 `532 MHz`，单 LM 单拍最多输出 1 像素（`532 MHz < 734.26 MHz`），导致 `INTF0` 每帧必发欠载（`ur=1`）并刷出硬件欠载色 `kIntfUnderflowColor`（纯红 `0xff0000ff`）。
+  - 修复：对照 Linux `dpu_encoder_get_topology`，当 `outW > 2560` **或** `modePixelKhz > mdpClkKhz * 9 / 10`（532 MHz 下约 `478.8 MHz`）时自动启用双 LM（`DMA0/DMA1 -> LM2/LM3 -> MERGE_3D_1 -> INTF0`，单拍 2 像素、吞吐翻倍至 ~1064 MHz）；60–100 Hz 常规模式继续使用单 LM。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.10] - 2026-12-27
 
 > 修复优派 VX2758-2K-PRO 外接 DP 无法出图，集成 `baldur-osk` 控制中心 Liquid Glass「旁路供电」卡片（PR #4），并整合 SwiftBar 轻量监控与免 CLT 刷新率切换（PR #5）及上游社区修复补丁。`Sm8750Dp` 改动已通过离线 EDID 样本正负向单测，`baldur-osk` 控制中心旁路供电卡片已在 `v0.2.9` 实机验证通过；本版完整镜像**尚待实机验收**，启动异常时重启即自动回退 Android。

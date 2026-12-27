@@ -2533,9 +2533,12 @@ class BaldurDpEngine {
   }
 
   // Level 4: DPU 13.0 external DP SST scanout path via CTL1 -> INTF0.
-  //   - Widths <= 2560: single-LM (DMA0 REC0 -> LM2 -> PINGPONG_2 -> INTF0).
-  //   - Widths >  2560 (e.g. 3440x1440 ultrawide or 3840x2160 UHD): dual-LM split
-  //     (DMA0/DMA1 REC0 -> LM2/LM3 -> MERGE_3D_1 -> INTF0), obeying DPU 13.0 max_mixer_width = 2560.
+  //   - Single-LM (DMA0 REC0 -> LM2 -> PINGPONG_2 -> INTF0): widths <= 2560 AND pixel clock within
+  //     single-LM MDP clock capacity (90% of live MDP core clock; e.g. 532 MHz -> 478.8 MHz).
+  //   - Dual-LM split (DMA0/DMA1 REC0 -> LM2/LM3 -> MERGE_3D_1 -> INTF0): widths > 2560 (e.g.
+  //     3440x1440, 3840x2160) OR high-refresh modes exceeding single-LM MDP throughput (e.g.
+  //     2560x1440 @ 120/144/165/170/185 Hz = 483..734 MHz on a 532 MHz MDP clock), avoiding
+  //     continuous INTF0 underrun (solid red screen).
   // Strictly verifies built-in panel CTL0 does NOT claim INTF0, DMA0, or (if dual-LM) DMA1 before any write!
   bool enableDpu13Scanout(const DpExternalTiming &mode, bool wideBus)
   {
@@ -2547,7 +2550,10 @@ class BaldurDpEngine {
 
     const uint32_t outW = mode.horizontal.active;
     const uint32_t outH = mode.vertical.active;
-    const bool dualLm = (outW > kDpuMaxSingleLmWidth) && ((outW & 1u) == 0u);
+    const uint32_t mdpClkKhz = survey_.mdpClkKhz;
+    const uint32_t singleLmMaxKhz = mdpClkKhz ? (mdpClkKhz * 9u / 10u) : 450000u;
+    const uint32_t modePixelKhz = mode.pixelHz / 1000u;
+    const bool dualLm = ((outW > kDpuMaxSingleLmWidth) || (modePixelKhz > singleLmMaxKhz)) && ((outW & 1u) == 0u);
     const uint32_t requiredDmaMask = dualLm ? ((1u << 0) | (1u << 1)) : (1u << 0);
 
     // Panel isolation invariant: CTL0 owns INTF1/INTF2 + VIG0/VIG1; refuse if CTL0 touches INTF0 or our DMA pipes.

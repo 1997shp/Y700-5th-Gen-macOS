@@ -1457,6 +1457,48 @@ void testXiaomiMiMonitorEdidRegression()
   }
 }
 
+void testHighRefreshSingleWidthDualLm()
+{
+  // Regression test for ViewSonic VX2758-2K-PRO solid red screen (INTF0 underrun):
+  // 2560x1440 has width == kDpuMaxSingleLmWidth (2560), so width alone stays single-LM,
+  // but high-refresh pixel clocks (e.g. 160/165/185 Hz = 640..734 MHz) exceed the live
+  // MDP core clock (532 MHz) and MUST engage dual-LM (LM2 + LM3 + MERGE_3D_1 -> 2 ppc),
+  // whereas 2560x1440 @ 60 Hz (241.5 MHz) remains single-LM.
+  const sm8750dp::test::Descriptor qhd60{
+      0x56, 0x5e, 0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 48, 32, 0x35, 0, 0, 0, 0, 0, 0, 0x1e};
+  const sm8750dp::test::Descriptor qhd160{
+      0x00, 0xfa, 0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 48, 32, 0x35, 0, 0, 0, 0, 0, 0, 0x1e};
+
+  {
+    MockBaldurHal hal;
+    hal.sinkEdid = makeEdid(qhd60);
+    BaldurDpEngine<MockBaldurHal> eng(hal);
+    eng.setLevel(EngineLevel::DpuScanout);
+    eng.setTpg(false);
+    eng.setScanoutConfig({0xfde20000u, 2560u, 1440u, 2560u * 4u});
+    eng.survey();
+
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(0, kMuxDp4, 5, true)) == EngineStatus::StreamingDpu);
+    CHECK(eng.activeMode().horizontal.active == 2560u && eng.activeMode().pixelHz == 241500000u);
+    CHECK(eng.dpuActive() && !eng.dualLmActive() && eng.wideBusActive());
+  }
+  {
+    MockBaldurHal hal;
+    hal.sinkEdid = makeEdid(qhd160);
+    BaldurDpEngine<MockBaldurHal> eng(hal);
+    eng.setLevel(EngineLevel::DpuScanout);
+    eng.setTpg(false);
+    eng.setScanoutConfig({0xfde20000u, 2560u, 1440u, 2560u * 4u});
+    eng.survey();
+
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(0, kMuxDp4, 5, true)) == EngineStatus::StreamingDpu);
+    CHECK(eng.activeMode().horizontal.active == 2560u && eng.activeMode().pixelHz == 640000000u);
+    CHECK(eng.dpuActive() && eng.dualLmActive() && eng.wideBusActive());
+    CHECK(hal.mdss[kMerge3d1 + kMerge3dMode] == kMerge3dModeHRowInt);
+    CHECK(eng.lastActiveStream().dma0CurAddr == 0xfde20000u && eng.lastActiveStream().dma1CurAddr == 0xfde20000u);
+  }
+}
+
 }  // namespace
 }  // namespace sm8750dp::baldur
 
@@ -1472,6 +1514,7 @@ int main()
   testQualcommDpTuCalculation();
   testLevel4Dpu13ScanoutAndPanelIsolation();
   testXiaomiMiMonitorEdidRegression();
+  testHighRefreshSingleWidthDualLm();
   std::puts("Sm8850 (baldur) DP host tests: passed");
   return 0;
 }
