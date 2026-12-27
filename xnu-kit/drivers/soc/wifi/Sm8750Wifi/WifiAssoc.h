@@ -619,14 +619,15 @@ inline uint32_t assocBuildReorderQueueSetup(WmiWriter &w, uint8_t *buffer, uint3
 }
 
 // ------------------------------------------------------------------------------------------------------- 705: a peer
-inline uint32_t assocBuildPeerCreate(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, const uint8_t *peer)
+inline uint32_t assocBuildPeerCreateTyped(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId,
+                                          const uint8_t *peer, uint32_t peerType)
 {
   wmiBegin(w, buffer, capacity, kWmiCmdPeerCreate);
   uint8_t *cmd = wmiStruct(w, kWmiTagPeerCreateCmd, 4);
   if (cmd) {
     wmiPut(cmd, 0, vdevId);
     for (unsigned i = 0; i < 6; ++i) cmd[1 * 4 + i] = peer ? peer[i] : 0;
-    wmiPut(cmd, 3, kWmiPeerTypeDefault);
+    wmiPut(cmd, 3, peerType);
   }
   // One multi-link parameter structure, its flags zero: not a multi-link peer. This firmware's own host always sends it, and
   // a firmware that reads the array finds the structure it expects.
@@ -637,6 +638,11 @@ inline uint32_t assocBuildPeerCreate(WmiWriter &w, uint8_t *buffer, uint32_t cap
     wmiPut(array + kWmiTlvHeaderBytes, 0, 0);
   }
   return wmiEnd(w);
+}
+
+inline uint32_t assocBuildPeerCreate(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, const uint8_t *peer)
+{
+  return assocBuildPeerCreateTyped(w, buffer, capacity, vdevId, peer, kWmiPeerTypeDefault);
 }
 
 inline uint32_t assocBuildPeerDelete(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId, const uint8_t *peer)

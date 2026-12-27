@@ -144,7 +144,7 @@ struct Args {
   uint32_t deadlineMs;
   uint32_t l7, l7wait, l7hold, l7tries, l7scans, l7frame, l7step, l7file, l7cands;
   bool nativeBoot, currentJoinReceipt;
-  uint32_t l8, l8status, l8blocks, l8tracems;
+  uint32_t l8, l8status, l8blocks, l8tracems, awdlTx;
   uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
   uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, ps, psIdleMs, bgScanS, phy, apple80211;
   uint32_t rxba, reoPool, kickoutEnds;
@@ -283,6 +283,9 @@ void readArgs()
   if (gArgs.l8blocks >= kDpBlocks) gArgs.l8blocks = kDpBlocks - 1;
   gArgs.l8tracems = bootArg("sm8750-wifi-l8tracems", 5);
   if (gArgs.l8tracems > 2000) gArgs.l8tracems = 5;
+  // sm8750-wifi-awdl-tx=1 (default): AWDL uses beaconless WMI_VDEV_TYPE_AP + TCL Bank 1 RAW hardware data TX;
+  // =0: legacy WMI_VDEV_TYPE_STA + WMI_MGMT_TX_SEND fallback.
+  gArgs.awdlTx = bootArg("sm8750-wifi-awdl-tx", 1);
   // For daily use (after boot 10i): sm8750-wifi-sleepoff=1 powers the radio off at a system sleep, as every level before 8 does
   // (and it stays off until the next boot); by default at level 8 the radio stays on through the sleep (suspend-to-idle: the
   // chip keeps its association by itself, or the rejoin below takes it up again at the wake). sm8750-wifi-rejoin=0: when an
@@ -4868,7 +4871,7 @@ void netRegister()
 // All WMI/HTT/TCL hardware operations stay on Sm8750Wifi's ladder thread. External callers (Sm8750Wifi80211
 // and Sm8750AirLink) enqueue bounded mailbox items under leaf lock gAwdlTxLock and wake gTxQueue.
 // Lock order: gAwdlCallLock (callback serialization) -> {gAwdlTxLock, gTxLock} (disjoint leaf locks).
-constexpr uint32_t kAwdlInboxDataCap = 16;
+constexpr uint32_t kAwdlInboxDataCap = 128;
 
 struct AwdlInbox {
   bool configPending = false;
@@ -4981,6 +4984,26 @@ bool awdlIoSetRxFilter(void *, uint32_t radio, bool awdlRx)
   return n && linkSendHtt(gLink, m, n) == 1;
 }
 
+void awdlIoOnTclTxReady(void *, bool ready, uint32_t vdevId, uint32_t pdevId)
+{
+  if (!gDpPlanned || !gDp.programmed) return;
+  if (ready && (gArgs.l8 & kL8Tx)) dpAwdlTxSetup(gDp, gChipIo, vdevId, pdevId);
+  else dpAwdlTxStop(gDp);
+}
+
+bool awdlIoStageTclTx(void *, const uint8_t *rawFrame, uint32_t len)
+{
+  if (!gDpPlanned || !gDp.programmed || !gDp.awdlTxReady) return false;
+  if (gDp.freeTx == kDpTxBuffers) dpReapTx(gDp, gChipIo);
+  return dpStageAwdlTx(gDp, rawFrame, len);
+}
+
+void awdlIoFlushTclTx(void *)
+{
+  if (!gDpPlanned || !gDp.programmed || !gDp.awdlTxReady) return;
+  dpFlushTx(gDp, gChipIo);
+}
+
 AwdlBridgeIo awdlBridgeIo()
 {
   AwdlBridgeIo io;
@@ -4990,6 +5013,9 @@ AwdlBridgeIo awdlBridgeIo()
   io.onRxAction = awdlIoRxAction;
   io.onRxData = awdlIoRxData;
   io.setRxFilter = awdlIoSetRxFilter;
+  io.onTclTxReady = awdlIoOnTclTxReady;
+  io.stageTclTx = awdlIoStageTclTx;
+  io.flushTclTx = awdlIoFlushTclTx;
   return io;
 }
 
@@ -5052,13 +5078,14 @@ __attribute__((noinline)) void awdlPublishProperty(IOService *owner, uint64_t no
   gAwdlLastPropState = st;
   gAwdlLastPropMs = now;
   const sm8750_wifi_awdl_stats &s = gAwdlBridge->stats;
-  char line[448];
+  char line[512];
   snprintf(line, sizeof line,
-           "state=%u.%u up=%u type=%u freq=%u st=%u peers=%u tsf=%u rx_act=%u tx_act=%u/%u(to=%u,st=%u) rx_data=%u(snap=%u,amsdu=%u) tx_data=%u/%u(ok=%u,er=%u,rt=%u,fw=%u,r=%#x) td=%u rxf=%#x dp=rxd:%u/reo:%u/err:%u/rxe:%u ed=%u/%u/%u(c=%u/%u,p=%u,e=%u,d=%u,l=%u,i13=%#x,fc=%#x) lr=%u/%u reo_rx=%u",
+           "state=%u.%u up=%u type=%u freq=%u st=%u peers=%u tsf=%u rx_act=%u tx_act=%u/%u(to=%u,st=%u) rx_data=%u(snap=%u,amsdu=%u) tx_data=%u/%u(ok=%u,er=%u,rt=%u,fw=%u,r=%#x) tcl=%u(ok=%u,er=%u,fw=%u) td=%u rxf=%#x dp=rxd:%u/reo:%u/err:%u/rxe:%u ed=%u/%u/%u(c=%u/%u,p=%u,e=%u,d=%u,l=%u,i13=%#x,fc=%#x) lr=%u/%u reo_rx=%u",
            st, unsigned(gAwdlBridge->subStep), s.vdev_up, s.vdev_type, s.freq_mhz, s.last_start_status, s.peers_active,
            s.hw_tsf_seen, s.rx_action, s.tx_action_ok, s.tx_action_err, s.tx_action_timeout, s.last_tx_act_status,
            s.rx_data, s.rx_rfc1042_stripped, gAwdlBridge->rxAmsduSubframes, s.tx_data_ok, s.tx_data_drop,
            s.tx_data_tqm_ok, s.tx_data_tqm_err, gAwdlBridge->txDataRetries, s.tx_data_fw_rel, s.last_tx_data_reason,
+           gDp.st.awdlTxFrames, gDp.st.awdlTxAcked, gDp.st.awdlTxNotAcked, gDp.st.awdlTxFwReleased,
            s.teardowns, unsigned(gAwdlBridge->rxFilterMask),
            gDp.st.relBySource[kDpRelSrcRxdma], gDp.st.relBySource[kDpRelSrcReo],
            gHttPlanned ? gHtt.errorsSeen : 0u, gDp.st.rxErrors, gDp.st.errDstDelivered, gDp.st.errDstLinks,
@@ -5087,6 +5114,7 @@ __attribute__((noinline)) void awdlRadioUp(IOService *owner, uint32_t chains)
 {
   if (!gAwdlBridge || !gAwdlInbox || !gAwdlCallLock || !gAwdlTxLock) return;
   gAwdlDmaFailed = false;
+  gAwdlBridge->useTclRawTx = (gArgs.awdlTx != 0);
   gAwdlBridge->setRadioReady(true, chains, kWmiPdevIdSoc);
   IOLockLock(gAwdlCallLock);
   IOLockLock(gAwdlTxLock);
@@ -5189,11 +5217,11 @@ extern "C" int sm8750_wifi_airlink_available(void)
   return avail;
 }
 
-extern "C" int sm8750_wifi_airlink_request_create(const uint8_t mac[6], uint32_t role)
+extern "C" int sm8750_wifi_airlink_request_create(const char *parent, const uint8_t mac[6], uint32_t role)
 {
-  if (!gAirLinkCreateLock || !mac) return ENODEV;
+  if (!gAirLinkCreateLock || !parent || !mac) return ENODEV;
   IOLockLock(gAirLinkCreateLock);
-  const int rc = gAirLinkCreateFn ? gAirLinkCreateFn(gAirLinkCreateCtx, mac, role) : ENODEV;
+  const int rc = gAirLinkCreateFn ? gAirLinkCreateFn(gAirLinkCreateCtx, parent, mac, role) : ENODEV;
   IOLockUnlock(gAirLinkCreateLock);
   return rc;
 }
@@ -6182,7 +6210,9 @@ void waitForTx(bool blocked)
   }
   if (netShouldWait(gTxQueue, blocked)) {
     bool awdlReady = false;
-    if (gAwdlBridge && gAwdlBridge->hasReadyTx()) {
+    if (gAwdlBridge && gAwdlBridge->hasReadyTclTx()) {
+      awdlReady = gDp.awdlTxReady && gDp.freeTx != kDpTxBuffers;
+    } else if (gAwdlBridge && gAwdlBridge->hasReadyTx()) {
       const int32_t cr = (gLink.endpoint > 0 && gLink.endpoint < int(kHtcEndpoints))
                              ? gLink.htc.ep[gLink.endpoint].credits
                              : 0;

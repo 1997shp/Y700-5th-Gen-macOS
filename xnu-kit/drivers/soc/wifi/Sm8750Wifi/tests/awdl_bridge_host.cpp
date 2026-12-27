@@ -1068,6 +1068,134 @@ static void testQueuedFramesWithoutAVdev()
   std::free(mem);
 }
 
+static void testApRawTclBatchedTxAndPeerLifecycle()
+{
+  const uint32_t memBytes = 128 * 1024;
+  uint8_t *mem = static_cast<uint8_t *>(std::malloc(memBytes));
+  assert(mem != nullptr);
+  std::memset(mem, 0, memBytes);
+  Arena arena;
+  arenaInit(arena, mem, 0x97000000ull, memBytes);
+
+  auto *bridge = new WifiAwdlBridge();
+  assert(bridge->initDma(arena));
+  HttRx htt;
+
+  struct TclMock : MockRadio {
+    bool tclReady = false;
+    uint32_t tclReadyVdev = 0;
+    uint32_t flushCount = 0;
+    std::vector<std::vector<uint8_t>> tclFrames;
+
+    static void onTclReady(void *ctx, bool ready, uint32_t vdevId, uint32_t)
+    {
+      auto *m = static_cast<TclMock *>(ctx);
+      m->tclReady = ready;
+      m->tclReadyVdev = vdevId;
+    }
+    static bool stageTcl(void *ctx, const uint8_t *raw, uint32_t len)
+    {
+      auto *m = static_cast<TclMock *>(ctx);
+      if (!m->tclReady) return false;
+      m->tclFrames.emplace_back(raw, raw + len);
+      return true;
+    }
+    static void flushTcl(void *ctx) { ++static_cast<TclMock *>(ctx)->flushCount; }
+  };
+
+  TclMock radio;
+  AwdlBridgeIo io{&radio, MockRadio::sendWmi, MockRadio::onChan, MockRadio::onPeer,
+                  nullptr, nullptr, MockRadio::setRxFilter,
+                  TclMock::onTclReady, TclMock::stageTcl, TclMock::flushTcl};
+
+  uint64_t t = 5000;
+  auto stepAt = [&](uint64_t dt = 1) {
+    t += dt;
+    bridge->step(io, t, t * 1000, &htt);
+  };
+
+  const uint8_t selfMac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee};
+  const uint8_t peerMac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+  bridge->setRadioReady(true, 2, 0);
+  sm8750_wifi_awdl_config cfg{};
+  cfg.enabled = 1;
+  cfg.master_channel = 149;
+  cfg.bw_mhz = 80;
+  macCopy(cfg.self_mac, selfMac);
+  macCopy(cfg.bssid, kAwdlDefaultBssid);
+  bridge->setDesiredConfig(cfg);
+
+  // Bring up VDEV 1 in beaconless WMI_VDEV_TYPE_AP (RAW) mode.
+  for (int i = 0; i < 16 && bridge->state != AwdlState::Running; ++i) {
+    stepAt();
+    if (bridge->state == AwdlState::WaitingBssMap) {
+      // Self peer map uses selfMac in AP mode.
+      pushHttPeer(htt, false, kAwdlVdevId, 10, 10, 1, selfMac);
+    }
+    if (bridge->state == AwdlState::WaitingStartResp) {
+      feedVdevStartResp(*bridge, kAwdlVdevId, kWmiVdevStartOk, t * 1000);
+    }
+  }
+  assert(bridge->state == AwdlState::Running);
+  assert(bridge->activeVdevType == kWmiVdevTypeAp);
+  assert(bridge->tclTxActive && radio.tclReady && radio.tclReadyVdev == kAwdlVdevId);
+
+  // Add unicast peer and step until HW AST peer is Ready (CREATE -> MAP -> ROUTING -> REOQ x2 -> ASSOC -> AUTHORIZE).
+  assert(bridge->enqueuePeerCmd(true, peerMac, 0));
+  for (int i = 0; i < 16 && radio.peerActiveEvents == 0u; ++i) {
+    stepAt();
+    const int idx = bridge->peers.findByVdevMac(kAwdlVdevId, peerMac);
+    if (idx >= 0 && bridge->peers.slots[idx].state == PeerState::Creating) {
+      pushHttPeer(htt, false, kAwdlVdevId, 11, 11, 2, peerMac);
+    }
+  }
+  assert(radio.peerActiveEvents == 1u);
+
+  // Enqueue a burst of 32 full-size unicast frames and verify ALL 32 drain in ONE ladder turn with ONE flush!
+  uint8_t payload[1400];
+  std::memset(payload, 0x5au, sizeof payload);
+  for (int i = 0; i < 32; ++i) assert(bridge->enqueueData(peerMac, 0x86ddu, payload, sizeof payload));
+  assert(bridge->hasReadyTclTx());
+  const size_t wmiBefore = radio.wmiCmds.size();
+  stepAt();
+  assert(bridge->dataCount == 0u);
+  assert(radio.tclFrames.size() == 32u);
+  assert(radio.flushCount == 1u);
+  assert(radio.wmiCmds.size() == wmiBefore);  // Zero WMI commands consumed for data burst!
+  // Verify 802.11 QoS-Data RAW frame format (0x88, 26B hdr + 8B Apple SNAP + 8B AWDL data + 1400B payload = 1442B).
+  const auto &f0 = radio.tclFrames[0];
+  assert(f0.size() == kAwdlRawQosHdrBytes + kAwdlSnapAndDataBytes + sizeof payload);
+  assert(f0[0] == 0x88u && f0[1] == 0x00u);
+  assert(macEquals(f0.data() + 4, peerMac));
+  assert(macEquals(f0.data() + 10, selfMac));
+  assert(macEquals(f0.data() + 16, kAwdlDefaultBssid));
+  assert(f0[26] == 0xaau && f0[27] == 0xaau && f0[34] == 0x03u && f0[35] == 0x04u);
+
+  // Teardown must disable TCL TX and cleanly flush/delete unicast peer before VDEV_STOP.
+  cfg.enabled = 0;
+  bridge->setDesiredConfig(cfg);
+  for (int i = 0; i < 40 && bridge->state != AwdlState::Off; ++i) {
+    stepAt();
+    // Simulate peer delete + vdev stop + vdev delete confirmations.
+    for (uint32_t s = 0; s < WifiPeerTable::kMaxPeers; ++s) {
+      if (bridge->peers.slots[s].state == PeerState::Deleting) {
+        uint8_t pm[6];
+        macCopy(pm, bridge->peers.slots[s].mac);
+        const uint16_t pid = bridge->peers.slots[s].peerId;
+        feedPeerDeleteResp(*bridge, kAwdlVdevId, pm, t * 1000);
+        pushHttPeer(htt, true, kAwdlVdevId, pid, 0, 0, pm);
+      }
+    }
+    if (bridge->state == AwdlState::WaitingTeardownStop) feedVdevStopped(*bridge, kAwdlVdevId, t * 1000);
+    if (bridge->state == AwdlState::WaitingTeardownDelete) feedVdevDeleteResp(*bridge, kAwdlVdevId, t * 1000);
+  }
+  assert(bridge->state == AwdlState::Off);
+  assert(!bridge->tclTxActive && !radio.tclReady && radio.peerRemovedEvents == 1u);
+
+  delete bridge;
+  std::free(mem);
+}
+
 int main()
 {
   testFullLifecycleAndData();
@@ -1077,6 +1205,7 @@ int main()
   testMifTemplateSchedule();
   testUnicastNoAckRetryAndAmsduRx();
   testQueuedFramesWithoutAVdev();
-  std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, A-MSDU RX, RX filter retry, timeouts, audit guards, and teardown PASS");
+  testApRawTclBatchedTxAndPeerLifecycle();
+  std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, AP RAW TCL batched TX, A-MSDU RX, RX filter retry, timeouts, audit guards, and teardown PASS");
   return 0;
 }

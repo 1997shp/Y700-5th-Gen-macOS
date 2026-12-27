@@ -52,10 +52,14 @@ constexpr uint32_t kAwdlDataRetryDelayMs = 35u;
 // matching kRestartBackoffMs[0] (1000 ms) in Sm8750Wifi.cpp.
 constexpr uint32_t kAwdlMaxBringupFailures = 3u;
 constexpr uint32_t kAwdlBackoffMs = 1000u;
-// Reorder queue DMA pool for AWDL BSSID peer (TID 0 QoS = 512 B + TID 16 non-QoS = 128 B = 640 B per bringup).
-// Cycle across 4 distinct slots so WCN7860 REO cache never reuses an address across teardown/re-bringup (boot 10s).
+// Reorder queue DMA pool for AWDL BSSID peer + up to 8 unicast HW AST peers (TID 0 QoS = 512 B + TID 16 non-QoS = 128 B = 640 B each).
+// Slots 0..3 cycle for the BSS/self peer across teardowns; slots 4..11 map 1:1 to unicast hwPeers[0..7].
 constexpr uint32_t kAwdlReoqBytes = kReoQueueQosBytes + kReoQueueNonQosBytes;
-constexpr uint32_t kAwdlReoqSlots = 4u;
+constexpr uint32_t kAwdlBssReoqSlots = 4u;
+constexpr uint32_t kAwdlHwMaxPeers = 8u;
+constexpr uint32_t kAwdlReoqSlots = kAwdlBssReoqSlots + kAwdlHwMaxPeers;
+constexpr uint32_t kAwdlTclTxBatchMax = 64u;
+constexpr uint32_t kAwdlPeerStepTimeoutMs = 500u;
 constexpr uint8_t kAwdlRxFilterAllRadios = (1u << kRxRadios) - 1u;
 
 inline bool awdlIsMgmtDesc(uint32_t descId)
@@ -145,6 +149,28 @@ struct AwdlPeerCmd {
   uint32_t flags = 0;
 };
 
+enum class HwPeerStep : uint8_t {
+  Free = 0,
+  NeedCreate,
+  WaitingMap,
+  NeedRouting,
+  NeedReoqQos,
+  NeedReoqNonQos,
+  NeedAssoc,
+  NeedAuthorize,
+  Ready,
+  NeedFlush,
+  NeedDelete,
+  WaitingDelete,
+};
+
+struct AwdlHwPeer {
+  HwPeerStep step = HwPeerStep::Free;
+  uint8_t mac[6] = {};
+  uint64_t lastUsedMs = 0;
+  uint64_t stepEnteredMs = 0;
+};
+
 struct AwdlBridgeIo {
   void *ctx = nullptr;
   int (*sendWmi)(void *ctx, const uint8_t *buf, uint32_t len) = nullptr;
@@ -153,6 +179,10 @@ struct AwdlBridgeIo {
   void (*onRxAction)(void *ctx, const sm8750_wifi_awdl_rx_action *meta, const uint8_t *frame, uint32_t len) = nullptr;
   void (*onRxData)(void *ctx, const sm8750_wifi_awdl_rx_data *meta, const uint8_t *payload, uint32_t len) = nullptr;
   bool (*setRxFilter)(void *ctx, uint32_t radio, bool awdlRx) = nullptr;
+  // Hardware TCL Bank 1 RAW data TX callbacks (beaconless WMI_VDEV_TYPE_AP mode).
+  void (*onTclTxReady)(void *ctx, bool ready, uint32_t vdevId, uint32_t pdevId) = nullptr;
+  bool (*stageTclTx)(void *ctx, const uint8_t *rawFrame, uint32_t len) = nullptr;
+  void (*flushTclTx)(void *ctx) = nullptr;
 };
 
 struct WifiAwdlBridge {
@@ -180,6 +210,11 @@ struct WifiAwdlBridge {
   uint64_t nextMifTxMs = 0;
 
   // Live ladder-owned state.
+  // When true and AwdlBridgeIo::stageTclTx is wired, VDEV 1 runs as beaconless WMI_VDEV_TYPE_AP (RAW)
+  // with per-peer HW AST entries and batched TCL Bank 1 RAW data TX (full VHT80 hardware rate).
+  bool useTclRawTx = true;
+  bool tclTxActive = false;
+  uint32_t tclTxStaged = 0;
   AwdlState state = AwdlState::Off;
   uint8_t subStep = 0;
   uint64_t stateEnteredMs = 0;
@@ -235,8 +270,9 @@ struct WifiAwdlBridge {
   uint32_t reoqSlotIdx = 0;
   bool dmaReady = false;
 
-  // Peer lifecycle table (BSSID peer owned by AWDL VDEV 1).
+  // Peer lifecycle table (BSSID/self peer + unicast HW AST peers owned by AWDL VDEV 1).
   WifiPeerTable peers;
+  AwdlHwPeer hwPeers[kAwdlHwMaxPeers];
 
   // Bounded rings (heap-owned inside WifiAwdlBridge).
   AwdlActionItem actionQ[kAwdlActionQueueCap];
@@ -258,6 +294,7 @@ struct WifiAwdlBridge {
   {
     radioReady = false;
     shuttingDown = false;
+    tclTxActive = false;
     state = AwdlState::Off;
     subStep = 0;
     stateEnteredMs = 0;
@@ -296,6 +333,7 @@ struct WifiAwdlBridge {
     for (uint32_t i = 0; i < kAwdlMgmtBufCount; ++i) mgmtSlots[i] = AwdlMgmtSlot{};
     dropQueued();
     peers.reset();
+    for (uint32_t i = 0; i < kAwdlHwMaxPeers; ++i) hwPeers[i] = AwdlHwPeer{};
     stats.vdev_up = 0;
     stats.freq_mhz = 0;
     stats.peers_active = 0;
@@ -453,9 +491,16 @@ struct WifiAwdlBridge {
       if (mgmtSlots[i].busy && mgmtSlots[i].retryWait && nowMs >= mgmtSlots[i].retryAtMs) return true;
     return false;
   }
+  bool hasReadyTclTx() const
+  {
+    if (state != AwdlState::Running || !tclTxActive || dataCount == 0) return false;
+    const AwdlDataItem &it = dataQ[dataHead];
+    return !macIsMulticast(it.dstMac) && isHwPeerReady(it.dstMac);
+  }
   bool hasReadyTx() const
   {
     if (state != AwdlState::Running) return false;
+    if (hasReadyTclTx()) return true;
     if (actionCount > 0 && hasFreeActionSlot()) return true;
     if (desiredSyncEnabled && mifTemplateLen >= 40 && nextMifTxMs == 0 && hasFreeActionSlot()) return true;
     if (hasDueRetrySlot(lastStepMs)) return true;
@@ -655,6 +700,7 @@ struct WifiAwdlBridge {
           if (macEquals(av.srcMac, activeSelfMac)) return true;
           ++stats.rx_action;
           peerHeard = true;
+          if (activeVdevType == kWmiVdevTypeAp && state == AwdlState::Running) requestHwPeer(av.srcMac, nowMs);
           if (io && io->onRxAction) {
             sm8750_wifi_awdl_rx_action meta{};
             meta.freq_mhz = rx.freq;
@@ -761,7 +807,8 @@ struct WifiAwdlBridge {
       activeFreq = desiredFreq;
       activeChannel = desiredChannel;
       activeBwMhz = desiredBwMhz;
-      activeVdevType = kWmiVdevTypeStation;
+      activeVdevType = (useTclRawTx && io.stageTclTx != nullptr) ? kWmiVdevTypeAp : kWmiVdevTypeStation;
+      tclTxActive = false;
       configDirty = false;
       enterState(AwdlState::CreatingVdev, nowMs);
       break;
@@ -791,13 +838,15 @@ struct WifiAwdlBridge {
     }
 
     case AwdlState::CreatingBssPeer: {
-      const int idx = peers.beginCreate(kAwdlVdevId, activeBssid);
+      const uint8_t *bssMac = bssPeerMac();
+      const uint32_t peerType = activeVdevType == kWmiVdevTypeAp ? kWmiPeerTypeSelf : kWmiPeerTypeDefault;
+      const int idx = peers.beginCreate(kAwdlVdevId, bssMac);
       if (idx < 0) {
         failBringup(AwdlState::TeardownVdevDelete, nowMs);
         return;
       }
       WmiWriter w;
-      const uint32_t n = assocBuildPeerCreate(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, activeBssid);
+      const uint32_t n = assocBuildPeerCreateTyped(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, bssMac, peerType);
       if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) {
         peers.slots[idx] = PeerSlot{};
         if (stepTimedOut(nowMs)) failBringup(AwdlState::TeardownVdevDelete, nowMs);
@@ -809,7 +858,7 @@ struct WifiAwdlBridge {
     }
 
     case AwdlState::WaitingBssMap: {
-      const int idx = peers.findByVdevMac(kAwdlVdevId, activeBssid);
+      const int idx = peers.findByVdevMac(kAwdlVdevId, bssPeerMac());
       const bool mapped = idx >= 0 && peers.slots[idx].state == PeerState::Active;
       if (!mapped) {
         if (!stepTimedOut(nowMs)) return;
@@ -855,6 +904,25 @@ struct WifiAwdlBridge {
     }
 
     case AwdlState::FinishingUp: {
+      if (activeVdevType == kWmiVdevTypeAp) {
+        WmiWriter w;
+        const uint32_t n = assocBuildVdevUp(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, 0u, activeSelfMac);
+        if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) {
+          if (stepTimedOut(nowMs)) failBringup(AwdlState::TeardownPeers, nowMs);
+          return;
+        }
+        vdevUp = true;
+        stats.vdev_up = 1;
+        stats.freq_mhz = activeFreq;
+        if (io.onTclTxReady) io.onTclTxReady(io.ctx, true, kAwdlVdevId, pdevId);
+        tclTxActive = (io.stageTclTx != nullptr);
+        refreshPeerCount();
+        nextSyncTxMs = nowMs;
+        nextMifTxMs = nowMs;
+        enterState(AwdlState::Running, nowMs);
+        if (io.onChannelChanged) io.onChannelChanged(io.ctx, activeFreq, activeChannel, activeBwMhz);
+        break;
+      }
       if (subStep == 0) {
         if (!sendPeerAssoc(io, activeBssid, 1u, activeFreq, activeChannel, activeBwMhz)) {
           if (stepTimedOut(nowMs)) failBringup(AwdlState::TeardownPeers, nowMs);
@@ -915,7 +983,8 @@ struct WifiAwdlBridge {
         }
       }
       // At most one WMI command per ladder turn so we never exhaust the 2-credit HTC endpoint.
-      bool wmiUsed = processPeerCommands(io);
+      bool wmiUsed = processPeerCommands(io, nowMs);
+      if (!wmiUsed && activeVdevType == kWmiVdevTypeAp) wmiUsed = stepHwPeers(io, nowMs, false);
       if (!wmiUsed) wmiUsed = drainActions(io, nowMs, hostUs);
       if (!wmiUsed) wmiUsed = maybeSendMifTemplate(io, nowMs, hostUs);
       if (!wmiUsed) wmiUsed = maybeSendSyncTemplate(io, nowMs, hostUs);
@@ -926,6 +995,10 @@ struct WifiAwdlBridge {
     case AwdlState::SwitchingDown: {
       WmiWriter w;
       if (subStep == 0) {
+        if (tclTxActive) {
+          tclTxActive = false;
+          if (io.onTclTxReady) io.onTclTxReady(io.ctx, false, kAwdlVdevId, pdevId);
+        }
         const uint32_t n = assocBuildVdevDown(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId);
         if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) {
           if (stepTimedOut(nowMs)) enterState(AwdlState::TeardownPeers, nowMs);
@@ -978,7 +1051,8 @@ struct WifiAwdlBridge {
         return;
       }
       WmiWriter w;
-      const uint32_t n = assocBuildVdevUp(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, 1u, activeBssid);
+      const uint32_t aid = activeVdevType == kWmiVdevTypeAp ? 0u : 1u;
+      const uint32_t n = assocBuildVdevUp(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, aid, bssPeerMac());
       if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) {
         if (stepTimedOut(nowMs)) enterState(AwdlState::TeardownPeers, nowMs);
         return;
@@ -986,12 +1060,26 @@ struct WifiAwdlBridge {
       vdevUp = true;
       stats.vdev_up = 1;
       stats.freq_mhz = activeFreq;
+      if (activeVdevType == kWmiVdevTypeAp) {
+        if (io.onTclTxReady) io.onTclTxReady(io.ctx, true, kAwdlVdevId, pdevId);
+        tclTxActive = (io.stageTclTx != nullptr);
+      }
       enterState(AwdlState::Running, nowMs);
       if (io.onChannelChanged) io.onChannelChanged(io.ctx, activeFreq, activeChannel, activeBwMhz);
       break;
     }
 
     case AwdlState::TeardownPeers: {
+      if (tclTxActive) {
+        tclTxActive = false;
+        if (io.onTclTxReady) io.onTclTxReady(io.ctx, false, kAwdlVdevId, pdevId);
+      }
+      if (activeVdevType == kWmiVdevTypeAp && hasAnyHwPeer()) {
+        markAllHwPeersForDelete(nowMs);
+        (void)stepHwPeers(io, nowMs, true);
+        if (hasAnyHwPeer() && !stepTimedOut(nowMs)) return;
+        for (uint32_t i = 0; i < kAwdlHwMaxPeers; ++i) hwPeers[i] = AwdlHwPeer{};
+      }
       enterState(AwdlState::TeardownVdevStop, nowMs);
       break;
     }
@@ -1039,14 +1127,15 @@ struct WifiAwdlBridge {
     }
 
     case AwdlState::TeardownBssPeer: {
-      const int idx = peers.findByVdevMac(kAwdlVdevId, activeBssid);
+      const uint8_t *bssMac = bssPeerMac();
+      const int idx = peers.findByVdevMac(kAwdlVdevId, bssMac);
       if (idx >= 0) {
         bool wmiUsed = false;
         if (peers.slots[idx].state == PeerState::Active || peers.slots[idx].state == PeerState::Creating) {
           WmiWriter w;
-          const uint32_t n = assocBuildPeerFlushTids(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, activeBssid);
+          const uint32_t n = assocBuildPeerFlushTids(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, bssMac);
           if (n && io.sendWmi(io.ctx, wmiScratch, n) == 1) {
-            (void)peers.beginFlush(kAwdlVdevId, activeBssid);
+            (void)peers.beginFlush(kAwdlVdevId, bssMac);
             wmiUsed = true;
           }
         }
@@ -1162,6 +1251,10 @@ struct WifiAwdlBridge {
 
   void finishTeardown(const AwdlBridgeIo &io, uint64_t nowMs, bool deleteConfirmed)
   {
+    if (tclTxActive) {
+      tclTxActive = false;
+      if (io.onTclTxReady) io.onTclTxReady(io.ctx, false, kAwdlVdevId, pdevId);
+    }
     syncRxFilter(io, false);
     if (vdevDeletePending && !deleteConfirmed) {
       // Never issue a duplicate WMI_VDEV_CREATE for vdev 1 if firmware did not confirm delete;
@@ -1174,6 +1267,7 @@ struct WifiAwdlBridge {
     vdevCreated = false;
     bssPeerCreated = false;
     peers.reset();
+    for (uint32_t i = 0; i < kAwdlHwMaxPeers; ++i) hwPeers[i] = AwdlHwPeer{};
     // Only reclaim DMA slots when firmware confirmed WMI_VDEV_STOPPED (or VDEV never started).
     // If stop timed out, keep busy slots quarantined until radio power-cycle resetRadioPass().
     if (vdevStopConfirmed) reclaimAllMgmtSlots();
@@ -1188,6 +1282,216 @@ struct WifiAwdlBridge {
     enterState(AwdlState::Off, nowMs);
   }
 
+  const uint8_t *bssPeerMac() const { return activeVdevType == kWmiVdevTypeAp ? activeSelfMac : activeBssid; }
+
+  bool isHwPeerReady(const uint8_t mac[6]) const
+  {
+    for (uint32_t i = 0; i < kAwdlHwMaxPeers; ++i)
+      if (hwPeers[i].step == HwPeerStep::Ready && macEquals(hwPeers[i].mac, mac)) return true;
+    return false;
+  }
+
+  bool hasAnyHwPeer() const
+  {
+    for (uint32_t i = 0; i < kAwdlHwMaxPeers; ++i)
+      if (hwPeers[i].step != HwPeerStep::Free) return true;
+    return false;
+  }
+
+  void markAllHwPeersForDelete(uint64_t nowMs)
+  {
+    for (uint32_t i = 0; i < kAwdlHwMaxPeers; ++i) {
+      AwdlHwPeer &p = hwPeers[i];
+      if (p.step == HwPeerStep::Free || p.step == HwPeerStep::NeedFlush || p.step == HwPeerStep::NeedDelete ||
+          p.step == HwPeerStep::WaitingDelete) {
+        continue;
+      }
+      if (p.step == HwPeerStep::NeedCreate) {
+        p = AwdlHwPeer{};
+      } else {
+        p.step = HwPeerStep::NeedFlush;
+        p.stepEnteredMs = nowMs;
+      }
+    }
+  }
+
+  void requestHwPeer(const uint8_t mac[6], uint64_t nowMs)
+  {
+    if (activeVdevType != kWmiVdevTypeAp || macIsMulticast(mac) || macEquals(mac, activeSelfMac)) return;
+    int freeSlot = -1;
+    int oldestReady = -1;
+    for (uint32_t i = 0; i < kAwdlHwMaxPeers; ++i) {
+      if (hwPeers[i].step == HwPeerStep::Free) {
+        if (freeSlot < 0) freeSlot = int(i);
+        continue;
+      }
+      if (macEquals(hwPeers[i].mac, mac)) {
+        hwPeers[i].lastUsedMs = nowMs;
+        return;
+      }
+      if (hwPeers[i].step == HwPeerStep::Ready) {
+        if (oldestReady < 0 || hwPeers[i].lastUsedMs < hwPeers[oldestReady].lastUsedMs) oldestReady = int(i);
+      }
+    }
+    if (freeSlot >= 0) {
+      AwdlHwPeer &p = hwPeers[freeSlot];
+      p = AwdlHwPeer{};
+      p.step = HwPeerStep::NeedCreate;
+      macCopy(p.mac, mac);
+      p.lastUsedMs = nowMs;
+      p.stepEnteredMs = nowMs;
+      return;
+    }
+    if (oldestReady >= 0) {
+      // Evict LRU Ready peer; next request will take the freed slot once delete finishes.
+      hwPeers[oldestReady].step = HwPeerStep::NeedFlush;
+      hwPeers[oldestReady].stepEnteredMs = nowMs;
+    }
+  }
+
+  void requestRemoveHwPeer(const uint8_t mac[6], uint64_t nowMs)
+  {
+    for (uint32_t i = 0; i < kAwdlHwMaxPeers; ++i) {
+      AwdlHwPeer &p = hwPeers[i];
+      if (p.step == HwPeerStep::Free || !macEquals(p.mac, mac)) continue;
+      if (p.step == HwPeerStep::NeedCreate) {
+        p = AwdlHwPeer{};
+      } else if (p.step != HwPeerStep::NeedFlush && p.step != HwPeerStep::NeedDelete &&
+                 p.step != HwPeerStep::WaitingDelete) {
+        p.step = HwPeerStep::NeedFlush;
+        p.stepEnteredMs = nowMs;
+      }
+      return;
+    }
+  }
+
+  // Advance one unicast HW AST peer setup/teardown WMI step per ladder turn.
+  bool stepHwPeers(const AwdlBridgeIo &io, uint64_t nowMs, bool teardownOnly)
+  {
+    for (uint32_t i = 0; i < kAwdlHwMaxPeers; ++i) {
+      AwdlHwPeer &p = hwPeers[i];
+      if (p.step == HwPeerStep::Free || p.step == HwPeerStep::Ready) continue;
+      if (teardownOnly && p.step < HwPeerStep::NeedFlush) continue;
+      const uint32_t reoqOff = (kAwdlBssReoqSlots + i) * kAwdlReoqBytes;
+      const bool hasReoq = reoqDma.va && reoqDma.bytes >= reoqOff + kAwdlReoqBytes;
+      WmiWriter w;
+      switch (p.step) {
+      case HwPeerStep::NeedCreate: {
+        const int idx = peers.beginCreate(kAwdlVdevId, p.mac);
+        if (idx < 0) return false;
+        const uint32_t n =
+            assocBuildPeerCreateTyped(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, p.mac, kWmiPeerTypeDefault);
+        if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) {
+          peers.slots[idx] = PeerSlot{};
+          return false;
+        }
+        p.step = HwPeerStep::WaitingMap;
+        p.stepEnteredMs = nowMs;
+        return true;
+      }
+      case HwPeerStep::WaitingMap: {
+        const int idx = peers.findByVdevMac(kAwdlVdevId, p.mac);
+        if (idx >= 0 && peers.slots[idx].state == PeerState::Active) {
+          p.step = HwPeerStep::NeedRouting;
+          p.stepEnteredMs = nowMs;
+        } else if (nowMs >= p.stepEnteredMs + kAwdlPeerStepTimeoutMs) {
+          p.step = HwPeerStep::NeedFlush;
+          p.stepEnteredMs = nowMs;
+        }
+        break;
+      }
+      case HwPeerStep::NeedRouting: {
+        const uint32_t n = assocBuildPeerSetParam(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, p.mac,
+                                                  kWmiPeerParamDefaultRouting, kDpRxHashEnable | (kDpReoDestRing << 1));
+        if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
+        p.step = hasReoq ? HwPeerStep::NeedReoqQos : HwPeerStep::NeedAssoc;
+        p.stepEnteredMs = nowMs;
+        return true;
+      }
+      case HwPeerStep::NeedReoqQos: {
+        reoQueueInit(reoqDma.va + reoqOff, 0, 1, 0);
+        dmaWmb();
+        const uint32_t n = assocBuildReorderQueueSetup(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, p.mac, 0,
+                                                       reoqDma.bus + reoqOff, 1);
+        if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
+        p.step = HwPeerStep::NeedReoqNonQos;
+        p.stepEnteredMs = nowMs;
+        return true;
+      }
+      case HwPeerStep::NeedReoqNonQos: {
+        reoQueueInit(reoqDma.va + reoqOff + kReoQueueQosBytes, kStaNonQosTid, 1, 0);
+        dmaWmb();
+        const uint32_t n = assocBuildReorderQueueSetup(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, p.mac,
+                                                       kStaNonQosTid, reoqDma.bus + reoqOff + kReoQueueQosBytes, 1);
+        if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
+        p.step = HwPeerStep::NeedAssoc;
+        p.stepEnteredMs = nowMs;
+        return true;
+      }
+      case HwPeerStep::NeedAssoc: {
+        if (!sendPeerAssoc(io, p.mac, i + 1u, activeFreq, activeChannel, activeBwMhz)) return false;
+        p.step = HwPeerStep::NeedAuthorize;
+        p.stepEnteredMs = nowMs;
+        return true;
+      }
+      case HwPeerStep::NeedAuthorize: {
+        const uint32_t n =
+            assocBuildPeerSetParam(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, p.mac, kWmiPeerParamAuthorize, 1u);
+        if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
+        p.step = HwPeerStep::Ready;
+        p.lastUsedMs = nowMs;
+        refreshPeerCount();
+        if (io.onPeerState) io.onPeerState(io.ctx, p.mac, true);
+        return true;
+      }
+      case HwPeerStep::NeedFlush: {
+        const int idx = peers.findByVdevMac(kAwdlVdevId, p.mac);
+        if (idx < 0) {
+          p = AwdlHwPeer{};
+          refreshPeerCount();
+          break;
+        }
+        const uint32_t n = assocBuildPeerFlushTids(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, p.mac);
+        if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
+        (void)peers.beginFlush(kAwdlVdevId, p.mac);
+        p.step = HwPeerStep::NeedDelete;
+        p.stepEnteredMs = nowMs;
+        return true;
+      }
+      case HwPeerStep::NeedDelete: {
+        const int idx = peers.findByVdevMac(kAwdlVdevId, p.mac);
+        if (idx < 0) {
+          p = AwdlHwPeer{};
+          refreshPeerCount();
+          break;
+        }
+        if (!peers.readyForDelete(idx)) {
+          if (nowMs < p.stepEnteredMs + kAwdlPeerStepTimeoutMs) break;
+        }
+        const uint32_t n = assocBuildPeerDelete(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, p.mac);
+        if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
+        peers.beginDelete(idx);
+        p.step = HwPeerStep::WaitingDelete;
+        p.stepEnteredMs = nowMs;
+        return true;
+      }
+      case HwPeerStep::WaitingDelete: {
+        const int idx = peers.findByVdevMac(kAwdlVdevId, p.mac);
+        if (idx < 0 || nowMs >= p.stepEnteredMs + kAwdlPeerStepTimeoutMs) {
+          const uint8_t removed[6] = {p.mac[0], p.mac[1], p.mac[2], p.mac[3], p.mac[4], p.mac[5]};
+          if (idx >= 0) peers.slots[idx] = PeerSlot{};
+          p = AwdlHwPeer{};
+          refreshPeerCount();
+          if (io.onPeerState) io.onPeerState(io.ctx, removed, false);
+        }
+        break;
+      }
+      default: break;
+      }
+    }
+    return false;
+  }
+
   void refreshPeerCount()
   {
     uint32_t n = 0;
@@ -1199,17 +1503,17 @@ struct WifiAwdlBridge {
   // Sends one VDEV param WMI command per call; returns true only after all params are sent.
   bool stepVdevParams(const AwdlBridgeIo &io)
   {
-    if (subStep >= 9u) return true;
+    const bool isAp = (activeVdevType == kWmiVdevTypeAp);
+    if (subStep >= (isAp ? 5u : 9u)) return true;
     WmiWriter w;
     uint32_t n = 0;
+    const uint32_t encap = isAp ? kWmiTxRxRaw : kWmiTxRxNativeWifi;
     switch (subStep) {
     case 1:
-      n = assocBuildVdevSetParam(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, kWmiVdevParamTxEncapType,
-                                 kWmiTxRxNativeWifi);
+      n = assocBuildVdevSetParam(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, kWmiVdevParamTxEncapType, encap);
       break;
     case 2:
-      n = assocBuildVdevSetParam(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, kWmiVdevParamRxDecapType,
-                                 kWmiTxRxNativeWifi);
+      n = assocBuildVdevSetParam(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, kWmiVdevParamRxDecapType, encap);
       break;
     case 3:
       n = assocBuildVdevSetParam(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, kWmiVdevParamNss, chains);
@@ -1238,24 +1542,27 @@ struct WifiAwdlBridge {
     return false;
   }
 
-  // Sends one BSSID peer data setup WMI command per call; returns true once all setup commands are sent.
+  // Sends one BSSID/self peer data setup WMI command per call; returns true once all setup commands are sent.
   bool stepBssPeerDataSetup(const AwdlBridgeIo &io)
   {
+    const uint8_t *bssMac = bssPeerMac();
     WmiWriter w;
     if (subStep == 0) {
-      const uint32_t n = assocBuildPeerSetParam(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, activeBssid,
+      const uint32_t n = assocBuildPeerSetParam(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, bssMac,
                                                 kWmiPeerParamDefaultRouting, kDpRxHashEnable | (kDpReoDestRing << 1));
       if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
       subStep = (reoqDma.va && reoqDma.bytes >= kAwdlReoqBytes) ? 1u : 3u;
       return false;
     }
-    const uint32_t slotCount = reoqDma.bytes / kAwdlReoqBytes;
+    const uint32_t slotCount = (reoqDma.bytes / kAwdlReoqBytes) < kAwdlBssReoqSlots
+                                   ? (reoqDma.bytes / kAwdlReoqBytes)
+                                   : kAwdlBssReoqSlots;
     const uint32_t off = (slotCount ? (reoqSlotIdx % slotCount) : 0u) * kAwdlReoqBytes;
     if (subStep == 1) {
       reoQueueInit(reoqDma.va + off, 0, 1, 0);
       dmaWmb();
       const uint32_t n =
-          assocBuildReorderQueueSetup(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, activeBssid, 0, reoqDma.bus + off, 1);
+          assocBuildReorderQueueSetup(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, bssMac, 0, reoqDma.bus + off, 1);
       if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
       subStep = 2;
       return false;
@@ -1263,7 +1570,7 @@ struct WifiAwdlBridge {
     if (subStep == 2) {
       reoQueueInit(reoqDma.va + off + kReoQueueQosBytes, kStaNonQosTid, 1, 0);
       dmaWmb();
-      const uint32_t n = assocBuildReorderQueueSetup(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, activeBssid,
+      const uint32_t n = assocBuildReorderQueueSetup(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, bssMac,
                                                      kStaNonQosTid, reoqDma.bus + off + kReoQueueQosBytes, 1);
       if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
       if (slotCount) reoqSlotIdx = (reoqSlotIdx + 1u) % slotCount;
@@ -1358,15 +1665,20 @@ struct WifiAwdlBridge {
     return n && io.sendWmi(io.ctx, wmiScratch, n) == 1;
   }
 
-  // WCN7860 firmware strictly allows only the single BSS peer on a WMI_VDEV_TYPE_STA VDEV;
-  // creating a second peer triggers a Q6 firmware assert. Reflect peer state directly to Sm8750AirLink.
-  bool processPeerCommands(const AwdlBridgeIo &io)
+  // In AP RAW mode, queue unicast peer additions/removals into hwPeers[] (driven non-blockingly by stepHwPeers).
+  // In legacy STA mode, WCN7860 allows only the single BSS peer, so reflect peer state directly to Sm8750AirLink.
+  bool processPeerCommands(const AwdlBridgeIo &io, uint64_t nowMs)
   {
     while (peerCmdCount > 0) {
       const AwdlPeerCmd c = peerCmdQ[peerCmdHead];
-      if (!macEquals(c.mac, activeBssid) && io.onPeerState) io.onPeerState(io.ctx, c.mac, c.add);
       peerCmdHead = (peerCmdHead + 1) % kAwdlPeerCmdQueueCap;
       --peerCmdCount;
+      if (activeVdevType == kWmiVdevTypeAp) {
+        if (c.add) requestHwPeer(c.mac, nowMs);
+        else requestRemoveHwPeer(c.mac, nowMs);
+      } else {
+        if (!macEquals(c.mac, activeBssid) && io.onPeerState) io.onPeerState(io.ctx, c.mac, c.add);
+      }
     }
     return false;
   }
@@ -1381,7 +1693,7 @@ struct WifiAwdlBridge {
       const uint32_t n = assocBuildPeerDelete(w, wmiScratch, sizeof wmiScratch, kAwdlVdevId, mac);
       if (!n || io.sendWmi(io.ctx, wmiScratch, n) != 1) return false;
       peers.beginDelete(int(i));
-      if (!macEquals(mac, activeBssid) && io.onPeerState) io.onPeerState(io.ctx, mac, false);
+      if (!macEquals(mac, bssPeerMac()) && io.onPeerState) io.onPeerState(io.ctx, mac, false);
       return true;
     }
     return false;
@@ -1574,8 +1886,67 @@ struct WifiAwdlBridge {
 
   void drainData(const AwdlBridgeIo &io, uint64_t nowMs, bool wmiUsed)
   {
-    // On WMI_VDEV_TYPE_STA, WCN7860 has only the single BSSID peer in AST, so route AWDL Data
-    // over the dedicated 6-slot WMI Data TX pool (at most one WMI command per ladder turn).
+    // Hardware TCL Bank 1 RAW path (WMI_VDEV_TYPE_AP): batch up to kAwdlTclTxBatchMax unicast QoS-Data
+    // frames per ladder turn directly to TCL1_DATA (VHT80 hardware rate control + A-MPDU aggregation).
+    // Multicast/broadcast or unicast frames whose HW peer is still setting up fall back to WMI Data TX.
+    if (activeVdevType == kWmiVdevTypeAp && tclTxActive && io.stageTclTx) {
+      uint32_t batched = 0;
+      while (dataCount > 0 && batched < kAwdlTclTxBatchMax) {
+        const AwdlDataItem &it = dataQ[dataHead];
+        if (!macIsMulticast(it.dstMac)) {
+          requestHwPeer(it.dstMac, nowMs);
+          if (isHwPeerReady(it.dstMac)) {
+            const uint16_t nextSeq = uint16_t(dataSeq + 1u);
+            const uint32_t flen = awdlBuildRawQosData(txScratch, sizeof txScratch, it.dstMac, activeSelfMac,
+                                                      activeBssid, nextSeq, it.etherType, it.payload, it.length);
+            if (!flen || flen > kDpTxBufferBytes) {
+              dataHead = (dataHead + 1) % kAwdlDataQueueCap;
+              --dataCount;
+              ++stats.tx_data_drop;
+              continue;
+            }
+            if (!io.stageTclTx(io.ctx, txScratch, flen)) break;
+            dataSeq = nextSeq;
+            ++stats.tx_data_ok;
+            ++tclTxStaged;
+            ++batched;
+            dataHead = (dataHead + 1) % kAwdlDataQueueCap;
+            --dataCount;
+            continue;
+          }
+        }
+        // Multicast or peer still initializing: send at most one WMI fallback frame this turn.
+        if (wmiUsed) break;
+        const uint16_t nextSeq = uint16_t(dataSeq + 1u);
+        const uint32_t flen = awdlBuildNativeWifiData(txScratch, sizeof txScratch, it.dstMac, activeSelfMac,
+                                                      activeBssid, nextSeq, it.etherType, it.payload, it.length);
+        if (!flen || flen > kAwdlMgmtBufBytes) {
+          dataHead = (dataHead + 1) % kAwdlDataQueueCap;
+          --dataCount;
+          ++stats.tx_data_drop;
+          continue;
+        }
+        if (!submitDataMgmtFrame(io, txScratch, flen, nowMs)) break;
+        dataSeq = nextSeq;
+        ++stats.tx_data_ok;
+        dataHead = (dataHead + 1) % kAwdlDataQueueCap;
+        --dataCount;
+        wmiUsed = true;
+        break;
+      }
+      if (batched > 0 && io.flushTclTx) io.flushTclTx(io.ctx);
+      if (!wmiUsed) {
+        for (uint32_t i = kAwdlActionSlotCount; i < kAwdlMgmtBufCount; ++i) {
+          if (mgmtSlots[i].busy && mgmtSlots[i].retryWait && nowMs >= mgmtSlots[i].retryAtMs) {
+            (void)resubmitDataSlot(io, i, nowMs);
+            break;
+          }
+        }
+      }
+      return;
+    }
+
+    // Legacy WMI_VDEV_TYPE_STA fallback: route AWDL Data over the 6-slot WMI Data TX pool.
     if (wmiUsed) return;
     // Prioritize bounded NO_ACK retries due for retransmission before pulling new queued frames.
     for (uint32_t i = kAwdlActionSlotCount; i < kAwdlMgmtBufCount; ++i) {

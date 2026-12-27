@@ -1,5 +1,21 @@
 # 更新日志 (Changelog)
 
+## [v0.2.13] - 2026-12-28
+
+> 参考上游项目重写隔空投送（AirDrop / AWDL）驱动数据面，解决原驱动走控制面 `WMI_MGMT_TX_SEND`（6 Mbps 传统速率、每轮单帧、16 帧邮箱上限）导致的传输速率低下问题；同时同步上游 `onepluspad-2pro-macos` Wi-Fi 与 `Sm8750AirLink` 修复。全部驱动改动已通过 ASan/UBSan 宿主回归测试、ABI/PAC 门禁与 arm64e 内核集合链接校验，**完整镜像尚待实机验收**；启动异常时重启即自动回退 Android。
+
+### 修复与增强
+- **重写 AWDL / AirDrop 硬件数据面 (`WifiHw.h`, `WifiDp.h`, `WifiAwdlFrame.h`, `WifiAssoc.h`, `WifiAwdlBridge.h`, `Sm8750Wifi.cpp`)**：
+  - **Beaconless `WMI_VDEV_TYPE_AP` + Per-Peer 硬件 AST**：参考 `OPPO-Pad-Mini-macOS-Release` 将 AWDL VDEV 1 从单 Peer `WMI_VDEV_TYPE_STA` 升级为无信标 RAW `WMI_VDEV_TYPE_AP`（`TX_ENCAP_TYPE=RAW` / `RX_DECAP_TYPE=RAW`），并新增最多 8 槽位非阻塞单播硬件 AST Peer 状态机（`WMI_PEER_CREATE` -> `HTT_PEER_MAP` -> `DefaultRouting` -> `REO QoS/NonQoS` -> `WMI_PEER_ASSOC(VHT80 2SS LDPC)` -> `AUTHORIZE=1`，支持 LRU 淘汰与干净退网）。
+  - **TCL Bank 1 RAW 硬件批量发包**：新增 `kDpBankAwdlRaw`（`encap_type=RAW | addrx_en | addry_en | vdev_check`）与 `dpAwdlTxSetup()` / `dpStageAwdlTx()`，将单播 AWDL 数据帧封装为 26 字节 802.11 **QoS-Data (`0x88`, TID 0)** RAW 帧直通硬件 `TCL1_DATA` 环（每轮最多批量提交 64 帧 + 单次 doorbell，启用 HT/VHT80 MCS 速率控制与硬件 A-MPDU 聚合）；`en0` 断开时仍可独立发包，在线时保留 25% TX 缓冲防止饿死 `en0`；组播及对端建链前首包自动回退 WMI 发包不丢帧。
+  - **邮箱扩容与零休眠突发调度**：`kAwdlInboxDataCap` 从 16 提升至 128；`waitForTx()` 在 `hasReadyTclTx()` 时零休眠续发；`sm8750-awdl` IORegistry 属性新增 `tcl=<sent>(ok=...,er=...,fw=...)` 遥测，并保留启动参数 `sm8750-wifi-awdl-tx=0` 可随时切回旧版 STA/WMI 路径。
+- **同步上游 `onepluspad-2pro-macos` Wi-Fi & `Sm8750AirLink` 修复**：
+  - **AWDL 隔离下 A-MSDU 与 RX 错误链修复 (`WifiDp.h`, `WifiAwdlFrame.h`, `WifiHtVht.h`, `WifiSta.h`)**：合入 `c9a186e1`、`a808791d`、`688ca69e`、`25c95c6e`、`e4b24e28`、`93fa3939`，修复 AWDL 接收过滤开启时多子帧 A-MSDU 丢失 `mpdu_start` 元数据、多缓冲 RX 错误链泄漏缓冲、延迟 `HTT_PEER_MAP` 记录及 VHT 80/160 MHz 信道解析问题。
+  - **事件驱动 `Sm8750AirLink` 队列与 `wifip2pd` 重启修复 (`Sm8750AirLink/*`, `awdl-abi.py`)**：合入 `bf8b4fa0` 与 `67acb65c`，移除 100 ms/1 s `bsdPollTimer_` 轮询定时器改为 `enable`/`disable`（槽位 272/273）事件驱动，并让影子主接口继承 `en0` 名称（槽位 293 `getBSDInterface`）修复 `wifip2pd` 重启 30 秒超时。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.12] - 2026-12-27
 
 > 合并社区 PR #10 修复隔空投送（AirDrop / BLE MultiAdv / AWDL 共存 / KeyStore FirstUnlock），并修复 AW99706A 背光最低亮度过亮且滑到底黑屏、默认关闭动态音量键防实体加减反置、以及恢复原生息屏锁屏。相关驱动与逻辑已通过 ASan/UBSan 宿主回归测试，**完整镜像尚待实机验收**；启动异常时重启即自动回退 Android。

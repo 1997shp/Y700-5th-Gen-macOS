@@ -19,10 +19,13 @@ constexpr uint8_t kAwdlActionSubtypeMif = 0x03;
 constexpr uint32_t kAwdlDataHdrBytes = 8;
 constexpr uint32_t kAwdlSnapAndDataBytes = sizeof(kAwdlAppleSnap) + kAwdlDataHdrBytes;  // 16
 constexpr uint32_t kAwdlNativeWifiHdrBytes = 24;
+constexpr uint32_t kAwdlRawQosHdrBytes = 26;
 constexpr uint32_t kAwdlMaxPayloadBytes = 1500;
 constexpr uint32_t kAwdlMaxAmsduSubframes = 16;
 constexpr uint32_t kAwdlMaxNativeWifiFrameBytes =
     kAwdlNativeWifiHdrBytes + kAwdlSnapAndDataBytes + kAwdlMaxPayloadBytes;  // 1540
+constexpr uint32_t kAwdlMaxRawQosFrameBytes =
+    kAwdlRawQosHdrBytes + kAwdlSnapAndDataBytes + kAwdlMaxPayloadBytes;  // 1542
 
 inline bool macEquals(const uint8_t *a, const uint8_t *b)
 {
@@ -73,6 +76,46 @@ inline uint32_t awdlBuildNativeWifiData(uint8_t *out, uint32_t capacity, const u
   awdl[6] = uint8_t((etherType >> 8) & 0xffu);
   awdl[7] = uint8_t(etherType & 0xffu);
   if (payloadLen) __builtin_memcpy(out + 40, payload, payloadLen);
+  return total;
+}
+
+// Build a RAW 802.11 QoS-Data frame (HAL_TCL_ENCAP_TYPE_RAW, Bank 1) carrying an Apple AWDL
+// data payload: [26B 802.11 QoS-Data FC=0x0088 ToDS=0,FromDS=0 TID=0][8B Apple SNAP][8B awdl_data][payload].
+// QoS-Data enables HT/VHT80 MCS rates and hardware A-MPDU aggregation on TCL1_DATA.
+inline uint32_t awdlBuildRawQosData(uint8_t *out, uint32_t capacity, const uint8_t dstMac[6], const uint8_t srcMac[6],
+                                    const uint8_t bssid[6], uint16_t awdlSeq, uint16_t etherType,
+                                    const uint8_t *payload, uint32_t payloadLen)
+{
+  if (!out || !dstMac || !srcMac || !bssid) return 0;
+  if (payloadLen > kAwdlMaxPayloadBytes || (payloadLen > 0 && !payload)) return 0;
+  const uint32_t total = kAwdlRawQosHdrBytes + kAwdlSnapAndDataBytes + payloadLen;
+  if (total > capacity || total > kDpTxBufferBytes) return 0;
+  // 26-byte 802.11 QoS-Data header: Type=Data(2), Subtype=QoS(8), ToDS=0, FromDS=0, Protected=0, TID=0.
+  out[0] = 0x88u;
+  out[1] = 0x00u;
+  out[2] = 0x00u;
+  out[3] = 0x00u;
+  macCopy(out + 4, dstMac);
+  macCopy(out + 10, srcMac);
+  macCopy(out + 16, bssid);
+  const uint16_t seqCtrl = uint16_t((awdlSeq & 0x0fffu) << 4);
+  out[22] = uint8_t(seqCtrl & 0xffu);
+  out[23] = uint8_t((seqCtrl >> 8) & 0xffu);
+  out[24] = 0x00u;  // QoS Control: TID 0, Normal Ack
+  out[25] = 0x00u;
+  // 8-byte Apple LLC/SNAP (OUI 00:17:f2, PID 0x0800).
+  for (unsigned i = 0; i < sizeof(kAwdlAppleSnap); ++i) out[26 + i] = kAwdlAppleSnap[i];
+  // 8-byte AWDL data header: [0x03, 0x04, seq_lo, seq_hi, 0x00, 0x00, eth_hi, eth_lo].
+  uint8_t *awdl = out + 34;
+  awdl[0] = 0x03u;
+  awdl[1] = 0x04u;
+  awdl[2] = uint8_t(awdlSeq & 0xffu);
+  awdl[3] = uint8_t((awdlSeq >> 8) & 0xffu);
+  awdl[4] = 0x00u;
+  awdl[5] = 0x00u;
+  awdl[6] = uint8_t((etherType >> 8) & 0xffu);
+  awdl[7] = uint8_t(etherType & 0xffu);
+  if (payloadLen) __builtin_memcpy(out + 42, payload, payloadLen);
   return total;
 }
 
@@ -381,12 +424,13 @@ struct WifiPeerTable {
     const int idx = findByVdevMac(vdevId, mac);
     if (idx < 0) return false;
     PeerSlot &s = slots[idx];
-    if (s.state != PeerState::Creating && s.state != PeerState::Active) return false;
+    const bool hadNoPeerId = (s.peerId == 0xffffu);
     s.peerId = peerId;
     s.hwPeerId = hwPeerId;
     s.astHash = astHash;
     s.hasSearch = hasSearch;
-    s.state = PeerState::Active;
+    if (s.state == PeerState::Creating) s.state = PeerState::Active;
+    else if (s.state == PeerState::Deleting && hadNoPeerId) s.unmapSeen = false;
     return true;
   }
 

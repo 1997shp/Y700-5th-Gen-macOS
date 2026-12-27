@@ -638,7 +638,7 @@ constexpr uint32_t kWmiCfgFlags2 = (1u << 9) | (1u << 18);
 constexpr uint32_t kWmiMaxMemRequests = 32;       // how many the firmware may ask for in its service-ready event
 constexpr uint32_t kWmiPdevIdSoc = 0;
 // A station virtual device, and the scan this level runs on it.
-constexpr uint32_t kWmiVdevTypeStation = 2, kWmiVdevSubtypeNone = 0;
+constexpr uint32_t kWmiVdevTypeAp = 1, kWmiVdevTypeStation = 2, kWmiVdevSubtypeNone = 0;
 constexpr uint32_t kWmiBandCount = 2;             // the stream entries a virtual device carries: 2.4 GHz and 5 GHz
 constexpr uint32_t kWmiVdevStatsIdInvalid = 0xff;
 constexpr uint32_t kWmiStartScanWords = 39;       // the start-scan structure's words after its TLV header
@@ -898,7 +898,7 @@ constexpr uint32_t kWmiStaPsOff = 0, kWmiStaPsOn = 1;
 // A peer (WMI_PEER_CREATE): device, the peer's address (two words), its type (0 default); then an array holding one
 // multi-link parameter structure (its header and a flags word, zero: not a multi-link peer), which this firmware's own host
 // always sends. Delete: device and address. A peer parameter (WMI_PEER_SET_PARAM): device, address, parameter, value.
-constexpr uint32_t kWmiPeerTypeDefault = 0;
+constexpr uint32_t kWmiPeerTypeDefault = 0, kWmiPeerTypeSelf = 1;
 constexpr uint32_t kWmiPeerParamAuthorize = 3;
 // The peer's association (WMI_PEER_ASSOC): the fixed structure is 61 words after its header — the address (0-1), device (2), a
 // new association (3), the association identifier (4), the flags (5), the capability (6), the listen interval (7), HT
@@ -1069,9 +1069,11 @@ constexpr uint32_t kDpReoHashAllSw1 = 0x11111111u;
 // 1 native Wi-Fi, 2 Ethernet), encryption (6:3), index lookup (9), address X search (10), address Y search (11), mesh (13:12),
 // vdev identifier check (14), radio (16:15). A station's bank: Ethernet, index lookup, address Y search, the vdev check.
 constexpr uint32_t kDpTclBankConfig = 0x00a4408c;
-constexpr uint32_t kDpBankEncapEthernet = 2u << 1, kDpBankIndexLookup = 1u << 9, kDpBankAddrY = 1u << 11,
+constexpr uint32_t kDpBankEncapRaw = 0u << 1, kDpBankEncapNativeWifi = 1u << 1, kDpBankEncapEthernet = 2u << 1,
+                   kDpBankIndexLookup = 1u << 9, kDpBankAddrX = 1u << 10, kDpBankAddrY = 1u << 11,
                    kDpBankVdevCheck = 1u << 14;
 constexpr uint32_t kDpBankStation = kDpBankEncapEthernet | kDpBankIndexLookup | kDpBankAddrY | kDpBankVdevCheck;
+constexpr uint32_t kDpBankAwdlRaw = kDpBankEncapRaw | kDpBankAddrX | kDpBankAddrY | kDpBankVdevCheck;
 // A transmit descriptor (TCL data command, 8 words): the buffer (address low; address high 7:0, its manager 11:8 = 5 "software
 // 0", a cookie of ours 31:12); info0 (desc type 1: 0 a buffer, bank 7:2); info1 the TCL metadata in 31:16 (type 1 "vdev
 // based" 1:0, vdev 10:3, radio 12:11); info2 the length (15:0), "to firmware" (21), the packet offset (31:23); info3 "overwrite

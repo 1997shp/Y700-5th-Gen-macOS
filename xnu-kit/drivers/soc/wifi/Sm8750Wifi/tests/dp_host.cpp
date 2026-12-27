@@ -444,6 +444,67 @@ int main()
     *dp.linkReturn.theirs = 0;
   }
 
+  // ---- an exception whose buffers fill two link descriptors: it waits until SW2WBM0 has room for both
+  {
+    const uint32_t idxA = 10, idxB = 11;
+    uint8_t *linkA = dp.linkVa + idxA * kDpLinkDescBytes;
+    uint8_t *linkB = dp.linkVa + idxB * kDpLinkDescBytes;
+    std::memset(linkA, 0, kDpLinkDescBytes);
+    std::memset(linkB, 0, kDpLinkDescBytes);
+    auto fillMsdu = [&](uint8_t *link, uint32_t slot, uint32_t cookie) {
+      uint8_t *info = link + kDpLinkMsduAt + slot * kDpLinkMsduBytes;
+      put32(info, uint32_t(rx.refillBus[cookie]));
+      put32(info + 4, (uint32_t(rx.refillBus[cookie] >> 32) & 0xffu) | kDpRbmSw1 << 8 | cookie << 12);
+    };
+    fillMsdu(linkA, 0, 40);
+    fillMsdu(linkA, 1, 41);
+    const uint64_t busA = dp.linkBus + idxA * kDpLinkDescBytes;
+    const uint64_t busB = dp.linkBus + idxB * kDpLinkDescBytes;
+    put32(linkA + kDpLinkNextAt + 0, uint32_t(busB));
+    put32(linkA + kDpLinkNextAt + 4, (uint32_t(busB >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxB << 12);
+    fillMsdu(linkB, 0, 42);
+
+    uint8_t *e = dp.reoExc.va + dp.reoExc.ours * dp.reoExc.words * 4;
+    put32(e + 0, uint32_t(busA));
+    put32(e + 4, (uint32_t(busA >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxA << 12);
+    put32(e + 28, kDpReoBufTypeLinkDesc | 2u << kDpReoPushShift | 7u << kDpReoErrShift);
+
+    // room for one of the two
+    const uint32_t excOursBefore = dp.reoExc.ours;
+    const uint32_t excEntriesBefore = dp.st.excEntries;
+    const uint32_t excLinksBefore = dp.st.excLinks;
+    const uint32_t excRetBefore = dp.st.excLinksReturned;
+    const uint32_t excFullBefore = dp.st.excLinkReturnFull;
+    const uint32_t excBufBefore = dp.st.excBufRecycled;
+    const uint32_t postedBefore = rx.refillPosted;
+    dp.linkReturn.ours = dp.linkReturn.entries - 2;
+    *dp.linkReturn.theirs = 0;
+    const uint32_t retStart = dp.linkReturn.ours;
+    *dp.reoExc.theirs = ((excOursBefore + 1) % dp.reoExc.entries) * dp.reoExc.words;
+    CHECK(!dpTrafficPending(dp) && dpWaitsForRoom(dp));
+    CHECK(dpPoll(dp, io, deliver) == 0);
+    CHECK(dp.reoExc.ours == excOursBefore && dp.st.excEntries == excEntriesBefore);
+    CHECK(dp.st.excLinkReturnFull == excFullBefore + 1 && dp.st.excLinksReturned == excRetBefore);
+    CHECK(dp.st.excBufRecycled == excBufBefore && rx.refillPosted == postedBefore);
+
+    // room for both
+    *dp.linkReturn.theirs = dp.linkReturn.words;
+    CHECK(dpTrafficPending(dp));
+    CHECK(dpPoll(dp, io, deliver) == 1);
+    CHECK(!dpTrafficPending(dp) && !dpWaitsForRoom(dp));
+    CHECK(dp.reoExc.ours == (excOursBefore + 1) % dp.reoExc.entries);
+    CHECK(dp.st.excEntries == excEntriesBefore + 1);
+    CHECK(dp.st.excLinks == excLinksBefore + 2 && dp.st.excLinksReturned == excRetBefore + 2);
+    CHECK(dp.st.excBufRecycled == excBufBefore + 3 && rx.refillPosted == postedBefore + 3);
+    const uint8_t *cmdA = dp.linkReturn.va + retStart * dp.linkReturn.words * 4;
+    const uint8_t *cmdB = dp.linkReturn.va + ((retStart + 1) % dp.linkReturn.entries) * dp.linkReturn.words * 4;
+    CHECK(get32(cmdA + 0) == uint32_t(busA));
+    CHECK(get32(cmdA + 4) == ((uint32_t(busA >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxA << 12));
+    CHECK(get32(cmdB + 0) == uint32_t(busB));
+    CHECK(get32(cmdB + 4) == ((uint32_t(busB >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idxB << 12));
+    *dp.linkReturn.theirs = 0;
+  }
+
   // ---- the peer map's search entry (the second and third forms) and the first form's none
   {
     HttRx h;
@@ -927,6 +988,47 @@ int main()
     CHECK(httRefillReturn(rx, 0, rx.refillBus[0]) && !dpTrafficPending(dp));
     *burstRefill.tail = burstRefill.ours * burstRefill.entryWords;
     CHECK(dpTrafficPending(dp) && dpPoll(dp, io, deliver) == 0 && !dpTrafficPending(dp));
+  }
+
+  // ---- AWDL hardware TCL Bank 1 RAW transmit (independent of en0 txReady, fair-share cap, separate completion stats)
+  {
+    arena.used = 0;
+    CHECK(httPlan(rx, arena, true) && dpPlan(dp, arena, &rx));
+    httFill(rx);
+    dpProgram(dp, io);
+    CHECK(!dp.txReady && !dp.awdlTxReady);
+    // Program Bank 1 RAW while en0 is disconnected (dp.txReady == false).
+    dpAwdlTxSetup(dp, io, 1u, 0u);
+    CHECK(dp.awdlTxReady && !dp.txReady);
+    CHECK(chip.regs[kDpTclBankConfig + 4] == kDpBankAwdlRaw);
+    uint8_t rawQos[64] = {};
+    rawQos[0] = 0x88u;  // 802.11 QoS-Data
+    CHECK(dpStageAwdlTx(dp, rawQos, sizeof rawQos));
+    CHECK(dp.awdlTxInFlight == 1u && dp.st.awdlTxFrames == 1u && dp.st.awdlTxBytes == sizeof rawQos);
+    // Verify descriptor uses Bank 1 (bit 2), VDEV 1 (bits 31:24 of word 5), and AST searchIndex=0 (word 6).
+    const uint8_t *e = dp.tcl.va + ((dp.tcl.ours + dp.tcl.entries - 1) % dp.tcl.entries) * dp.tcl.words * 4;
+    CHECK(get32(e + 8) == (1u << kDpTclBankShift));
+    CHECK((get32(e + 20) >> kDpTclVdevShift) == 1u);
+    CHECK(get32(e + 24) == 0u);
+    const uint32_t cookie = dpdetail::cookieOf(e);
+    CHECK(cookie < kDpTxBuffers && dp.tx[cookie].busy && dp.tx[cookie].isAwdl);
+    dpFlushTx(dp, io);
+    // Complete via WBM2SW0 and verify AWDL completion stats stay separate from en0 STA stats.
+    uint8_t *ce = dp.txComp.va + 0 * dp.txComp.words * 4;
+    put32(ce + 0, uint32_t(dp.tx[cookie].bus & 0xffffffffu));
+    put32(ce + 4, uint32_t((dp.tx[cookie].bus >> 32) & 0xffu) | (cookie << 12));
+    put32(ce + 8, kDpRelSrcTqm | (0u << kDpTqmReasonShift));
+    *dp.txComp.theirs = 1 * dp.txComp.words;
+    CHECK(dpReapTx(dp, io) == 1u);
+    CHECK(dp.awdlTxInFlight == 0u && dp.st.awdlTxAcked == 1u && dp.st.txAcked == 0u);
+    CHECK(!dp.tx[cookie].busy && !dp.tx[cookie].isAwdl);
+    // Disconnecting en0 via dpTxStop() must NOT disable AWDL TCL TX.
+    dpTxSetup(dp, io, 0u, 0u, 0u, 0u);
+    CHECK(dp.txReady && dp.awdlTxReady && chip.regs[kDpTclBankConfig] == kDpBankStation);
+    dpTxStop(dp);
+    CHECK(!dp.txReady && dp.awdlTxReady);
+    dpAwdlTxStop(dp);
+    CHECK(!dp.awdlTxReady);
   }
 
   std::free(window);
