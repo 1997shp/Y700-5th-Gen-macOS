@@ -145,6 +145,7 @@ struct BaldurBtHciShim {
   uint16_t bcmAdvExpectOp = 0;
   uint8_t bcmAdvHandle = 0;
   bool bcmAdvNeedRand = false;
+  bool bcmAdvExtDisallowed = false;  // Latched on WCN7860 0x0c (Command Disallowed) in Legacy LE mode; cleared on HCI_Reset
   uint8_t bcmAdvHold[8] = {};
   size_t bcmAdvHoldLen = 0;
   uint8_t bcmAdvFlush[8] = {};
@@ -177,6 +178,7 @@ struct BaldurBtHciShim {
     scanFlushLen = 0;
     bcmAdvTrans = BcmAdvTrans::Idle;
     bcmAdvNeedRand = false;
+    bcmAdvExtDisallowed = false;
     bcmAdvHoldLen = 0;
     bcmAdvFlushPos = 0;
     bcmAdvFlushLen = 0;
@@ -208,6 +210,7 @@ struct BaldurBtHciShim {
     }
     bcmAdvTrans = BcmAdvTrans::Idle;
     bcmAdvNeedRand = false;
+    bcmAdvExtDisallowed = false;
     bcmAdvHoldLen = 0;
     bcmAdvFlushPos = 0;
     bcmAdvFlushLen = 0;
@@ -786,6 +789,14 @@ struct BaldurBtHciShim {
   void onBcmAdvTransComplete(uint8_t ncmd, uint8_t status)
   {
     const uint8_t h = bcmAdvHandle;
+    // WCN7860 returns 0x0c (Command Disallowed) to Extended Advertising commands (0x2035..0x203c)
+    // once any Legacy LE command was issued since HCI_Reset. Latch and return 0x00 so bluetoothd
+    // does not enter a tight 0xfd4d -> 0x2039=0x0c retry storm (burning ~14% CPU and 240k+ IRQs).
+    if (status == 0x0cu && bcmAdvExpectOp >= 0x2035u && bcmAdvExpectOp <= 0x203cu) {
+      bcmAdvExtDisallowed = true;
+      completeBcmAdvReply(ncmd, 0x00u);
+      return;
+    }
     if (bcmAdvTrans == BcmAdvTrans::WaitCmd) {
       if (bcmAdvExpectOp == 0x2036u) {
         if (status == 0x00u && h < kMaxAdvSets) {
@@ -907,8 +918,9 @@ struct BaldurBtHciShim {
       if (h >= kMaxAdvSets) return replySimple(0x42u);
       bcmAdvAllocatedMask &= ~uint16_t(1u << h);
       bcmAdvAddrType[h] = 0;
-      if ((advSetCreatedMask & uint16_t(1u << h)) == 0u) {
+      if (bcmAdvExtDisallowed || (advSetCreatedMask & uint16_t(1u << h)) == 0u) {
         advSetRandomMask &= ~(uint64_t(1) << h);
+        advSetCreatedMask &= ~uint16_t(1u << h);
         advSetRandCachedMask &= ~uint16_t(1u << h);
         advSetRandAppliedMask &= ~uint16_t(1u << h);
         return replySimple(0x00u);
@@ -931,15 +943,20 @@ struct BaldurBtHciShim {
       return 1;
     }
 
-    if (opcode == 0xfd4au) {  // _BCM_SetMultipleAdvInstanceParams(inst[1], min[2], max[2], type[1], ch[1], fp[1])
-      if (plen != 8u) return replySimple(0x12u);
+    if (opcode == 0xfd4au) {  // _BCM_SetMultipleAdvInstanceParams(inst[1], min[2], max[2], type[1], ch[1], fp[1], ...)
+      if (plen < 8u) return replySimple(0x12u);
       const uint8_t h = params[0];
       if (h >= kMaxAdvSets) return replySimple(0x42u);
+      if (bcmAdvExtDisallowed) return replySimple(0x00u);
       // Copy all parameter bytes before overwriting txBuf (params aliases txBuf + 4).
-      const uint8_t minLo = params[1];
-      const uint8_t minHi = params[2];
-      const uint8_t maxLo = params[3];
-      const uint8_t maxHi = params[4];
+      uint16_t minInt = uint16_t(params[1]) | (uint16_t(params[2]) << 8);
+      uint16_t maxInt = uint16_t(params[3]) | (uint16_t(params[4]) << 8);
+      if (minInt < 0x0020u) minInt = 0x0020u;
+      if (maxInt < minInt) maxInt = minInt;
+      const uint8_t minLo = uint8_t(minInt & 0xffu);
+      const uint8_t minHi = uint8_t(minInt >> 8);
+      const uint8_t maxLo = uint8_t(maxInt & 0xffu);
+      const uint8_t maxHi = uint8_t(maxInt >> 8);
       const uint8_t advType = params[5];
       const uint8_t chRaw = params[6];
       const uint8_t filterPolicy = uint8_t(params[7] & 0x03u);
@@ -992,6 +1009,7 @@ struct BaldurBtHciShim {
       if (plen < 2u || plen > 33u) return replySimple(0x12u);
       const uint8_t h = params[0];
       if (h >= kMaxAdvSets) return replySimple(0x42u);
+      if (bcmAdvExtDisallowed) return replySimple(0x00u);
       uint8_t dlen = params[1];
       if (dlen > 31u) dlen = 31u;
       if (size_t(dlen) > size_t(plen - 2u)) dlen = uint8_t(plen - 2u);
@@ -1021,13 +1039,16 @@ struct BaldurBtHciShim {
       return 1;
     }
 
-    if (opcode == 0xfd4du) {  // _BCM_SetMultipleAdvInstanceEnable(inst[1], en[1], dur_ms[4], restart[1])
-      if (plen != 7u) return replySimple(0x12u);
+    if (opcode == 0xfd4du) {  // _BCM_SetMultipleAdvInstanceEnable(inst[1], en[1], [dur_ms[4], restart[1]])
+      if (plen < 2u) return replySimple(0x12u);
       const uint8_t h = params[0];
       if (h >= kMaxAdvSets) return replySimple(0x42u);
+      if (bcmAdvExtDisallowed) return replySimple(0x00u);
       const uint8_t en = params[1] ? 0x01u : 0x00u;
-      const uint32_t durMs = uint32_t(params[2]) | (uint32_t(params[3]) << 8) |
-                             (uint32_t(params[4]) << 16) | (uint32_t(params[5]) << 24);
+      const uint32_t durMs = (plen >= 6u)
+                                 ? (uint32_t(params[2]) | (uint32_t(params[3]) << 8) |
+                                    (uint32_t(params[4]) << 16) | (uint32_t(params[5]) << 24))
+                                 : 0u;
       uint32_t dur10 = durMs ? ((durMs + 9u) / 10u) : 0u;
       if (dur10 > 0xffffu) dur10 = 0xffffu;
       txBuf[0] = 0x01u;

@@ -283,9 +283,9 @@ void readArgs()
   if (gArgs.l8blocks >= kDpBlocks) gArgs.l8blocks = kDpBlocks - 1;
   gArgs.l8tracems = bootArg("sm8750-wifi-l8tracems", 5);
   if (gArgs.l8tracems > 2000) gArgs.l8tracems = 5;
-  // sm8750-wifi-awdl-tx=1 (default): AWDL uses beaconless WMI_VDEV_TYPE_AP + TCL Bank 1 RAW hardware data TX;
-  // =0: legacy WMI_VDEV_TYPE_STA + WMI_MGMT_TX_SEND fallback.
-  gArgs.awdlTx = bootArg("sm8750-wifi-awdl-tx", 1);
+  // sm8750-wifi-awdl-tx=0 (default): proven WCN7860 WMI_VDEV_TYPE_STA + NativeWifi path;
+  // =1: experimental WMI_VDEV_TYPE_AP + TCL Bank 1 RAW path (triggers Q6 assert on stock WCN7860 FW, #11).
+  gArgs.awdlTx = bootArg("sm8750-wifi-awdl-tx", 0);
   // For daily use (after boot 10i): sm8750-wifi-sleepoff=1 powers the radio off at a system sleep, as every level before 8 does
   // (and it stays off until the next boot); by default at level 8 the radio stays on through the sleep (suspend-to-idle: the
   // chip keeps its association by itself, or the rejoin below takes it up again at the wake). sm8750-wifi-rejoin=0: when an

@@ -1,5 +1,20 @@
 # 更新日志 (Changelog)
 
+## [v0.2.14] - 2026-12-28
+
+> 紧急修复 `v0.2.13` 中 WCN7860 固件崩溃循环导致 `en0` 断网（Issue #11），同时修复 `BaldurBtHciShim` 中 BLE MultiAdv 翻译触发 `status 712`（`0x12`）与 Legacy LE 模式下 `0x2036`/`0x2039=0x0c` 高频重试风暴（`bluetoothd` 占 14% CPU / 24 万次中断）。Wi-Fi 稳态恢复已在 16 GB 实机 `macos_nvram` 日志验证通过，蓝牙风暴修复已通过 ASan/UBSan 宿主回归测试与 arm64e 内核集合链接校验；启动异常时重启即自动回退 Android。
+
+### 修复
+- **修复 WCN7860 固件崩溃循环 (`Sm8750Wifi.cpp`, Issue #11)**：
+  - 根因：`v0.2.13` 默认启用 `WMI_VDEV_TYPE_AP` + `TX_ENCAP_TYPE=RAW` 路径，在 WCN7860 `ath12k` 固件上触发 Q6 固件断言（`the firmware died`），导致 `en0` 关联后瞬间掉线并陷入重启循环。
+  - 修复：将 `sm8750-wifi-awdl-tx` 默认改回 `0`（稳态 `WMI_VDEV_TYPE_STA` + `NativeWifi` 路径），保留 `v0.2.13` 合入的全部 8 项上游 `onepluspad-2pro-macos` Wi-Fi / `Sm8750AirLink` 修复与 `kAwdlInboxDataCap = 128` 邮箱扩容；实机日志确认 `en0` 正常 `active`、零崩溃、`Sm8750AirLinkState = awdl0-active`。
+- **修复蓝牙 BLE MultiAdv `status 712` 与 `0x2036`/`0x2039=0x0c` 重试风暴 (`BaldurBtHciShim.h`, Issue #11)**：
+  - 放宽 `0xfd4a`（`plen >= 8u`）与 `0xfd4d`（`plen >= 2u`）参数长度校验并对广播间隔钳位 `>= 0x0020`，修复 `StartAdvertising` 报 `status 712` (`0x12`)。
+  - 实机 `macos_nvram` 日志显示 WCN7860 在进入 Legacy LE 模式后对 Extended Advertising（`0x2036`/`0x2039`）持续返回 `0x0c`（`Command Disallowed`），导致 `bluetoothd` 在 90 秒内高频重试 24.3 万次并占用 14% CPU；新增 `bcmAdvExtDisallowed` 锁存（在 `HCI_Reset` 时清除），首次收到 `0x0c` 后本地返回 `0x00` 彻底消除重试风暴。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.13] - 2026-12-28
 
 > 参考上游项目重写隔空投送（AirDrop / AWDL）驱动数据面，解决原驱动走控制面 `WMI_MGMT_TX_SEND`（6 Mbps 传统速率、每轮单帧、16 帧邮箱上限）导致的传输速率低下问题；同时同步上游 `onepluspad-2pro-macos` Wi-Fi 与 `Sm8750AirLink` 修复。全部驱动改动已通过 ASan/UBSan 宿主回归测试、ABI/PAC 门禁与 arm64e 内核集合链接校验，**完整镜像尚待实机验收**；启动异常时重启即自动回退 Android。
