@@ -108,16 +108,29 @@ PY
       echo \"WARNING: /data/adb/baldur-set-tries1 not found; module installed but Slot B not armed.\"
       exit 0
     fi
+    BOOT_A_DEV=\$(readlink -f /dev/block/by-name/boot_a)
+    BOOT_LUN=\$(echo \"\$BOOT_A_DEV\" | sed \"s/[0-9]*\$//\")
+    if [ -z \"\$BOOT_LUN\" ] || [ ! -b \"\$BOOT_LUN\" ]; then
+      echo \"ERROR: Invalid BOOT_LUN=\$BOOT_LUN (from boot_a=\$BOOT_A_DEV)!\"
+      exit 1
+    fi
     service call android.hardware.boot.IBootControl/default 9 i32 1
-    blockdev --flushbufs /dev/block/sde
-    DRY_OUT=\$(/data/adb/baldur-set-tries1 /dev/block/sde --dry 2>&1)
+    blockdev --flushbufs \"\$BOOT_LUN\"
+    DRY_OUT=\$(/data/adb/baldur-set-tries1 \"\$BOOT_LUN\" --dry 2>&1)
     echo \"\$DRY_OUT\"
     if ! echo \"\$DRY_OUT\" | grep -q \"DRY RUN OK\"; then
       echo \"ERROR: --dry gate failed; reverting active slot to Slot A!\"
       service call android.hardware.boot.IBootControl/default 9 i32 0
       exit 1
     fi
-    /data/adb/baldur-set-tries1 /dev/block/sde
+    SET_OUT=\$(/data/adb/baldur-set-tries1 \"\$BOOT_LUN\" 2>&1)
+    echo \"\$SET_OUT\"
+    if ! echo \"\$SET_OUT\" | grep -q \"SET_TRIES1_OK!\"; then
+      echo \"ERROR: baldur-set-tries1 failed; reverting active slot to Slot A!\"
+      service call android.hardware.boot.IBootControl/default 9 i32 0
+      exit 1
+    fi
+    blockdev --flushbufs \"\$BOOT_LUN\"
     echo \"ALL_DEPLOYED_AND_ARMED\"
   '"
 }

@@ -294,7 +294,7 @@ inline EdidStatus parseDisplayIdTile(EdidTile &tile, const uint8_t *payload, siz
   return EdidStatus::Ok;
 }
 
-inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block)
+inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block, bool vxPadding = false)
 {
   const size_t end = 5 + size_t(block[2]); // DisplayID checksum follows the payload
   if (end >= kEdidBlockBytes - 1) return EdidStatus::BadExtension;
@@ -305,6 +305,7 @@ inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block)
 
   const unsigned version = block[1] >> 4;
   for (size_t offset = 5; offset < end;) {
+    if (vxPadding && offset == 68 && allZero(block + offset, end - offset)) break;
     if (end - offset < 3) return EdidStatus::BadExtension;
     const unsigned tag = block[offset], revision = block[offset + 1], length = block[offset + 2];
     offset += 3;
@@ -371,8 +372,14 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
     if (!block[0]) return EdidStatus::BadExtension;
     if (block[0] == 2) status = parseCta(parsed, block);
     if (block[0] == 0x70) {
+      // ViewSonic VX2758-2K-PRO: standalone DisplayID 1.2, product type 0,
+      // one 60-byte Type I timing block and 58 bytes of zero padding.
+      const bool vx = pnp == 0x5a63 && parsed.productCode == 0x1f3f &&
+          length == 384 && offset == 256 && bytes[128] == 2 && !displayIdVersion &&
+          block[1] == 0x12 && block[2] == 121 && !block[3] && !block[4] &&
+          block[5] == 3 && block[6] == 1 && block[7] == 60 && allZero(block + 68, 58);
       if (!displayIdVersion) {
-        if (!block[1] || !block[3]) return EdidStatus::BadExtension;
+        if (!block[1] || (!block[3] && !vx)) return EdidStatus::BadExtension;
         displayIdVersion = block[1];
         displayIdSectionsLeft = block[4];
       } else {
@@ -380,7 +387,7 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
           return EdidStatus::BadExtension;
         --displayIdSectionsLeft;
       }
-      status = parseDisplayId(parsed, block);
+      status = parseDisplayId(parsed, block, vx);
     }
     if (status != EdidStatus::Ok) return status;
   }
