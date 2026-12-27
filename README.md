@@ -195,8 +195,8 @@ gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.g
 │   ├── drivers/soc/          # BaldurGpu (Adreno 840)、BaldurAudio (AW88461+WCD9395)、Sm8750Thermal/Dp/Video/Wifi/BT/UsbHost/Sensors/Power/Ufs
 │   ├── kernel/patches/       # XNU SM8850 + baldur 补丁序列（含 PMK8850 RTC / PSCI cpuidle）
 │   └── userland/             # sm8750-wifi-join / supplicant / NativeAdrenoMetal
-├── tools/                    # baldur-osk、baldur-set-tries1、打包/分区/构建脚本，以及社区实用工具（baldur-boot-gui / baldur-power-policy / baldur-status / baldur-tcc-statustrio / baldur-wifi-awdl-fix）
-├── docs/                     # 刷机、双系统、免解 BL、Windows AI 装机提示词、源码编译，以及社区修复与调优文档
+├── tools/                    # baldur-osk、baldur-set-tries1、打包/分区/构建脚本，以及社区实用工具（baldur-boot-gui / baldur-power-policy / baldur-status / baldur-tcc-statustrio / baldur-uuremote / baldur-deskflow-bridge / baldur-wifi-awdl-fix）
+├── docs/                     # 刷机、双系统、免解 BL、Windows AI 装机提示词、源码编译，以及社区修复与调优文档（含 [UU 远程防闪退](docs/UUREMOTE_CRASH_FIX.md) / [Deskflow 跨设备手势桥接](docs/DESKFLOW_GESTURE_BRIDGE.md)）
 ├── PORTING_STATUS.md         # 逐子系统技术架构与移植状态
 ├── CHANGELOG.md              # 版本变更记录
 └── AGENTS.md                 # AI 助手操作红线规范
