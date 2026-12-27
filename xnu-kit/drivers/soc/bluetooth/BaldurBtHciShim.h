@@ -118,6 +118,7 @@ struct BaldurBtHciShim {
   enum class ScanTrans : uint8_t { Idle = 0, WaitDisable, WaitParams, WaitFinalEnable };
   ScanTrans scanTrans = ScanTrans::Idle;
   bool leScanActive = false;
+  uint16_t scanReplyOpcode = 0xfdd0u;
   uint8_t scanReplySub2 = 0x01u;
   uint8_t scanTargetEnable = 0;
   uint8_t scanTargetFilterDup = 0;
@@ -131,6 +132,26 @@ struct BaldurBtHciShim {
   size_t scanFlushLen = 0;
   uint64_t scanTranslated = 0;
 
+  // Sequenced translation for Broadcom legacy MultiAdv VSCs (_BCM_CreateMultipleAdvInstance 0xfd48
+  // through _BCM_UpdateMultipleAdvInstanceAddress 0xfd4e) into standard BT 5.0 Extended Advertising
+  // commands (0x2035..0x203c) when macOS 27.3 bluetoothd locks enableBTSpecAdvertisingSets=0 before
+  // reporting "Chipset changed to BCM_4388C2".
+  enum class BcmAdvTrans : uint8_t { Idle = 0, WaitCmd, WaitSetRand };
+  BcmAdvTrans bcmAdvTrans = BcmAdvTrans::Idle;
+  uint16_t bcmAdvAllocatedMask = 0;
+  uint8_t bcmAdvAddrType[kMaxAdvSets] = {};
+  uint8_t bcmAdvAddr[kMaxAdvSets][6] = {};
+  uint16_t bcmAdvReplyOp = 0;
+  uint16_t bcmAdvExpectOp = 0;
+  uint8_t bcmAdvHandle = 0;
+  bool bcmAdvNeedRand = false;
+  uint8_t bcmAdvHold[8] = {};
+  size_t bcmAdvHoldLen = 0;
+  uint8_t bcmAdvFlush[8] = {};
+  size_t bcmAdvFlushPos = 0;
+  size_t bcmAdvFlushLen = 0;
+  uint64_t bcmAdvTranslated = 0;
+
   // Discards client-scoped TX partial state and queued synthetic replies on /dev/cu.BLTH close
   // while keeping rxFramer synchronized with the controller's continuous UART byte stream.
   void resetSession()
@@ -141,6 +162,8 @@ struct BaldurBtHciShim {
     for (size_t i = 0; i < advRandHoldLen; ++i) (void)filterRxByte(rxFramer, advRandHold[i]);
     for (size_t i = scanFlushPos; i < scanFlushLen; ++i) (void)filterRxByte(rxFramer, scanFlush[i]);
     for (size_t i = 0; i < scanHoldLen; ++i) (void)filterRxByte(rxFramer, scanHold[i]);
+    for (size_t i = bcmAdvFlushPos; i < bcmAdvFlushLen; ++i) (void)filterRxByte(rxFramer, bcmAdvFlush[i]);
+    for (size_t i = 0; i < bcmAdvHoldLen; ++i) (void)filterRxByte(rxFramer, bcmAdvHold[i]);
     txHave = 0;
     txNeed = 0;
     txDiscard = 0;
@@ -152,6 +175,11 @@ struct BaldurBtHciShim {
     scanHoldLen = 0;
     scanFlushPos = 0;
     scanFlushLen = 0;
+    bcmAdvTrans = BcmAdvTrans::Idle;
+    bcmAdvNeedRand = false;
+    bcmAdvHoldLen = 0;
+    bcmAdvFlushPos = 0;
+    bcmAdvFlushLen = 0;
     advRandTrans = AdvRandTrans::Idle;
     advRandNeedReplay = false;
     advRandHoldLen = 0;
@@ -173,6 +201,16 @@ struct BaldurBtHciShim {
     advSetCreatedMask = 0;
     advSetRandCachedMask = 0;
     advSetRandAppliedMask = 0;
+    bcmAdvAllocatedMask = 0;
+    for (size_t h = 0; h < kMaxAdvSets; ++h) {
+      bcmAdvAddrType[h] = 0;
+      for (size_t i = 0; i < 6; ++i) bcmAdvAddr[h][i] = 0;
+    }
+    bcmAdvTrans = BcmAdvTrans::Idle;
+    bcmAdvNeedRand = false;
+    bcmAdvHoldLen = 0;
+    bcmAdvFlushPos = 0;
+    bcmAdvFlushLen = 0;
     pendingSetRandHead = 0;
     pendingSetRandCount = 0;
     pendingRemoveHead = 0;
@@ -244,12 +282,14 @@ struct BaldurBtHciShim {
   bool txPending() const
   {
     return txReady || txHave != 0 || txDiscard != 0 || synthTxLen != 0 ||
-           scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle;
+           scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle ||
+           bcmAdvTrans != BcmAdvTrans::Idle;
   }
   bool hasTxWork() const { return txReady || synthTxLen != 0; }
   bool hasDrainableRx() const
   {
-    return scanFlushLen != 0 || advRandFlushLen != 0 || (rxLen != 0 && rxFramer.pos == 0);
+    return scanFlushLen != 0 || advRandFlushLen != 0 || bcmAdvFlushLen != 0 ||
+           (rxLen != 0 && rxFramer.pos == 0);
   }
   bool hasReadyWork() const { return hasTxWork() || hasDrainableRx(); }
   size_t rxAvailable() const { return rxLen; }
@@ -601,10 +641,12 @@ struct BaldurBtHciShim {
     synthTxLen = len;
   }
 
-  void completeSrsScanReply(uint8_t ncmd, uint8_t status)
+  void completeScanReply(uint8_t ncmd, uint8_t status)
   {
-    const uint8_t ev[9] = {0x04u, 0x0eu, 0x06u, ncmd, 0xd0u, 0xfdu, status, 0x04u, scanReplySub2};
-    (void)enqueueRx(ev, sizeof(ev));
+    const bool srs = scanReplyOpcode == 0xfdd0u;
+    const uint8_t ev[9] = {0x04u, 0x0eu, uint8_t(srs ? 0x06u : 0x04u), ncmd, uint8_t(scanReplyOpcode & 0xffu),
+                           uint8_t(scanReplyOpcode >> 8), status, 0x04u, scanReplySub2};
+    (void)enqueueRx(ev, srs ? 9u : 7u);
     scanTrans = ScanTrans::Idle;
   }
 
@@ -617,7 +659,7 @@ struct BaldurBtHciShim {
     } else if (scanTrans == ScanTrans::WaitParams) {
       if (status != 0x00u) {
         leScanActive = false;
-        completeSrsScanReply(ncmd, status);
+        completeScanReply(ncmd, status);
       } else {
         uint8_t enCmd[10];
         buildExtScanEnable(enCmd, 1u, scanTargetFilterDup);
@@ -626,8 +668,28 @@ struct BaldurBtHciShim {
       }
     } else if (scanTrans == ScanTrans::WaitFinalEnable) {
       leScanActive = (scanTargetEnable != 0u) && (status == 0x00u);
-      completeSrsScanReply(ncmd, status);
+      completeScanReply(ncmd, status);
     }
+  }
+
+  void sendFinalScanEnable(uint8_t enable, uint8_t filterDup)
+  {
+    buildExtScanEnable(txBuf, enable, filterDup);
+    txHave = 10u;
+    txNeed = 10u;
+    txReady = true;
+    scanTrans = ScanTrans::WaitFinalEnable;
+  }
+
+  // _BCM_OlympicLESetScanEnable (0xfe29), which bluetoothd uses from the second power-on of one process on,
+  // when it has read the chip: enable and its cores, 1 legacy or 2 extended, filter duplicates.
+  void startBcmScanTranslation(const uint8_t *params)
+  {
+    scanReplyOpcode = 0xfe29u;
+    scanTargetEnable = params[0] ? 1u : 0u;
+    ++scanTranslated;
+    ++vscCount;
+    sendFinalScanEnable(scanTargetEnable, params[2]);
   }
 
   // Translates SRS _SRS_LESetScanEnable (0xfdd0 sub 0x04 0x01, plen=11) and
@@ -647,6 +709,7 @@ struct BaldurBtHciShim {
     if (window < 0x0004u) window = 0x0010u;
     if (window > interval) window = interval;
 
+    scanReplyOpcode = 0xfdd0u;
     scanReplySub2 = sub2;
     scanTargetEnable = enable;
     scanTargetFilterDup = filterDup;
@@ -654,11 +717,7 @@ struct BaldurBtHciShim {
     ++vscCount;
 
     if (!enable) {
-      buildExtScanEnable(txBuf, 0u, 0u);
-      txHave = 10u;
-      txNeed = 10u;
-      txReady = true;
-      scanTrans = ScanTrans::WaitFinalEnable;
+      sendFinalScanEnable(0u, 0u);
       return;
     }
 
@@ -715,6 +774,343 @@ struct BaldurBtHciShim {
     return false;
   }
 
+  void completeBcmAdvReply(uint8_t ncmd, uint8_t status)
+  {
+    const uint8_t ev[7] = {0x04u, 0x0eu, 0x04u, ncmd, uint8_t(bcmAdvReplyOp & 0xffu),
+                           uint8_t(bcmAdvReplyOp >> 8), status};
+    (void)enqueueRx(ev, sizeof(ev));
+    bcmAdvTrans = BcmAdvTrans::Idle;
+    bcmAdvNeedRand = false;
+  }
+
+  void onBcmAdvTransComplete(uint8_t ncmd, uint8_t status)
+  {
+    const uint8_t h = bcmAdvHandle;
+    if (bcmAdvTrans == BcmAdvTrans::WaitCmd) {
+      if (bcmAdvExpectOp == 0x2036u) {
+        if (status == 0x00u && h < kMaxAdvSets) {
+          advSetCreatedMask |= uint16_t(1u << h);
+          if (bcmAdvNeedRand) {
+            const uint8_t *addr = bcmAdvAddr[h];
+            uint8_t cmd[11] = {0x01u, 0x35u, 0x20u, 0x07u, h,
+                               addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]};
+            bcmAdvTrans = BcmAdvTrans::WaitSetRand;
+            bcmAdvExpectOp = 0x2035u;
+            bcmAdvNeedRand = false;
+            stageSynthTx(cmd, sizeof(cmd));
+            return;
+          }
+        }
+        completeBcmAdvReply(ncmd, status);
+      } else if (bcmAdvExpectOp == 0x2035u) {
+        if (status == 0x00u && h < kMaxAdvSets) {
+          advSetRandomMask |= (uint64_t(1) << h);
+          for (size_t i = 0; i < 6u; ++i) advSetRandAddr[h][i] = bcmAdvAddr[h][i];
+          advSetRandCachedMask |= uint16_t(1u << h);
+          advSetRandAppliedMask |= uint16_t(1u << h);
+        }
+        completeBcmAdvReply(ncmd, status);
+      } else if (bcmAdvExpectOp == 0x203cu) {
+        if (status == 0x00u && h < kMaxAdvSets) {
+          advSetRandomMask &= ~(uint64_t(1) << h);
+          advSetCreatedMask &= ~uint16_t(1u << h);
+          advSetRandCachedMask &= ~uint16_t(1u << h);
+          advSetRandAppliedMask &= ~uint16_t(1u << h);
+        }
+        completeBcmAdvReply(ncmd, status);
+      } else {
+        completeBcmAdvReply(ncmd, status);
+      }
+    } else if (bcmAdvTrans == BcmAdvTrans::WaitSetRand) {
+      if (status == 0x00u && h < kMaxAdvSets) {
+        advSetRandomMask |= (uint64_t(1) << h);
+        for (size_t i = 0; i < 6u; ++i) advSetRandAddr[h][i] = bcmAdvAddr[h][i];
+        advSetRandCachedMask |= uint16_t(1u << h);
+        advSetRandAppliedMask |= uint16_t(1u << h);
+      }
+      completeBcmAdvReply(ncmd, status);
+    }
+  }
+
+  // Translates Broadcom MultiAdv VSCs (0xfd48..0xfd4e) into standard BT 5.0 Extended Advertising
+  // commands (0x2035..0x203c). Returns:
+  //   0 = not a BCM MultiAdv VSC,
+  //   1 = txBuf holds translated HCI command to forward to WCN7860,
+  //   2 = handled locally with immediate Command Complete queued in rxBuf.
+  int tryHandleBcmMultiAdv(uint16_t opcode, const uint8_t *params, uint8_t plen)
+  {
+    if (opcode < 0xfd48u || opcode > 0xfd4eu) return 0;
+
+    auto replySimple = [&](uint8_t status) -> int {
+      const uint8_t ev[7] = {0x04u, 0x0eu, 0x04u, 0x01u, uint8_t(opcode & 0xffu),
+                             uint8_t(opcode >> 8), status};
+      if (!enqueueRx(ev, sizeof(ev))) return 0;
+      lastVscOp = opcode;
+      lastVscSub1 = plen >= 1u ? params[0] : 0u;
+      lastVscSub2 = plen >= 2u ? params[1] : 0u;
+      lastVscPlen = plen;
+      lastVscStatus = status;
+      ++vscCount;
+      ++bcmAdvTranslated;
+      return 2;
+    };
+
+    if (opcode == 0xfd48u) {  // _BCM_CreateMultipleAdvInstance(addr_type[1], addr[6])
+      if (plen != 7u) {
+        const uint8_t ev[8] = {0x04u, 0x0eu, 0x05u, 0x01u, 0x48u, 0xfdu, 0x12u, 0xffu};
+        if (!enqueueRx(ev, sizeof(ev))) return 0;
+        ++vscCount;
+        ++bcmAdvTranslated;
+        return 2;
+      }
+      int freeIdx = -1;
+      for (size_t i = 0; i < kMaxAdvSets; ++i) {
+        if ((bcmAdvAllocatedMask & uint16_t(1u << i)) == 0u) {
+          freeIdx = int(i);
+          break;
+        }
+      }
+      if (freeIdx < 0) {
+        const uint8_t ev[8] = {0x04u, 0x0eu, 0x05u, 0x01u, 0x48u, 0xfdu, 0x07u, 0xffu};
+        if (!enqueueRx(ev, sizeof(ev))) return 0;
+        lastVscOp = opcode;
+        lastVscStatus = 0x07u;
+        ++vscCount;
+        ++bcmAdvTranslated;
+        return 2;
+      }
+      const uint8_t h = uint8_t(freeIdx);
+      const uint8_t ev[8] = {0x04u, 0x0eu, 0x05u, 0x01u, 0x48u, 0xfdu, 0x00u, h};
+      if (!enqueueRx(ev, sizeof(ev))) return 0;
+      bcmAdvAllocatedMask |= uint16_t(1u << h);
+      bcmAdvAddrType[h] = params[0] ? 0x01u : 0x00u;
+      for (size_t i = 0; i < 6u; ++i) bcmAdvAddr[h][i] = params[1u + i];
+      if (bcmAdvAddrType[h] == 0x01u) {
+        advSetRandomMask |= (uint64_t(1) << h);
+        for (size_t i = 0; i < 6u; ++i) advSetRandAddr[h][i] = params[1u + i];
+        advSetRandCachedMask |= uint16_t(1u << h);
+        advSetRandAppliedMask &= ~uint16_t(1u << h);
+      }
+      lastVscOp = opcode;
+      lastVscSub1 = params[0];
+      lastVscSub2 = h;
+      lastVscPlen = plen;
+      lastVscStatus = 0x00u;
+      ++vscCount;
+      ++bcmAdvTranslated;
+      return 2;
+    }
+
+    if (opcode == 0xfd49u) {  // _BCM_RemoveMultipleAdvInstance(inst[1])
+      if (plen != 1u) return replySimple(0x12u);
+      const uint8_t h = params[0];
+      if (h >= kMaxAdvSets) return replySimple(0x42u);
+      bcmAdvAllocatedMask &= ~uint16_t(1u << h);
+      bcmAdvAddrType[h] = 0;
+      if ((advSetCreatedMask & uint16_t(1u << h)) == 0u) {
+        advSetRandomMask &= ~(uint64_t(1) << h);
+        advSetRandCachedMask &= ~uint16_t(1u << h);
+        advSetRandAppliedMask &= ~uint16_t(1u << h);
+        return replySimple(0x00u);
+      }
+      txBuf[0] = 0x01u;
+      txBuf[1] = 0x3cu;
+      txBuf[2] = 0x20u;
+      txBuf[3] = 0x01u;
+      txBuf[4] = h;
+      txHave = 5u;
+      txNeed = 5u;
+      txReady = true;
+      bcmAdvReplyOp = opcode;
+      bcmAdvExpectOp = 0x203cu;
+      bcmAdvHandle = h;
+      bcmAdvNeedRand = false;
+      bcmAdvTrans = BcmAdvTrans::WaitCmd;
+      ++vscCount;
+      ++bcmAdvTranslated;
+      return 1;
+    }
+
+    if (opcode == 0xfd4au) {  // _BCM_SetMultipleAdvInstanceParams(inst[1], min[2], max[2], type[1], ch[1], fp[1])
+      if (plen != 8u) return replySimple(0x12u);
+      const uint8_t h = params[0];
+      if (h >= kMaxAdvSets) return replySimple(0x42u);
+      // Copy all parameter bytes before overwriting txBuf (params aliases txBuf + 4).
+      const uint8_t minLo = params[1];
+      const uint8_t minHi = params[2];
+      const uint8_t maxLo = params[3];
+      const uint8_t maxHi = params[4];
+      const uint8_t advType = params[5];
+      const uint8_t chRaw = params[6];
+      const uint8_t filterPolicy = uint8_t(params[7] & 0x03u);
+      uint16_t props = 0x0010u;  // ADV_NONCONN_IND (Legacy)
+      switch (advType) {
+      case 0u: props = 0x0013u; break;  // ADV_IND (Connectable | Scannable | Legacy)
+      case 1u: props = 0x001du; break;  // ADV_DIRECT_IND high duty
+      case 2u: props = 0x0012u; break;  // ADV_SCAN_IND (Scannable | Legacy)
+      case 3u: props = 0x0010u; break;  // ADV_NONCONN_IND (Legacy)
+      case 4u: props = 0x0015u; break;  // ADV_DIRECT_IND low duty
+      default: props = 0x0010u; break;
+      }
+      const bool useRand = (bcmAdvAddrType[h] == 0x01u);
+      const uint8_t chMap = chRaw ? uint8_t(chRaw & 0x07u) : 0x07u;
+      txBuf[0] = 0x01u;
+      txBuf[1] = 0x36u;
+      txBuf[2] = 0x20u;
+      txBuf[3] = 25u;
+      for (size_t i = 0; i < 25u; ++i) txBuf[4u + i] = 0x00u;
+      txBuf[4u + 0] = h;
+      txBuf[4u + 1] = uint8_t(props & 0xffu);
+      txBuf[4u + 2] = uint8_t(props >> 8);
+      txBuf[4u + 3] = minLo;
+      txBuf[4u + 4] = minHi;
+      txBuf[4u + 5] = 0x00u;
+      txBuf[4u + 6] = maxLo;
+      txBuf[4u + 7] = maxHi;
+      txBuf[4u + 8] = 0x00u;
+      txBuf[4u + 9] = chMap;
+      txBuf[4u + 10] = useRand ? 0x01u : 0x00u;  // Own_Address_Type
+      txBuf[4u + 18] = filterPolicy;
+      txBuf[4u + 19] = 0x7fu;  // Tx_Power: no preference
+      txBuf[4u + 20] = 0x01u;  // Primary_Advertising_PHY = LE 1M
+      txBuf[4u + 22] = 0x01u;  // Secondary_Advertising_PHY = LE 1M
+      txBuf[4u + 23] = uint8_t(h & 0x0fu);  // Advertising_SID
+      txHave = 29u;
+      txNeed = 29u;
+      txReady = true;
+      bcmAdvReplyOp = opcode;
+      bcmAdvExpectOp = 0x2036u;
+      bcmAdvHandle = h;
+      bcmAdvNeedRand = useRand;
+      bcmAdvTrans = BcmAdvTrans::WaitCmd;
+      ++vscCount;
+      ++bcmAdvTranslated;
+      return 1;
+    }
+
+    if (opcode == 0xfd4bu || opcode == 0xfd4cu) {  // SetData / SetScanRspData (inst[1], len[1], data[31])
+      if (plen < 2u || plen > 33u) return replySimple(0x12u);
+      const uint8_t h = params[0];
+      if (h >= kMaxAdvSets) return replySimple(0x42u);
+      uint8_t dlen = params[1];
+      if (dlen > 31u) dlen = 31u;
+      if (size_t(dlen) > size_t(plen - 2u)) dlen = uint8_t(plen - 2u);
+      // Copy payload out before writing txBuf (params aliases txBuf + 4).
+      uint8_t data[31] = {};
+      for (size_t i = 0; i < dlen; ++i) data[i] = params[2u + i];
+      const uint16_t stdOp = (opcode == 0xfd4bu) ? 0x2037u : 0x2038u;
+      txBuf[0] = 0x01u;
+      txBuf[1] = uint8_t(stdOp & 0xffu);
+      txBuf[2] = uint8_t(stdOp >> 8);
+      txBuf[3] = uint8_t(4u + dlen);
+      txBuf[4] = h;
+      txBuf[5] = 0x03u;  // Operation: Complete extended advertising / scan response data
+      txBuf[6] = 0x01u;  // Fragment_Preference: Controller should not fragment
+      txBuf[7] = dlen;
+      for (size_t i = 0; i < dlen; ++i) txBuf[8u + i] = data[i];
+      txHave = 8u + size_t(dlen);
+      txNeed = txHave;
+      txReady = true;
+      bcmAdvReplyOp = opcode;
+      bcmAdvExpectOp = stdOp;
+      bcmAdvHandle = h;
+      bcmAdvNeedRand = false;
+      bcmAdvTrans = BcmAdvTrans::WaitCmd;
+      ++vscCount;
+      ++bcmAdvTranslated;
+      return 1;
+    }
+
+    if (opcode == 0xfd4du) {  // _BCM_SetMultipleAdvInstanceEnable(inst[1], en[1], dur_ms[4], restart[1])
+      if (plen != 7u) return replySimple(0x12u);
+      const uint8_t h = params[0];
+      if (h >= kMaxAdvSets) return replySimple(0x42u);
+      const uint8_t en = params[1] ? 0x01u : 0x00u;
+      const uint32_t durMs = uint32_t(params[2]) | (uint32_t(params[3]) << 8) |
+                             (uint32_t(params[4]) << 16) | (uint32_t(params[5]) << 24);
+      uint32_t dur10 = durMs ? ((durMs + 9u) / 10u) : 0u;
+      if (dur10 > 0xffffu) dur10 = 0xffffu;
+      txBuf[0] = 0x01u;
+      txBuf[1] = 0x39u;
+      txBuf[2] = 0x20u;
+      txBuf[3] = 0x06u;
+      txBuf[4] = en;
+      txBuf[5] = 0x01u;  // Number_of_Sets = 1
+      txBuf[6] = h;
+      txBuf[7] = uint8_t(dur10 & 0xffu);
+      txBuf[8] = uint8_t((dur10 >> 8) & 0xffu);
+      txBuf[9] = 0x00u;  // Max_Extended_Advertising_Events = 0 (unlimited)
+      txHave = 10u;
+      txNeed = 10u;
+      txReady = true;
+      bcmAdvReplyOp = opcode;
+      bcmAdvExpectOp = 0x2039u;
+      bcmAdvHandle = h;
+      bcmAdvNeedRand = false;
+      bcmAdvTrans = BcmAdvTrans::WaitCmd;
+      ++vscCount;
+      ++bcmAdvTranslated;
+      return 1;
+    }
+
+    // 0xfd4e: _BCM_UpdateMultipleAdvInstanceAddress(inst[1], addr_type[1], addr[6])
+    if (plen != 8u) return replySimple(0x12u);
+    const uint8_t h = params[0];
+    if (h >= kMaxAdvSets) return replySimple(0x42u);
+    bcmAdvAddrType[h] = params[1] ? 0x01u : 0x00u;
+    for (size_t i = 0; i < 6u; ++i) bcmAdvAddr[h][i] = params[2u + i];
+    if (bcmAdvAddrType[h] == 0x00u || (advSetCreatedMask & uint16_t(1u << h)) == 0u) {
+      if (bcmAdvAddrType[h] == 0x01u) {
+        advSetRandomMask |= (uint64_t(1) << h);
+        for (size_t i = 0; i < 6u; ++i) advSetRandAddr[h][i] = params[2u + i];
+        advSetRandCachedMask |= uint16_t(1u << h);
+        advSetRandAppliedMask &= ~uint16_t(1u << h);
+      } else {
+        advSetRandomMask &= ~(uint64_t(1) << h);
+        advSetRandCachedMask &= ~uint16_t(1u << h);
+        advSetRandAppliedMask &= ~uint16_t(1u << h);
+      }
+      return replySimple(0x00u);
+    }
+    txBuf[0] = 0x01u;
+    txBuf[1] = 0x35u;
+    txBuf[2] = 0x20u;
+    txBuf[3] = 0x07u;
+    txBuf[4] = h;
+    for (size_t i = 0; i < 6u; ++i) txBuf[5u + i] = params[2u + i];
+    txHave = 11u;
+    txNeed = 11u;
+    txReady = true;
+    bcmAdvReplyOp = opcode;
+    bcmAdvExpectOp = 0x2035u;
+    bcmAdvHandle = h;
+    bcmAdvNeedRand = false;
+    bcmAdvTrans = BcmAdvTrans::WaitCmd;
+    ++vscCount;
+    ++bcmAdvTranslated;
+    return 1;
+  }
+
+  template <class Deliver>
+  bool flushBcmAdvHeld(Deliver &&deliver)
+  {
+    while (bcmAdvFlushPos < bcmAdvFlushLen) {
+      uint8_t tmp[8];
+      const size_t rem = bcmAdvFlushLen - bcmAdvFlushPos;
+      RxFramer trial = rxFramer;
+      trial.stopAfterFrame = false;
+      for (size_t i = 0; i < rem; ++i) tmp[i] = filterRxByte(trial, bcmAdvFlush[bcmAdvFlushPos + i]);
+      const size_t took = deliver(tmp, rem);
+      for (size_t i = 0; i < took; ++i)
+        (void)filterRxByte(rxFramer, bcmAdvFlush[bcmAdvFlushPos + i], this);
+      bcmAdvFlushPos += took;
+      if (took < rem) return false;
+    }
+    bcmAdvFlushPos = 0;
+    bcmAdvFlushLen = 0;
+    return true;
+  }
+
   template <class Deliver>
   bool flushScanHeld(Deliver &&deliver)
   {
@@ -760,6 +1156,7 @@ struct BaldurBtHciShim {
   {
     if (scanFlushPos < scanFlushLen && !flushScanHeld(deliver)) return false;
     if (advRandFlushPos < advRandFlushLen && !flushAdvRandHeld(deliver)) return false;
+    if (bcmAdvFlushPos < bcmAdvFlushLen && !flushBcmAdvHeld(deliver)) return false;
     return true;
   }
 
@@ -770,7 +1167,7 @@ struct BaldurBtHciShim {
     size_t totalAccepted = 0;
     while (totalAccepted < n) {
       if (!drainHeldRx(deliver)) break;
-      if (rxLen != 0 && rxFramer.pos == 0 && scanHoldLen == 0 && advRandHoldLen == 0) break;
+      if (rxLen != 0 && rxFramer.pos == 0 && scanHoldLen == 0 && advRandHoldLen == 0 && bcmAdvHoldLen == 0) break;
 
       if (advRandTrans != AdvRandTrans::Idle && rxFramer.pos == 0 &&
           (advRandHoldLen > 0 || p[totalAccepted] == 0x04u)) {
@@ -901,6 +1298,44 @@ struct BaldurBtHciShim {
         continue;
       }
 
+      if (bcmAdvTrans != BcmAdvTrans::Idle && rxFramer.pos == 0 &&
+          (bcmAdvHoldLen > 0 || p[totalAccepted] == 0x04u)) {
+        const uint8_t b = p[totalAccepted++];
+        bcmAdvHold[bcmAdvHoldLen++] = b;
+        const bool isCmdStatus = (bcmAdvHoldLen >= 2u && bcmAdvHold[1] == 0x0fu);
+        const bool allow5 = (!isCmdStatus && bcmAdvExpectOp == 0x2036u);
+        bool mismatch = false;
+        if (bcmAdvHoldLen == 2u && bcmAdvHold[1] != 0x0eu && bcmAdvHold[1] != 0x0fu) {
+          mismatch = true;
+        } else if (bcmAdvHoldLen == 3u) {
+          const bool plenOk = isCmdStatus
+                                  ? (bcmAdvHold[2] == 0x04u)
+                                  : (allow5 ? (bcmAdvHold[2] == 0x04u || bcmAdvHold[2] == 0x05u)
+                                            : (bcmAdvHold[2] == 0x04u));
+          if (!plenOk) mismatch = true;
+        } else if (!isCmdStatus && bcmAdvHoldLen == 6u) {
+          const uint16_t ccOp = uint16_t(bcmAdvHold[4]) | (uint16_t(bcmAdvHold[5]) << 8);
+          if (ccOp != bcmAdvExpectOp) mismatch = true;
+        } else if (isCmdStatus && bcmAdvHoldLen == 7u) {
+          const uint16_t csOp = uint16_t(bcmAdvHold[5]) | (uint16_t(bcmAdvHold[6]) << 8);
+          if (csOp != bcmAdvExpectOp) mismatch = true;
+        }
+        const size_t expectLen = (bcmAdvHoldLen >= 3u) ? (3u + size_t(bcmAdvHold[2])) : 8u;
+        if (mismatch) {
+          for (size_t i = 0; i < bcmAdvHoldLen; ++i) bcmAdvFlush[i] = bcmAdvHold[i];
+          bcmAdvFlushPos = 0;
+          bcmAdvFlushLen = bcmAdvHoldLen;
+          bcmAdvHoldLen = 0;
+          if (!flushBcmAdvHeld(deliver)) break;
+        } else if (bcmAdvHoldLen >= 7u && bcmAdvHoldLen == expectLen) {
+          const uint8_t ncmd = isCmdStatus ? bcmAdvHold[4] : bcmAdvHold[3];
+          const uint8_t status = isCmdStatus ? (bcmAdvHold[3] ? bcmAdvHold[3] : 0x01u) : bcmAdvHold[6];
+          bcmAdvHoldLen = 0;
+          onBcmAdvTransComplete(ncmd, status);
+        }
+        continue;
+      }
+
       uint8_t tmp[256];
       const size_t rem = n - totalAccepted;
       const size_t limit = rem < sizeof(tmp) ? rem : sizeof(tmp);
@@ -911,7 +1346,8 @@ struct BaldurBtHciShim {
         tmp[i] = filterRxByte(trial, p[totalAccepted + i]);
         if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0) ||
             (scanTrans != ScanTrans::Idle && trial.pos == 0) ||
-            (advRandTrans != AdvRandTrans::Idle && trial.pos == 0)) {
+            (advRandTrans != AdvRandTrans::Idle && trial.pos == 0) ||
+            (bcmAdvTrans != BcmAdvTrans::Idle && trial.pos == 0)) {
           chunk = i + 1u;
           break;
         }
@@ -948,6 +1384,17 @@ struct BaldurBtHciShim {
       drained += took;
     }
     return drained;
+  }
+
+  // Unknown HCI Command, then the command's first two parameters: _SRS_SubOpcodeChecker and
+  // _BCM_ByteStreamEventParser drop a reply without them, and the command then waits 15 s for its timeout.
+  static void unknownVsc(const uint8_t *params, uint8_t plen, uint8_t *ev, size_t &evLen)
+  {
+    ev[2] = 6u;
+    ev[6] = 0x01u;
+    ev[7] = plen > 0u ? params[0] : 0u;
+    ev[8] = plen > 1u ? params[1] : 0u;
+    evLen = 9u;
   }
 
   bool handleVsc(uint16_t opcode, const uint8_t *params, uint8_t plen)
@@ -1022,22 +1469,12 @@ struct BaldurBtHciShim {
         ev[10] = 0x79u;
         ev[11] = 0x01u;
         evLen = 12u;
-      } else if (plen >= 2u) {
-        ev[6] = 0x01u;  // Unknown HCI Command with echoed sub-opcodes so _SRS_SubOpcodeChecker matches
-        ev[2] = 6u;
-        ev[7] = params[0];
-        ev[8] = params[1];
-        evLen = 9u;
       } else {
-        ev[6] = 0x01u;
-        ev[2] = 4u;
-        evLen = 7u;
+        unknownVsc(params, plen, ev, evLen);
       }
       break;
     default:
-      ev[6] = 0x01u;  // Unknown HCI Command
-      ev[2] = 4u;
-      evLen = 7u;
+      unknownVsc(params, plen, ev, evLen);
       break;
     }
     if (!enqueueRx(ev, evLen)) return false;
@@ -1088,7 +1525,9 @@ struct BaldurBtHciShim {
       txReady = true;
       return 1;
     }
-    if (scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle) return 0;
+    if (scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle ||
+        bcmAdvTrans != BcmAdvTrans::Idle)
+      return 0;
     for (;;) {
       while (txDiscard > 0) {
         const uint32_t want = txDiscard < kTxBufBytes ? uint32_t(txDiscard) : uint32_t(kTxBufBytes);
@@ -1128,6 +1567,20 @@ struct BaldurBtHciShim {
         const uint16_t opcode = uint16_t(txBuf[1]) | (uint16_t(txBuf[2]) << 8);
         if (opcode == 0xfdd0u && tryStartSrsScanTranslation(txBuf + 4, txBuf[3])) {
           return 1;
+        }
+        if (opcode == 0xfe29u && txBuf[3] == 9u) {
+          startBcmScanTranslation(txBuf + 4);
+          return 1;
+        }
+        if (opcode >= 0xfd48u && opcode <= 0xfd4eu) {
+          const int rc = tryHandleBcmMultiAdv(opcode, txBuf + 4, txBuf[3]);
+          if (rc == 1) return 1;
+          if (rc == 2) {
+            txHave = 0;
+            txNeed = 0;
+            return 2;
+          }
+          return 0;
         }
         if ((opcode >> 10) == 0x3fu || opcode == 0x0c5au || opcode == 0x0c5bu) {
           if (handleVsc(opcode, txBuf + 4, txBuf[3])) {
