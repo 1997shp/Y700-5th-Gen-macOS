@@ -1,5 +1,25 @@
 # 更新日志 (Changelog)
 
+## [v0.2.10] - 2026-12-27
+
+> 修复优派 VX2758-2K-PRO 外接 DP 无法出图，集成 `baldur-osk` 控制中心 Liquid Glass「旁路供电」卡片（PR #4），并整合 SwiftBar 轻量监控与免 CLT 刷新率切换（PR #5）及上游社区修复补丁。`Sm8750Dp` 改动已通过离线 EDID 样本正负向单测，`baldur-osk` 控制中心旁路供电卡片已在 `v0.2.9` 实机验证通过；本版完整镜像**尚待实机验收**，启动异常时重启即自动回退 Android。
+
+### 修复
+- **优派 VX2758-2K-PRO 外接 DP 无法出图 (`Sm8750Dp` / `DpEdid.h`)**：针对该显示器（`pnp=0x5a63`, `productCode=0x1f3f`）第 3 块 DisplayID 1.2 中 `product_type=0` 及 58 字节全零尾部放行，保留完整两层校验与时序/链路筛选；离线测试样本已恢复 14 组时序（首选 `2560×1440 @ 60 Hz`）。
+- **双系统启动菜单动态启动 LUN (`tools/baldur-boot-gui/`)**：`dualboot_bootmenu/service.sh` 与 `deploy_dualboot_gui.sh` 不再硬编码 `/dev/block/sde`，改为通过 `readlink -f /dev/block/by-name/boot_a` 动态解析启动 LUN（兼容 `sdd` / `sde`），并校验 `SET_TRIES1_OK!` 与失败自动回退 Slot A。
+
+### 新增与社区工具集成
+- **控制中心「旁路供电」卡片 (`baldur-osk`，PR #4)**：在菜单栏 Liquid Glass 控制中心新增 5 档一键旁路供电切换（`关闭` / `60%` / `70%` / `80%` / `90%`），零 `sudo` 直写 `BaldurPower` 的 `baldur-charge-limit`，实时显示「直供中 / 充电中 / 未接电源」并持久化至 `NSUserDefaults`；本版已重编内置 `baldur-osk` 并更新 TrustCache。
+- **SwiftBar 轻量硬件监控与免 CLT JXA 刷新率切换 (`tools/baldur-status/`，PR #5)**：零 `top` 轮询 5 秒刷新插件、最小权限 `sudoers.d` 白名单及无需 Xcode Command Line Tools 的 JXA 版 `baldur-set-hz`。
+- **上游社区修复同步 (`fxxx23333/y700-gen5-macos-bugfixes`)**：
+  - `tools/baldur-power-policy/install_power_policy.sh` 新增插电三档温控自适应（`<45°C Perf / 45–50°C Balanced / ≥50°C Quiet`，带回差防抖）；
+  - 新增 `tools/baldur-uuremote/uu_pure_controller.sh`（UU 远程纯主控模式防开机闪退）；
+  - 新增 `tools/baldur-deskflow-bridge/`（Mac/Y700 跨设备触控板手势桥接）；
+  - 更新 `tools/baldur-tcc-statustrio/patches/status-trio-y700-power-telemetry.patch`（高压 PPS `IBUS=0` 盲区 `Sm8750Thermal` 实时负载估算回退，详见 #6）。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.9] - 2026-12-26
 
 > 整合社区实机验证工具链（PR #2），并修复活动监视器系统 CPU 统计恒为 `0.0%`、在 `baldurMode` 下启用标准 UCSI 观测与 `qcom_battmgr` 充电上限/旁路直供（Issue #3）。内核与 `BaldurPower` 改动已通过宿主测试与镜像打包校验，**尚待实机验证**；启动异常时重启即自动回退 Android。
