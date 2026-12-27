@@ -85,8 +85,8 @@ static void testVscAndRxFramerAcrossSessions()
       0x04, 0x0e, 0x04, 0x01, 0x1a, 0xfc, 0x00,
       0x04, 0x0e, 0x09, 0x01, 0xd0, 0xfd, 0x00, 0x01, 0x17, 0xb8, 0x79, 0x01,
       0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x01, 0x02, 0x99,
-      0x04, 0x0e, 0x04, 0x01, 0xd0, 0xfd, 0x01,
-      0x04, 0x0e, 0x04, 0x01, 0x2e, 0xfc, 0x01,
+      0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x01, 0x05, 0x00,
+      0x04, 0x0e, 0x06, 0x01, 0x2e, 0xfc, 0x01, 0x00, 0x00,
   };
   assert(toHost == expectedVsc);
 
@@ -345,12 +345,13 @@ static void testHfpScoVscRoutingAndFraming()
   std::vector<uint8_t> toHost;
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.empty());
-  assert(toHost.size() == 7u * 7u);
+  assert(toHost.size() == 7u * 9u);
   for (size_t i = 0; i < 7u; ++i) {
-    const uint8_t *ev = toHost.data() + i * 7u;
-    assert(ev[0] == 0x04 && ev[1] == 0x0e && ev[2] == 0x04 && ev[3] == 0x01);
+    const uint8_t *ev = toHost.data() + i * 9u;
+    assert(ev[0] == 0x04 && ev[1] == 0x0e && ev[2] == 0x06 && ev[3] == 0x01);
     assert(ev[4] == uint8_t(liveUnknowns[i].op & 0xffu) && ev[5] == uint8_t(liveUnknowns[i].op >> 8));
     assert(ev[6] == 0x01u);  // Unknown HCI Command
+    assert(ev[7] == (liveUnknowns[i].plen ? 0x11u : 0u) && ev[8] == ev[7]);
   }
 
   // 1b. Broadcom subopcode VSCs 0xfce2 and 0xfe6e must return 16-byte status=0x00 echoing params[0]
@@ -955,6 +956,23 @@ static void testSrsAtomicScanTranslation()
   });
   assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x39}));
   assert(!shim.leScanActive && !shim.txPending());
+
+  // 6. _BCM_OlympicLESetScanEnable (0xfe29) -> one 0x2042, which leaves the parameters as 0x2041 set them -> its own reply.
+  for (const bool on : {true, false}) {
+    toCtrl.clear();
+    txIn.push({0x01, 0x29, 0xfe, 0x09, uint8_t(on ? 0x43 : 0x00), 0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00});
+    drainAllTx(shim, txIn, toCtrl, toHost);
+    assert(toCtrl.size() == 1u);
+    assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, on, on, 0x00, 0x00, 0x00, 0x00}));
+    assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+    rxOut.clear();
+    shim.drainRx([&](const uint8_t *p, size_t n) {
+      rxOut.insert(rxOut.end(), p, p + n);
+      return n;
+    });
+    assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x29, 0xfe, 0x00}));
+    assert(shim.leScanActive == on && !shim.txPending());
+  }
 }
 
 static void testExtAdvSetRandDeferredReplay()
@@ -1269,6 +1287,184 @@ static void testExtAdvSetRandDeferredReplay()
   toCtrl.clear();
 }
 
+static void testBcmMultiAdvToExtAdvTranslation()
+{
+  BaldurBtHciShim shim;
+  shim.resetController();
+
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+
+  // 1. _BCM_CreateMultipleAdvInstance (0xfd48) with random address -> local CC returning inst_id=0.
+  txIn.push({0x01, 0x48, 0xfd, 0x07, 0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0xc6});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty());
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x05, 0x01, 0x48, 0xfd, 0x00, 0x00}));
+  assert((shim.bcmAdvAllocatedMask & 0x01u) != 0u);
+  toHost.clear();
+
+  // Invalid plen returns 0x12.
+  txIn.push({0x01, 0x48, 0xfd, 0x02, 0x01, 0x02});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty());
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x05, 0x01, 0x48, 0xfd, 0x12, 0xff}));
+  toHost.clear();
+
+  // 2. _BCM_SetMultipleAdvInstanceParams (0xfd4a) -> 0x2036 (ADV_NONCONN_IND -> 0x0010, min=0x0030, max=0x00c0, ch=7, fp=0).
+  txIn.push({0x01, 0x4a, 0xfd, 0x08, 0x00, 0x30, 0x00, 0xc0, 0x00, 0x03, 0x07, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toHost.empty() && toCtrl.size() == 1u);
+  assert(toCtrl[0].size() == 29u);
+  assert(toCtrl[0][1] == 0x36u && toCtrl[0][2] == 0x20u && toCtrl[0][3] == 25u);
+  assert(toCtrl[0][4 + 0] == 0x00u);  // handle 0
+  assert(toCtrl[0][4 + 1] == 0x10u && toCtrl[0][4 + 2] == 0x00u);  // ADV_NONCONN_IND legacy
+  assert(toCtrl[0][4 + 3] == 0x30u && toCtrl[0][4 + 4] == 0x00u && toCtrl[0][4 + 5] == 0x00u);
+  assert(toCtrl[0][4 + 6] == 0xc0u && toCtrl[0][4 + 7] == 0x00u && toCtrl[0][4 + 8] == 0x00u);
+  assert(toCtrl[0][4 + 9] == 0x07u);   // ch map
+  assert(toCtrl[0][4 + 10] == 0x01u);  // own_addr_type = random
+  assert(toCtrl[0][4 + 19] == 0x7fu);  // tx power no preference
+  assert(toCtrl[0][4 + 20] == 0x01u && toCtrl[0][4 + 22] == 0x01u);  // 1M PHY
+  toCtrl.clear();
+
+  // Complete 0x2036 (5-byte CC) -> shim automatically chains 0x2035 before completing 0xfd4a.
+  const uint8_t cc2036Ok[8] = {0x04, 0x0e, 0x05, 0x01, 0x36, 0x20, 0x00, 0x04};
+  assert(shim.forwardRealRx(cc2036Ok, sizeof(cc2036Ok), [&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  }) == 8u);
+  assert(toHost.empty());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x35, 0x20, 0x07, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0xc6}));
+  toCtrl.clear();
+
+  const uint8_t cc2035Ok[7] = {0x04, 0x0e, 0x04, 0x01, 0x35, 0x20, 0x00};
+  assert(shim.forwardRealRx(cc2035Ok, sizeof(cc2035Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  });
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x4a, 0xfd, 0x00}));
+  assert((shim.advSetCreatedMask & 0x01u) != 0u && (shim.advSetRandAppliedMask & 0x01u) != 0u);
+  toHost.clear();
+
+  // 3. _BCM_SetMultipleAdvInstanceData (0xfd4b) -> 0x2037 (AirDrop Type 5 payload).
+  std::vector<uint8_t> setData = {0x01, 0x4b, 0xfd, 33u, 0x00u, 8u, 0x07u, 0xffu, 0x4cu, 0x00u, 0x05u, 0x02u, 0x01u, 0x02u};
+  setData.resize(4u + 33u, 0x00u);
+  txIn.push(setData.data(), setData.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert(toCtrl[0][1] == 0x37u && toCtrl[0][2] == 0x20u && toCtrl[0][3] == 12u);
+  assert(toCtrl[0][4] == 0x00u && toCtrl[0][5] == 0x03u && toCtrl[0][6] == 0x01u && toCtrl[0][7] == 8u);
+  assert(toCtrl[0][8] == 0x07u && toCtrl[0][10] == 0x4cu && toCtrl[0][12] == 0x05u);
+  toCtrl.clear();
+  const uint8_t cc2037Ok[7] = {0x04, 0x0e, 0x04, 0x01, 0x37, 0x20, 0x00};
+  assert(shim.forwardRealRx(cc2037Ok, sizeof(cc2037Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  });
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x4b, 0xfd, 0x00}));
+  toHost.clear();
+
+  // 4. _BCM_SetMultipleAdvInstanceEnable (0xfd4d) -> 0x2039 (dur=25ms -> 30ms = 3 * 10ms).
+  txIn.push({0x01, 0x4d, 0xfd, 0x07, 0x00, 0x01, 25u, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x39, 0x20, 0x06, 0x01, 0x01, 0x00, 0x03, 0x00, 0x00}));
+  toCtrl.clear();
+  const uint8_t cc2039Ok[7] = {0x04, 0x0e, 0x04, 0x01, 0x39, 0x20, 0x00};
+  assert(shim.forwardRealRx(cc2039Ok, sizeof(cc2039Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  });
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x4d, 0xfd, 0x00}));
+  toHost.clear();
+
+  // 5. _BCM_SetMultipleScanRspInstanceData (0xfd4c) -> 0x2038.
+  std::vector<uint8_t> setRsp = {0x01, 0x4c, 0xfd, 33u, 0x00u, 3u, 0x02u, 0x09u, 'Y'};
+  setRsp.resize(4u + 33u, 0x00u);
+  txIn.push(setRsp.data(), setRsp.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x38u && toCtrl[0][2] == 0x20u && toCtrl[0][3] == 7u);
+  toCtrl.clear();
+  const uint8_t cc2038Ok[7] = {0x04, 0x0e, 0x04, 0x01, 0x38, 0x20, 0x00};
+  assert(shim.forwardRealRx(cc2038Ok, sizeof(cc2038Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  });
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x4c, 0xfd, 0x00}));
+  toHost.clear();
+
+  // 6. _BCM_UpdateMultipleAdvInstanceAddress (0xfd4e) on created set -> 0x2035.
+  txIn.push({0x01, 0x4e, 0xfd, 0x08, 0x00, 0x01, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xc7});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x35, 0x20, 0x07, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xc7}));
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2035Ok, sizeof(cc2035Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  });
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x4e, 0xfd, 0x00}));
+  assert(shim.advSetRandAddr[0][5] == 0xc7u);
+  toHost.clear();
+
+  // 7. _BCM_RemoveMultipleAdvInstance (0xfd49) on created set -> 0x203c.
+  txIn.push({0x01, 0x49, 0xfd, 0x01, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && (toCtrl[0] == std::vector<uint8_t>{0x01, 0x3c, 0x20, 0x01, 0x00}));
+  toCtrl.clear();
+  const uint8_t cc203cOk[7] = {0x04, 0x0e, 0x04, 0x01, 0x3c, 0x20, 0x00};
+  assert(shim.forwardRealRx(cc203cOk, sizeof(cc203cOk), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  });
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x49, 0xfd, 0x00}));
+  assert((shim.bcmAdvAllocatedMask & 0x01u) == 0u && (shim.advSetCreatedMask & 0x01u) == 0u);
+  toHost.clear();
+
+  // 8. Command Status (0x04 0x0f) rejection for 0x2036 clears bcmAdvTrans cleanly.
+  txIn.push({0x01, 0x48, 0xfd, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toHost.clear();
+  txIn.push({0x01, 0x4a, 0xfd, 0x08, 0x00, 0x20, 0x00, 0x40, 0x00, 0x00, 0x07, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && shim.txPending());
+  toCtrl.clear();
+  const uint8_t cs2036Err[7] = {0x04, 0x0f, 0x04, 0x12, 0x01, 0x36, 0x20};
+  assert(shim.forwardRealRx(cs2036Err, sizeof(cs2036Err), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert(!shim.txPending());
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  });
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x4a, 0xfd, 0x12}));
+  toHost.clear();
+
+  // 9. Pool exhaustion returns status 0x07 (Memory Capacity Exceeded), and HCI_Reset clears mask.
+  for (size_t i = 1; i < BaldurBtHciShim::kMaxAdvSets; ++i) {
+    txIn.push({0x01, 0x48, 0xfd, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+    drainAllTx(shim, txIn, toCtrl, toHost);
+    assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x05, 0x01, 0x48, 0xfd, 0x00, uint8_t(i)}));
+    toHost.clear();
+  }
+  txIn.push({0x01, 0x48, 0xfd, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x05, 0x01, 0x48, 0xfd, 0x07, 0xff}));
+  toHost.clear();
+
+  txIn.push({0x01, 0x03, 0x0c, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(shim.bcmAdvAllocatedMask == 0u);
+  toCtrl.clear();
+}
+
 }  // namespace
 
 int main()
@@ -1282,6 +1478,7 @@ int main()
   testPlacementNewAndPassiveBle50();
   testSrsAtomicScanTranslation();
   testExtAdvSetRandDeferredReplay();
-  std::puts("hci_shim: Broadcom VSCs, SRS atomic scan translation, deferred ExtAdv rand-addr replay, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
+  testBcmMultiAdvToExtAdvTranslation();
+  std::puts("hci_shim: Broadcom VSCs, SRS atomic scan translation, BCM MultiAdv->ExtAdv translation, deferred ExtAdv rand-addr replay, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
   return 0;
 }
