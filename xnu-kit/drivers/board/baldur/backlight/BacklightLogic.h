@@ -12,6 +12,32 @@
 
 namespace baldurbacklight {
 
+constexpr unsigned kBaldurMinCode12 = 16u;
+constexpr unsigned kBaldurMaxCode12 = 4095u;
+constexpr unsigned kBaldurDefaultCode12 = 2047u;
+
+// Awinic AW99706A (baldur) uses linear DC current dimming (dim-mode=1, 12-bit 0..4095).
+// CoreBrightness already applies a perceptual curve when producing 16.16 fixed-point nits,
+// so map nits linearly to [kBaldurMinCode12, kBaldurMaxCode12] and never turn the panel dark
+// at 0 nits (display-off is handled separately via BaldurBacklightDisplay).
+inline unsigned baldurNitsToCode12(uint32_t nitsFixed, uint32_t maxNitsFixed)
+{
+    if (maxNitsFixed == 0u || nitsFixed == 0u) return kBaldurMinCode12;
+    if (nitsFixed >= maxNitsFixed) return kBaldurMaxCode12;
+    const uint64_t scaled = (uint64_t(nitsFixed) * uint64_t(kBaldurMaxCode12) + uint64_t(maxNitsFixed) / 2u) /
+                            uint64_t(maxNitsFixed);
+    if (scaled < kBaldurMinCode12) return kBaldurMinCode12;
+    if (scaled > kBaldurMaxCode12) return kBaldurMaxCode12;
+    return unsigned(scaled);
+}
+
+inline uint32_t baldurCode12ToNits(unsigned code12, uint32_t maxNitsFixed)
+{
+    if (code12 == 0u || maxNitsFixed == 0u) return 0u;
+    if (code12 >= kBaldurMaxCode12) return maxNitsFixed;
+    return uint32_t((uint64_t(code12) * uint64_t(maxNitsFixed) + kBaldurMaxCode12 / 2u) / kBaldurMaxCode12);
+}
+
 struct LampState {
     unsigned code = 0;
     uint8_t control = 0;

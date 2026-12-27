@@ -224,9 +224,13 @@ OSDefineMetaClassAndStructors(BaldurBacklight, IOService)
 
 bool BaldurBacklight::publish(unsigned code, bool calibration) {
     const uint32_t lo = kPanel[kMinLevel].nits, hi = kPanel[kLastLevel].nits;
-    const uint32_t nits = code ? kPanel[nearest(code, true)].nits : 0;
+    const uint32_t minCode = baldurMode ? baldurbacklight::kBaldurMinCode12 : kPanel[kMinLevel].code;
+    const uint32_t maxCode = baldurMode ? baldurbacklight::kBaldurMaxCode12 : kPanel[kLastLevel].code;
+    const uint32_t nits = !code ? 0u
+                        : baldurMode ? baldurbacklight::baldurCode12ToNits(code, hi)
+                                     : kPanel[nearest(code, true)].nits;
     NativeProperties params(*this);
-    if (!params.range("brightness", kPanel[kMinLevel].code, kPanel[kLastLevel].code, code) ||
+    if (!params.range("brightness", minCode, maxCode, code) ||
         !params.range("BrightnessMilliNits", milli(lo), milli(hi), milli(nits)) ||
         !params.commit("IODisplayParameters")) return false;
     if (!calibration) return true;
@@ -269,8 +273,7 @@ bool BaldurBacklight::baldurReadAw(Lamp::State &st, uint8_t &cfg4, uint8_t &cfg5
     lamps[0].finishBurst();
     if (!ok) return false;
     const unsigned code12 = (unsigned(cfg4 & 0x0fu) << 8) | unsigned(cfg5);
-    st.code = code12 >> 1;
-    if (st.code > 2047u) st.code = 2047u;
+    st.code = code12 > baldurbacklight::kBaldurMaxCode12 ? baldurbacklight::kBaldurMaxCode12 : code12;
     st.control = (cfgD & 0x80u) ? 1u : 0u;
     st.sinks = cfgD;
     return true;
@@ -298,8 +301,9 @@ bool BaldurBacklight::baldurSyncNow(Lamp::State readback[2], bool *okOut) {
             if (!on || code == 0u) {
                 wrOk = lamps[0].write(0x0du, 0x00u) && lamps[0].write(0x04u, 0x00u) && lamps[0].write(0x05u, 0x00u);
             } else {
-                unsigned code12 = (code >= 2047u) ? 4095u : (code * 2u + 1u);
-                if (code12 < 16u) code12 = 16u;
+                unsigned code12 = code;
+                if (code12 < baldurbacklight::kBaldurMinCode12) code12 = baldurbacklight::kBaldurMinCode12;
+                if (code12 > baldurbacklight::kBaldurMaxCode12) code12 = baldurbacklight::kBaldurMaxCode12;
                 wrOk = lamps[0].write(0x04u, uint8_t((code12 >> 8) & 0x0fu)) &&
                        lamps[0].write(0x05u, uint8_t(code12 & 0xffu)) &&
                        lamps[0].write(0x0du, baldurOnCfgD);
@@ -371,9 +375,12 @@ IOReturn BaldurBacklight::request(bool powerRequest, int64_t value, bool sync) {
     IOLockLock(stateLock);
     if (!policy.ready) { IOLockUnlock(stateLock); return kIOReturnNotReady; }
     if (powerRequest) policy.displayPower = value != 0;
-    else if (value > 0) policy.target = kPanel[nearest(value > INT32_MAX ? INT32_MAX : uint32_t(value), false)].code;
-    else if (value == 0) policy.target = 0;
-    else { IOLockUnlock(stateLock); return kIOReturnBadArgument; }
+    else if (value >= 0) {
+        const uint32_t clamped = value > INT32_MAX ? INT32_MAX : uint32_t(value);
+        policy.target = baldurMode
+            ? baldurbacklight::baldurNitsToCode12(clamped, kPanel[kLastLevel].nits)
+            : kPanel[nearest(clamped, false)].code;
+    } else { IOLockUnlock(stateLock); return kIOReturnBadArgument; }
     ++policy.seq;
     if (!sync) thread_call_enter(work);
     IOLockUnlock(stateLock);
@@ -432,7 +439,7 @@ bool BaldurBacklight::start(IOService *provider) {
             return false;
         }
         baldurOnCfgD = (cfgD & 0x80u) ? cfgD : 0xf8u;
-        policy.target = s0.code ? s0.code : kPanel[kBootLevel].code;
+        policy.target = s0.code >= baldurbacklight::kBaldurMinCode12 ? s0.code : baldurbacklight::kBaldurDefaultCode12;
         policy.displayPower = (cfgD & 0x80u) != 0u;
         policy.systemAwake = true;
         if (!publish(policy.displayPower ? policy.target : 0, true)) {

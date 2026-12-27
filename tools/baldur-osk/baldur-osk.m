@@ -1930,7 +1930,7 @@ static BOOL baldurApplyBypassChargeLimit(int pct) {
 
 - (void)ccToggleDynamicVolumeKeys {
     _dynamicVolumeKeys = !_dynamicVolumeKeys;
-    [[NSUserDefaults standardUserDefaults] setBool:_dynamicVolumeKeys forKey:@"BaldurDynamicVolumeKeys"];
+    [[NSUserDefaults standardUserDefaults] setBool:_dynamicVolumeKeys forKey:@"BaldurDynamicVolumeKeysV2"];
     [self syncDynamicVolumeKeys];
     [self refreshControlCenter];
     [self showRotationHud:(_dynamicVolumeKeys ? @"动态音量键已开启" : @"动态音量键已关闭")
@@ -2594,7 +2594,8 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
 
     _autoPopupEnabled = ([ud objectForKey:@"BaldurOskAutoPopup"] == nil) ? YES : [ud boolForKey:@"BaldurOskAutoPopup"];
     _hideOskOnExternalKbd = ([ud objectForKey:@"BaldurHideOskOnExtKbd"] == nil) ? YES : [ud boolForKey:@"BaldurHideOskOnExtKbd"];
-    _dynamicVolumeKeys = ([ud objectForKey:@"BaldurDynamicVolumeKeys"] == nil) ? YES : [ud boolForKey:@"BaldurDynamicVolumeKeys"];
+    // Default OFF so physical Vol+ is always Volume Up and Vol- is always Volume Down in all orientations.
+    _dynamicVolumeKeys = ([ud objectForKey:@"BaldurDynamicVolumeKeysV2"] == nil) ? NO : [ud boolForKey:@"BaldurDynamicVolumeKeysV2"];
     _rotationFadeAnim = ([ud objectForKey:@"BaldurRotationFadeAnim"] == nil) ? YES : [ud boolForKey:@"BaldurRotationFadeAnim"];
     _trackpadMode = [ud boolForKey:@"BaldurTrackpadMode"];
 

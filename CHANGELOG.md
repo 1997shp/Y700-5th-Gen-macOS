@@ -1,5 +1,24 @@
 # 更新日志 (Changelog)
 
+## [v0.2.12] - 2026-12-27
+
+> 合并社区 PR #10 修复隔空投送（AirDrop / BLE MultiAdv / AWDL 共存 / KeyStore FirstUnlock），并修复 AW99706A 背光最低亮度过亮且滑到底黑屏、默认关闭动态音量键防实体加减反置、以及恢复原生息屏锁屏。相关驱动与逻辑已通过 ASan/UBSan 宿主回归测试，**完整镜像尚待实机验收**；启动异常时重启即自动回退 Android。
+
+### 修复与增强
+- **隔空投送（AirDrop）发现、BLE 广播与 `en0`/`awdl0` 共存（PR #10，感谢 @fxxx23333）**：
+  - **BLE MultiAdv 翻译 (`BaldurBtHciShim.h`)**：新增 `BcmAdvTrans` 状态机，将 `bluetoothd` 回退发送的 Broadcom MultiAdv VSC（`0xfd48..0xfd4e`）翻译为 WCN7860 标准 BT 5.0 扩展广播命令（`0x2035..0x203c`），解决 `Server.LE.Advertise` 卡死在 `stack:OFF` 导致 AirDrop BLE Type 5 唤醒信标被丢弃的问题；同时补齐未知 VSC 参数回显与二次开关蓝牙 `0xfe29` 扫描翻译（保留 Y700 的 `0xfce2`/`0xfe6e` 处理）。
+  - **Wi-Fi / AWDL 共存 (`WifiAwdlBridge.h`, `Sm8750Wifi.cpp`)**：仅在收到外部 AWDL 对端 Action 帧（`peerHeard`）后开启 HTT MD/MO 接收过滤，并在 AWDL 关闭时清理排队帧（`dropQueued()` / `bringupDue()`），避免 `awdl0` 空闲时把 `en0` 单播流量拉出 REO 重排单元。
+  - **KeyStore `FirstUnlock` 与 `selector 43` (`KeyStoreStandIn.cpp`)**：移植 `FirstUnlock`、selectors `142`/`150`/`23` 与基于 `com.apple.kec.corecrypto` 的软件 EC/Kyber `selector 43`，修复 `sharingd`/`rapportd` 身份证书不可用报错。
+  - **系统偏好与共存脚本 (`tools/build-baldur-project.py`, `xnu-kit/image/project-links.sh`, `tools/baldur-airdrop-coexist.sh`)**：开机默认写入 `PINPairingAirDrop = false`（允许同 Apple ID 设备在「所有人」模式下证书互认，不覆盖用户手动设置）、创建 `/private/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate` 并清理旧版 `ScanEnhancements` 覆盖；提供可选用户态共存脚本 `tools/baldur-airdrop-coexist.sh`。
+- **背光亮度曲线与最低亮度防黑屏 (`BaldurBacklight` / `Backlight.cpp`, `BacklightLogic.h`)**：
+  - 根因：此前 `baldurMode` 将一加平板 2 Pro 的 KTZ8868 指数调光表（最低档即 4.8% 电流，3% 亮度处高达 42.6%）直接乘 2 写给线性 DC 调光的 Awinic AW99706A，导致低亮度档位过亮；同时滑块拉到底（`0 nits`）直接关断 `0x0D`，出现最后一点断崖黑屏。
+  - 修复：在 `baldurMode` 下改用 `baldurNitsToCode12()` 将 CoreBrightness 的 `nits` 线性映射到 AW99706A 12-bit 范围 `[16, 4095]`，并将滑块最底（`0 nits`）钳位在最低有效亮度 `16`（约 0.39% 电流，柔和暗光不黑屏），仅在 `BaldurBacklightDisplay(0)` 息屏/休眠时真正关闭背光。
+- **默认关闭动态音量键 (`tools/baldur-osk/baldur-osk.m`)**：将 `baldur-osk` 动态音量键默认设为关闭（`BaldurDynamicVolumeKeysV2`），确保各旋转方向下实体 `+` 键始终为音量加、实体 `-` 键始终为音量减（需要随方向自动切换仍可在控制中心手动开启）。
+- **恢复原生息屏锁屏 (`tools/build-baldur-project.py`)**：移除 `firstboot.sh` 每次开机强制写入 `DisableScreenLock = true` / `askForPassword = 0` / `sysadminctl -screenLock off` / `pmset displaysleep 0` 的旧逻辑，增加一次性迁移恢复原生息屏锁屏（`baldur-osk` 已支持在原生锁屏界面上方弹出虚拟键盘输入密码），此后完全尊重「系统设置 → 锁定屏幕」中的用户配置。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.11] - 2026-12-27
 
 > 修复 2560×1440 高刷新率（120/144/165/170/185 Hz，如优派 VX2758-2K-PRO）外接 DP 全屏红色（`INTF0` 持续欠载）问题。改动已通过 `baldur_dp_host` 新增高刷双 LM 回归测试与 EDID/AUX 压测，**尚待实机验收**；启动异常时重启即自动回退 Android。

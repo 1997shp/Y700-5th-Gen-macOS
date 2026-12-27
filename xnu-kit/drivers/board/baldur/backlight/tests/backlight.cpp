@@ -245,12 +245,32 @@ static void testConcurrentSequenceCoalescing()
   CHECK(rb[0].fullyOff() && rb[1].fullyOff());
 }
 
+static void testBaldurAw99706LinearCurveAndNonZeroFloor()
+{
+  const uint32_t maxNits = 60948480u;  // 930.00 nits in 16.16 fixed-point
+  // Slider bottom (0 nits) and minimum nits clamp to kBaldurMinCode12 (never dark).
+  CHECK(baldurNitsToCode12(0u, maxNits) == kBaldurMinCode12);
+  CHECK(baldurNitsToCode12(143524u, maxNits) == kBaldurMinCode12);  // 2.19 nits
+  // Low-to-mid brightness scales linearly with AW99706A DC current instead of jumping to KTZ8868's exponential codes.
+  const unsigned c10 = baldurNitsToCode12(707789u, maxNits);   // ~10.8 nits -> ~48 / 4095
+  const unsigned c28 = baldurNitsToCode12(1822556u, maxNits);  // ~27.8 nits -> ~122 / 4095
+  const unsigned cMid = baldurNitsToCode12(maxNits / 2u, maxNits);
+  CHECK(c10 >= 40u && c10 <= 60u);
+  CHECK(c28 >= 110u && c28 <= 135u);
+  CHECK(cMid >= 2040u && cMid <= 2055u);
+  CHECK(baldurNitsToCode12(maxNits, maxNits) == kBaldurMaxCode12);
+  CHECK(baldurNitsToCode12(UINT32_MAX, maxNits) == kBaldurMaxCode12);
+  CHECK(baldurCode12ToNits(0u, maxNits) == 0u);
+  CHECK(baldurCode12ToNits(kBaldurMaxCode12, maxNits) == maxNits);
+}
+
 int main()
 {
   testSleepForcesOffEvenWithLitDisplayPower();
   testDarkWakeStaysOffThenDisplayOnRestores();
   testRetryAndFailureReporting();
   testConcurrentSequenceCoalescing();
+  testBaldurAw99706LinearCurveAndNonZeroFloor();
   if (gFailures) {
     std::fprintf(stderr, "baldur-backlight: %u failures in %u checks\n", gFailures, gChecks);
     return 1;

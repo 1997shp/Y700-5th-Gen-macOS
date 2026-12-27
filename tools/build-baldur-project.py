@@ -283,27 +283,48 @@ if [ -f "$TCC_DB" ] && [ -x /usr/bin/sqlite3 ]; then
     fi
 fi
 
-# Keep display awake & ALWAYS prevent Lock Screen / Unlock password trap on boot or wake
-/usr/bin/pmset -a displaysleep 0 sleep 0 2>/dev/null || :
+# AirDrop & Bluetooth settings (mirrors onepluspad-2pro-macos):
+# - Disable PINPairingAirDrop unless the user explicitly configured it: with PIN pairing enabled,
+#   macOS 27 lists same-Apple-Account devices only via SEP device registration and drops certificate matching.
+# - Skip BlueTool's UART serial-flash firmware update probe (the kernel driver loads WCN7860 BT firmware).
+# - Remove legacy ScanEnhancements.DisableScanEnhancements if present (BaldurBtHciShim translates 0xfdd0/0xfe29).
+_airdrop_pref=/Library/Preferences/com.apple.Sharing
+/usr/bin/defaults read "$_airdrop_pref" PINPairingAirDrop >/dev/null 2>&1 || \
+    {{ /usr/bin/defaults write "$_airdrop_pref" PINPairingAirDrop -bool false 2>/dev/null && say "set PINPairingAirDrop=false"; }}
+_bt_skip=/private/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate
+[ -e "$_bt_skip" ] || {{ /bin/mkdir -p /private/etc/bluetool && : > "$_bt_skip" && say "created $_bt_skip"; }}
+_bt_dbg=/Library/Preferences/com.apple.MobileBluetooth.debug
+if /usr/bin/defaults read "$_bt_dbg" ScanEnhancements 2>/dev/null | /usr/bin/grep -q DisableScanEnhancements; then
+    /usr/bin/defaults delete "$_bt_dbg" ScanEnhancements 2>/dev/null && say "removed legacy BT ScanEnhancements override"
+fi
+
+# Preserve auto-login credentials on boot, and restore native macOS Lock Screen on display sleep
+# (baldur-osk renders the virtual keyboard above the native lock screen since v0.2.6).
 if [ ! -f /private/etc/kcpassword ] && [ -f "$SEED/kcpassword" ]; then
     /bin/cp "$SEED/kcpassword" /private/etc/kcpassword
     /bin/chmod 600 /private/etc/kcpassword
 fi
 LOCKED_BEFORE=$(/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked 2>/dev/null || echo 0)
-/usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string {USER} 2>/dev/null || :
 /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked -bool false 2>/dev/null || :
-/usr/bin/defaults write /Library/Preferences/com.apple.loginwindow DisableScreenLock -bool true 2>/dev/null || :
-/usr/bin/defaults write /Library/Preferences/com.apple.loginwindow DisableScreenLockImmediate -bool true 2>/dev/null || :
 /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow LoginwindowLaunchesRelaunchApps -bool false 2>/dev/null || :
-/usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver askForPassword -int 0 2>/dev/null || :
-/usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver idleTime -int 0 2>/dev/null || :
-/usr/sbin/chown {UID}:{GID} /Users/{USER}/Library/Preferences/com.apple.screensaver.plist 2>/dev/null || :
-disable_user_screenlock() {{
-    /bin/launchctl asuser {UID} /usr/bin/defaults -currentHost write com.apple.screensaver askForPassword -int 0 2>/dev/null || :
-    /bin/launchctl asuser {UID} /usr/bin/defaults -currentHost write com.apple.screensaver idleTime -int 0 2>/dev/null || :
-    /bin/launchctl asuser {UID} /usr/sbin/sysadminctl -screenLock off -password {PASSWORD.decode()} >/dev/null 2>&1 || :
-}}
-disable_user_screenlock
+if [ ! -f /private/var/db/.baldur_screenlock_restored_v1 ]; then
+    _had_dis=$(/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow DisableScreenLock 2>/dev/null || echo "")
+    /usr/bin/defaults delete /Library/Preferences/com.apple.loginwindow DisableScreenLock 2>/dev/null || :
+    /usr/bin/defaults delete /Library/Preferences/com.apple.loginwindow DisableScreenLockImmediate 2>/dev/null || :
+    /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver askForPassword -int 1 2>/dev/null || :
+    /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver askForPasswordDelay -int 0 2>/dev/null || :
+    /usr/sbin/chown {UID}:{GID} /Users/{USER}/Library/Preferences/com.apple.screensaver.plist 2>/dev/null || :
+    /bin/launchctl asuser {UID} /usr/bin/defaults -currentHost write com.apple.screensaver askForPassword -int 1 2>/dev/null || :
+    /bin/launchctl asuser {UID} /usr/bin/defaults -currentHost write com.apple.screensaver askForPasswordDelay -int 0 2>/dev/null || :
+    if /usr/bin/dscl . -authonly {USER} {PASSWORD.decode()} >/dev/null 2>&1; then
+        /bin/launchctl asuser {UID} /usr/sbin/sysadminctl -screenLock immediate -password {PASSWORD.decode()} >/dev/null 2>&1 || :
+    fi
+    /usr/bin/touch /private/var/db/.baldur_screenlock_restored_v1 2>/dev/null || :
+    say "restored native screen lock on display sleep (prev DisableScreenLock=$_had_dis)"
+    if [ "$_had_dis" = "1" ] || [ "$_had_dis" = "true" ]; then
+        NEED_LOGIN_RESTART=1
+    fi
+fi
 if [ "$LOCKED_BEFORE" = "1" ] || [ "$LOCKED_BEFORE" = "true" ]; then
     say "clearing stale autoLoginUserScreenLocked -> restarting loginwindow"
     NEED_LOGIN_RESTART=1
@@ -364,8 +385,10 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
                     /usr/bin/tail -n 60 "$lf" 2>&1
                 fi
             done
-            echo "--- ifconfig en0 ---"
+            echo "--- ifconfig en0 & awdl0 ---"
             /sbin/ifconfig en0 2>&1 || true
+            /sbin/ifconfig awdl0 2>&1 || true
+            /usr/bin/defaults read /Library/Preferences/com.apple.Sharing PINPairingAirDrop 2>&1 || true
             echo "--- IOReg Sm8750Wifi ---"
             /usr/sbin/ioreg -l -r -c Sm8750Wifi -d 1 2>&1 | /usr/bin/grep -v '"sm8750-wifi-scan" =' | /usr/bin/head -n 60
             echo "--- IOReg Sm8750AirLinkController ---"
@@ -467,7 +490,6 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
         done
     ) </dev/null >/dev/null 2>&1 &
     /bin/sleep 20
-    disable_user_screenlock
     dump_diag "t+20s"
     /bin/sleep 25
     dump_diag "t+45s"
