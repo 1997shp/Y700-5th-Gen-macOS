@@ -385,8 +385,8 @@ struct BaldurBtHciShim {
         if (!hasLeFeatures || (leFeatures[1] & 0x09u) != 0u) params[1] = uint8_t(params[1] | 0x08u);
       }
       // Ensure bit 12 (LE Extended Advertising Report, 0x3e/0x0d) is enabled whenever the host
-      // enables LE advertising reports on an Extended-Advertising-capable controller.
-      if ((params[0] & 0x02u) != 0u && hasLeFeatures && (leFeatures[1] & 0x10u) != 0u) {
+      // enables LE advertising reports, even if 0x2001 arrives before 0x2003 completes.
+      if ((params[0] & 0x02u) != 0u && (!hasLeFeatures || (leFeatures[1] & 0x10u) != 0u)) {
         params[1] = uint8_t(params[1] | 0x10u);
       }
       uint64_t to = 0;
@@ -1728,6 +1728,34 @@ struct BaldurBtHciShim {
           return 2;
         }
         if (hasExtAdvFeature() && !bcmAdvExtDisallowed) {
+          // Intercept all Legacy LE Advertising commands (0x2006..0x200a) before they can reach
+          // WCN7860 and lock the controller into Legacy LE mode per BT 5.0 Core Spec §3.1.1.
+          if (opcode == 0x2007u && txBuf[3] == 0u) {
+            const uint8_t ev[8] = {0x04u, 0x0eu, 0x05u, 0x01u, 0x07u, 0x20u, 0x00u, 0x04u};
+            if (!enqueueRx(ev, sizeof(ev))) return 0;
+            lastVscOp = opcode;
+            lastVscSub1 = 0u;
+            lastVscSub2 = 0u;
+            lastVscPlen = 0u;
+            lastVscStatus = 0u;
+            txHave = 0;
+            txNeed = 0;
+            return 2;
+          }
+          if ((opcode == 0x2006u && txBuf[3] == 15u) || (opcode == 0x2008u && txBuf[3] == 32u) ||
+              (opcode == 0x2009u && txBuf[3] == 32u) || (opcode == 0x200au && txBuf[3] == 1u)) {
+            const uint8_t ev[7] = {0x04u, 0x0eu, 0x04u, 0x01u, uint8_t(opcode & 0xffu),
+                                   uint8_t(opcode >> 8), 0x00u};
+            if (!enqueueRx(ev, sizeof(ev))) return 0;
+            lastVscOp = opcode;
+            lastVscSub1 = txBuf[3] >= 1u ? txBuf[4] : 0u;
+            lastVscSub2 = 0u;
+            lastVscPlen = txBuf[3];
+            lastVscStatus = 0u;
+            txHave = 0;
+            txNeed = 0;
+            return 2;
+          }
           if (opcode == 0x200bu && txBuf[3] == 7u) {
             startLegacyScanParamsTranslation(txBuf + 4);
             return 1;

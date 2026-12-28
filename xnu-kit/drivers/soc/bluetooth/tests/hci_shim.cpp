@@ -1470,6 +1470,19 @@ static void testLegacyLeToExtLeTranslation()
   BaldurBtHciShim shim;
   shim.resetController();
 
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+
+  // 0. 0x2001 arriving BEFORE 0x2003 (as observed on live v0.2.16: 0x8090001c000008ff) must STILL
+  //    enable bit 12 (0x1000, LE_Extended_Advertising_Report) while clearing PAwR bit 40.
+  txIn.push({0x01, 0x01, 0x20, 0x08, 0xff, 0x08, 0x00, 0x00, 0x1c, 0x00, 0x90, 0x80});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert((toCtrl[0][4 + 1] & 0x10u) != 0u);  // bit 12 set -> 0x18
+  assert((toCtrl[0][4 + 5] & 0x01u) == 0u);  // bit 40 cleared
+  toCtrl.clear();
+
   // Feed 0x2003 (LE_Read_Local_Supported_Features) with LE Extended Advertising (leFeatures[1] bit 4 = 0x10).
   const uint8_t cc2003[15] = {
       0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
@@ -1477,9 +1490,24 @@ static void testLegacyLeToExtLeTranslation()
   assert(shim.forwardRealRx(cc2003, sizeof(cc2003), [](const uint8_t *, size_t n) { return n; }) == sizeof(cc2003));
   assert(shim.hasExtAdvFeature());
 
-  Fifo txIn;
-  std::vector<std::vector<uint8_t>> toCtrl;
-  std::vector<uint8_t> toHost;
+  // 0b. Legacy LE Advertising commands (0x2007 TX Power, 0x2006/0x2008/0x2009/0x200a) are intercepted
+  //     locally so none ever reach WCN7860 and lock it into Legacy LE mode.
+  txIn.push({0x01, 0x07, 0x20, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty());
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x05, 0x01, 0x07, 0x20, 0x00, 0x04}));
+  toHost.clear();
+
+  std::vector<uint8_t> legacyAdvParams = {0x01, 0x06, 0x20, 15u};
+  legacyAdvParams.resize(4u + 15u, 0x00u);
+  txIn.push(legacyAdvParams.data(), legacyAdvParams.size());
+  txIn.push({0x01, 0x0a, 0x20, 0x01, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty());
+  assert((toHost == std::vector<uint8_t>{
+      0x04, 0x0e, 0x04, 0x01, 0x06, 0x20, 0x00,
+      0x04, 0x0e, 0x04, 0x01, 0x0a, 0x20, 0x00}));
+  toHost.clear();
 
   // 1. Legacy LE_Set_Scan_Parameters (0x200b) -> LE_Set_Extended_Scan_Parameters (0x2041).
   //    own_addr_type=1 stripped to 0 (no random address set yet), interval=0x0060, window=0x0030, fp=1.
