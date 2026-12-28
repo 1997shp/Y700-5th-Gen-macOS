@@ -1,5 +1,22 @@
 # 更新日志 (Changelog)
 
+## [v0.2.15] - 2026-12-28
+
+> 通用化外接 DisplayPort 的 DisplayID 1.x / 2.0 EDID 解析（彻底移除按机型硬编码的面板 quirk），并将外接 DP 帧缓冲预算从 `splash_region` 剩余窗口（16 GB 机型约 20.875 MiB）动态扩展至 32 MiB，修复 Tianma TL145MDMP01（`3072×1920@120Hz`）及同类高分外接显示器无信号问题（Issue #12）。相关驱动改动已通过 ASan/UBSan 宿主回归测试，**完整镜像尚待实机验收**；启动异常时重启即自动回退 Android。
+
+### 修复与增强
+- **通用化 DisplayID 1.x / 2.0 EDID 解析 (`DpEdid.h`, Issue #12)**：
+  - 对齐 Linux `drm_displayid.c`，在 DisplayID 校验和通过后于任意数据块边界自动跳过全零尾部填充（常见于 `sectionLength=121` 的面板固件），同时仍严格拒绝非零残留字节或非尾部的 `tag=0, length=0` 损坏块。
+  - 通用接受合法的 DisplayID 1.x / 2.x 独立扩展块（包括 `prodType == 0` 及多个独立 DisplayID 扩展块），移除此前按 `pnp/productCode` 写死的 ViewSonic `VX2758-2K-PRO` 与 Tianma `TL145MDMP01` 专属 quirk；多段续块（`extCount > 0`）一致性校验保持不变。
+- **动态 32 MiB 外接 DP 扫描缓冲区 (`GopExtDisplay.h`, `NativeGopDisplay.cpp`, Issue #12)**：
+  - 当未指定手动覆盖且 `splash_region` 剩余空间不足 32 MiB 时，自动申请 32 MiB 64 KiB 对齐的物理连续 DMA 缓冲区（`kIOMemoryMapperNone`），可容纳 `3072×1920×4`（22.5 MiB）与 `3840×2160×4`（31.6 MiB），申请失败时安全回退至 `splash_region`。
+  - 通过 `gopext::isValidExtScanoutBuffer()` 严格验证物理地址落在 DPU SMMU L1[2..3] identity 映射区间 `[0x80000000, 0x100000000)` 且与主屏 FB 不重叠；映射为 `kIOMapWriteCombineCache` 前通过 cacheable 别名清零并 `dc civac` + `dsb sy` 到 PoC，避免旧 WB 脏缓存行驱逐污染 WC 扫描输出。
+- **回归单测 (`dp_edid_aux_stress_host.cpp`, `gop_host.cpp`)**：
+  - 新增 `TL145MDMP01` 实机 512B EDID 样本测试、任意厂商 ID 的 DisplayID 1.2/2.0 通用测试及非法尾部/版本负向测试；新增 `isValidExtScanoutBuffer` 与 32 MiB 高分模式准入单测，ASan/UBSan 全量通过。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.14] - 2026-12-28
 
 > 紧急修复 `v0.2.13` 中 WCN7860 固件崩溃循环导致 `en0` 断网（Issue #11），同时修复 `BaldurBtHciShim` 中 BLE MultiAdv 翻译触发 `status 712`（`0x12`）与 Legacy LE 模式下 `0x2036`/`0x2039=0x0c` 高频重试风暴（`bluetoothd` 占 14% CPU / 24 万次中断）。Wi-Fi 稳态恢复已在 16 GB 实机 `macos_nvram` 日志验证通过，蓝牙风暴修复已通过 ASan/UBSan 宿主回归测试与 arm64e 内核集合链接校验；启动异常时重启即自动回退 Android。
