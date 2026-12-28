@@ -1465,6 +1465,125 @@ static void testBcmMultiAdvToExtAdvTranslation()
   toCtrl.clear();
 }
 
+static void testLegacyLeToExtLeTranslation()
+{
+  BaldurBtHciShim shim;
+  shim.resetController();
+
+  // Feed 0x2003 (LE_Read_Local_Supported_Features) with LE Extended Advertising (leFeatures[1] bit 4 = 0x10).
+  const uint8_t cc2003[15] = {
+      0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
+      0xff, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  assert(shim.forwardRealRx(cc2003, sizeof(cc2003), [](const uint8_t *, size_t n) { return n; }) == sizeof(cc2003));
+  assert(shim.hasExtAdvFeature());
+
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+
+  // 1. Legacy LE_Set_Scan_Parameters (0x200b) -> LE_Set_Extended_Scan_Parameters (0x2041).
+  //    own_addr_type=1 stripped to 0 (no random address set yet), interval=0x0060, window=0x0030, fp=1.
+  txIn.push({0x01, 0x0b, 0x20, 0x07, 0x01, 0x60, 0x00, 0x30, 0x00, 0x01, 0x01});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toHost.empty() && toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{
+      0x01, 0x41, 0x20, 0x08, 0x00, 0x01, 0x01, 0x01, 0x60, 0x00, 0x30, 0x00}));
+  toCtrl.clear();
+
+  const uint8_t cc2041Ok[7] = {0x04, 0x0e, 0x04, 0x01, 0x41, 0x20, 0x00};
+  assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  });
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x0b, 0x20, 0x00}));
+  toHost.clear();
+
+  // 2. Legacy LE_Set_Scan_Enable (0x200c) -> LE_Set_Extended_Scan_Enable (0x2042).
+  txIn.push({0x01, 0x0c, 0x20, 0x02, 0x01, 0x01});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toHost.empty() && toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
+  toCtrl.clear();
+
+  const uint8_t cc2042Ok[7] = {0x04, 0x0e, 0x04, 0x01, 0x42, 0x20, 0x00};
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  });
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x0c, 0x20, 0x00}));
+  assert(shim.leScanActive);
+  assert(!shim.bcmAdvExtDisallowed);
+  toHost.clear();
+
+  // 3. Subsequent AirDrop Type 5 MultiAdv (0xfd48/0xfd4a/0xfd4b/0xfd4d) still forwards real 0x2036..0x2039.
+  txIn.push({0x01, 0x48, 0xfd, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toHost.clear();
+  txIn.push({0x01, 0x4a, 0xfd, 0x08, 0x00, 0x20, 0x00, 0x40, 0x00, 0x03, 0x07, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x36u && toCtrl[0][2] == 0x20u);
+  toCtrl.clear();
+  const uint8_t cc2036Ok[8] = {0x04, 0x0e, 0x05, 0x01, 0x36, 0x20, 0x00, 0x04};
+  assert(shim.forwardRealRx(cc2036Ok, sizeof(cc2036Ok), [](const uint8_t *, size_t n) { return n; }) == 8u);
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  });
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x4a, 0xfd, 0x00}));
+  assert(!shim.bcmAdvExtDisallowed);
+  toHost.clear();
+
+  // 4. Legacy LE_Create_Connection (0x200d) -> LE_Extended_Create_Connection (0x2043) + Command Status remap.
+  const std::vector<uint8_t> conn200d = {
+      0x01, 0x0d, 0x20, 25u,
+      0x60, 0x00,  // Scan_Interval
+      0x30, 0x00,  // Scan_Window
+      0x00,        // Initiator_Filter_Policy
+      0x01,        // Peer_Address_Type
+      0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,  // Peer_Address
+      0x03,        // Own_Address_Type (3 -> 2 stripped)
+      0x18, 0x00,  // Conn_Interval_Min
+      0x28, 0x00,  // Conn_Interval_Max
+      0x00, 0x00,  // Max_Latency
+      0x2a, 0x00,  // Supervision_Timeout
+      0x00, 0x00,  // Min_CE_Length
+      0x00, 0x00,  // Max_CE_Length
+  };
+  txIn.push(conn200d.data(), conn200d.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toHost.empty() && toCtrl.size() == 1u);
+  assert((toCtrl[0] == std::vector<uint8_t>{
+      0x01, 0x43, 0x20, 26u,
+      0x00,        // Initiator_Filter_Policy
+      0x02,        // Own_Address_Type (stripped 3 -> 2)
+      0x01,        // Peer_Address_Type
+      0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,  // Peer_Address
+      0x01,        // Initiating_PHYs = LE 1M
+      0x60, 0x00,  // Scan_Interval
+      0x30, 0x00,  // Scan_Window
+      0x18, 0x00,  // Conn_Interval_Min
+      0x28, 0x00,  // Conn_Interval_Max
+      0x00, 0x00,  // Max_Latency
+      0x2a, 0x00,  // Supervision_Timeout
+      0x00, 0x00,  // Min_CE_Length
+      0x00, 0x00,  // Max_CE_Length
+  }));
+  toCtrl.clear();
+
+  // Command Status status=0x00 (Pending) must be preserved verbatim with opcode 0x200d.
+  const uint8_t cs2043Ok[7] = {0x04, 0x0f, 0x04, 0x00, 0x01, 0x43, 0x20};
+  assert(shim.forwardRealRx(cs2043Ok, sizeof(cs2043Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  });
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0f, 0x04, 0x00, 0x01, 0x0d, 0x20}));
+  assert(!shim.txPending());
+  toHost.clear();
+}
+
 }  // namespace
 
 int main()
@@ -1479,6 +1598,7 @@ int main()
   testSrsAtomicScanTranslation();
   testExtAdvSetRandDeferredReplay();
   testBcmMultiAdvToExtAdvTranslation();
+  testLegacyLeToExtLeTranslation();
   std::puts("hci_shim: Broadcom VSCs, SRS atomic scan translation, BCM MultiAdv->ExtAdv translation, deferred ExtAdv rand-addr replay, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
   return 0;
 }

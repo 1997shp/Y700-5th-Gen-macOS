@@ -112,10 +112,11 @@ struct BaldurBtHciShim {
   uint64_t leAclPbFixed = 0;
   uint64_t leReadySynth = 0;
 
-  // Sequenced translation for SRS _SRS_LESetScanEnable (0xfdd0 sub 0x04 0x01) into standard
-  // BT 5.0 Extended Scan commands (0x2041 + 0x2042) so WCN7860 never sees legacy scan commands
-  // after Extended Advertising is active and respects Num_HCI_Command_Packets == 1.
-  enum class ScanTrans : uint8_t { Idle = 0, WaitDisable, WaitParams, WaitFinalEnable };
+  // Sequenced translation for SRS _SRS_LESetScanEnable (0xfdd0 sub 0x04 0x01), BCM 0xfe29,
+  // and standard Legacy LE commands (0x200b/0x200c/0x200d) into BT 5.0 Extended LE commands
+  // (0x2041/0x2042/0x2043) so WCN7860 stays in pure Extended LE mode, never returns 0x0c to
+  // Extended Advertising (0x2035..0x203c), and respects Num_HCI_Command_Packets == 1.
+  enum class ScanTrans : uint8_t { Idle = 0, WaitDisable, WaitParams, WaitFinalEnable, WaitParamsOnly, WaitExtConn };
   ScanTrans scanTrans = ScanTrans::Idle;
   bool leScanActive = false;
   uint16_t scanReplyOpcode = 0xfdd0u;
@@ -633,9 +634,16 @@ struct BaldurBtHciShim {
     out[9] = 0x00u;
   }
 
+  bool hasExtAdvFeature() const
+  {
+    return hasLeFeatures && (leFeatures[1] & 0x10u) != 0u;
+  }
+
   uint16_t expectedScanOpcode() const
   {
-    return scanTrans == ScanTrans::WaitParams ? 0x2041u : 0x2042u;
+    if (scanTrans == ScanTrans::WaitParams || scanTrans == ScanTrans::WaitParamsOnly) return 0x2041u;
+    if (scanTrans == ScanTrans::WaitExtConn) return 0x2043u;
+    return 0x2042u;
   }
 
   void stageSynthTx(const uint8_t *cmd, size_t len)
@@ -672,6 +680,13 @@ struct BaldurBtHciShim {
     } else if (scanTrans == ScanTrans::WaitFinalEnable) {
       leScanActive = (scanTargetEnable != 0u) && (status == 0x00u);
       completeScanReply(ncmd, status);
+    } else if (scanTrans == ScanTrans::WaitParamsOnly) {
+      completeScanReply(ncmd, status);
+    } else if (scanTrans == ScanTrans::WaitExtConn) {
+      const uint8_t ev[7] = {0x04u, 0x0fu, 0x04u, status, ncmd,
+                             uint8_t(scanReplyOpcode & 0xffu), uint8_t(scanReplyOpcode >> 8)};
+      (void)enqueueRx(ev, sizeof(ev));
+      scanTrans = ScanTrans::Idle;
     }
   }
 
@@ -682,6 +697,82 @@ struct BaldurBtHciShim {
     txNeed = 10u;
     txReady = true;
     scanTrans = ScanTrans::WaitFinalEnable;
+  }
+
+  // Translates standard Legacy LE Scan / Create Connection commands (0x200b/0x200c/0x200d)
+  // into BT 5.0 Extended LE commands (0x2041/0x2042/0x2043) when the controller advertises
+  // LE Extended Advertising support (0x2003 leFeatures[1] bit 4), preventing WCN7860 from
+  // locking into Legacy LE mode and rejecting 0x2035..0x203c with 0x0c (Command Disallowed).
+  void startLegacyScanParamsTranslation(const uint8_t *params)
+  {
+    // Copy before overwriting txBuf (params aliases txBuf + 4).
+    const uint8_t scanType = params[0] ? 1u : 0u;
+    uint16_t interval = uint16_t(params[1]) | (uint16_t(params[2]) << 8);
+    uint16_t window = uint16_t(params[3]) | (uint16_t(params[4]) << 8);
+    uint8_t oat = params[5];
+    stripRandomOwnAddr(oat, hasRandomAddress);
+    const uint8_t filterPolicy = uint8_t(params[6] & 0x03u);
+    if (interval < 0x0004u) interval = 0x0010u;
+    if (window < 0x0004u) window = 0x0010u;
+    if (window > interval) window = interval;
+
+    txBuf[0] = 0x01u;
+    txBuf[1] = 0x41u;
+    txBuf[2] = 0x20u;
+    txBuf[3] = 0x08u;
+    txBuf[4] = oat;
+    txBuf[5] = filterPolicy;
+    txBuf[6] = 0x01u;  // LE 1M PHY
+    txBuf[7] = scanType;
+    txBuf[8] = uint8_t(interval & 0xffu);
+    txBuf[9] = uint8_t((interval >> 8) & 0xffu);
+    txBuf[10] = uint8_t(window & 0xffu);
+    txBuf[11] = uint8_t((window >> 8) & 0xffu);
+    txHave = 12u;
+    txNeed = 12u;
+    txReady = true;
+    scanReplyOpcode = 0x200bu;
+    scanTrans = ScanTrans::WaitParamsOnly;
+    ++scanTranslated;
+  }
+
+  void startLegacyScanEnableTranslation(const uint8_t *params)
+  {
+    const uint8_t enable = params[0] ? 1u : 0u;
+    const uint8_t filterDup = params[1] > 1u ? 1u : params[1];
+    scanReplyOpcode = 0x200cu;
+    scanTargetEnable = enable;
+    ++scanTranslated;
+    sendFinalScanEnable(enable, filterDup);
+  }
+
+  void startLegacyCreateConnTranslation(const uint8_t *params)
+  {
+    uint8_t p[25];
+    for (size_t i = 0; i < sizeof(p); ++i) p[i] = params[i];
+    uint8_t oat = p[12];
+    stripRandomOwnAddr(oat, hasRandomAddress);
+
+    txBuf[0] = 0x01u;
+    txBuf[1] = 0x43u;
+    txBuf[2] = 0x20u;
+    txBuf[3] = 26u;
+    txBuf[4u + 0] = p[4];          // Initiator_Filter_Policy
+    txBuf[4u + 1] = oat;           // Own_Address_Type
+    txBuf[4u + 2] = p[5];          // Peer_Address_Type
+    for (size_t i = 0; i < 6u; ++i) txBuf[4u + 3u + i] = p[6u + i];  // Peer_Address
+    txBuf[4u + 9] = 0x01u;         // Initiating_PHYs = LE 1M
+    txBuf[4u + 10] = p[0];         // Scan_Interval
+    txBuf[4u + 11] = p[1];
+    txBuf[4u + 12] = p[2];         // Scan_Window
+    txBuf[4u + 13] = p[3];
+    for (size_t i = 0; i < 12u; ++i) txBuf[4u + 14u + i] = p[13u + i];  // Conn_Int/Latency/Timeout/CE
+    txHave = 30u;
+    txNeed = 30u;
+    txReady = true;
+    scanReplyOpcode = 0x200du;
+    scanTrans = ScanTrans::WaitExtConn;
+    ++scanTranslated;
   }
 
   // _BCM_OlympicLESetScanEnable (0xfe29), which bluetoothd uses from the second power-on of one process on,
@@ -1312,7 +1403,9 @@ struct BaldurBtHciShim {
           if (!flushScanHeld(deliver)) break;
         } else if (scanHoldLen == 7u) {
           const uint8_t ncmd = isCmdStatus ? scanHold[4] : scanHold[3];
-          const uint8_t status = isCmdStatus ? (scanHold[3] ? scanHold[3] : 0x01u) : scanHold[6];
+          const uint8_t status =
+              isCmdStatus ? (scanTrans == ScanTrans::WaitExtConn ? scanHold[3] : (scanHold[3] ? scanHold[3] : 0x01u))
+                          : scanHold[6];
           scanHoldLen = 0;
           onScanTransComplete(ncmd, status);
         }
@@ -1633,6 +1726,20 @@ struct BaldurBtHciShim {
           txHave = 0;
           txNeed = 0;
           return 2;
+        }
+        if (hasExtAdvFeature() && !bcmAdvExtDisallowed) {
+          if (opcode == 0x200bu && txBuf[3] == 7u) {
+            startLegacyScanParamsTranslation(txBuf + 4);
+            return 1;
+          }
+          if (opcode == 0x200cu && txBuf[3] == 2u) {
+            startLegacyScanEnableTranslation(txBuf + 4);
+            return 1;
+          }
+          if (opcode == 0x200du && txBuf[3] == 25u) {
+            startLegacyCreateConnTranslation(txBuf + 4);
+            return 1;
+          }
         }
         sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
       } else if (txBuf[0] == 0x02u && txNeed >= 5u) {
