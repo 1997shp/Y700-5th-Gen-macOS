@@ -294,7 +294,7 @@ inline EdidStatus parseDisplayIdTile(EdidTile &tile, const uint8_t *payload, siz
   return EdidStatus::Ok;
 }
 
-inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block, size_t zeroPadOffset = 0)
+inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block)
 {
   const size_t end = 5 + size_t(block[2]); // DisplayID checksum follows the payload
   if (end >= kEdidBlockBytes - 1) return EdidStatus::BadExtension;
@@ -305,9 +305,12 @@ inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block, size_t ze
 
   const unsigned version = block[1] >> 4;
   for (size_t offset = 5; offset < end;) {
-    if (zeroPadOffset && offset == zeroPadOffset && allZero(block + offset, end - offset)) break;
+    // Many real-world monitors set DisplayID sectionLength=121 and zero-pad the remainder
+    // after the last data block. Stop cleanly at any all-zero tail once checksums have passed.
+    if (allZero(block + offset, end - offset)) break;
     if (end - offset < 3) return EdidStatus::BadExtension;
     const unsigned tag = block[offset], revision = block[offset + 1], length = block[offset + 2];
+    if (!tag && !length) return EdidStatus::BadExtension;
     offset += 3;
     if (length > end - offset) return EdidStatus::BadExtension;
     if ((version == 1 && tag == 0x03) || (version == 2 && tag == 0x22)) {
@@ -372,33 +375,19 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
     if (!block[0]) return EdidStatus::BadExtension;
     if (block[0] == 2) status = parseCta(parsed, block);
     if (block[0] == 0x70) {
-      // ViewSonic VX2758-2K-PRO: standalone DisplayID 1.2, product type 0,
-      // one 60-byte Type I timing block and 58 bytes of zero padding.
-      const bool vx = pnp == 0x5a63 && parsed.productCode == 0x1f3f &&
-          length == 384 && offset == 256 && bytes[128] == 2 && !displayIdVersion &&
-          block[1] == 0x12 && block[2] == 121 && !block[3] && !block[4] &&
-          block[5] == 3 && block[6] == 1 && block[7] == 60 && allZero(block + 68, 58);
-      // Tianma TL145MDMP01: two DisplayID 2.0 extension blocks where block 1
-      // declares extCount=0 with 19 bytes of trailing zero padding (107..125)
-      // and block 2 is a second standalone DisplayID 2.0 block (prodType=0, extCount=0)
-      // with 18 bytes of trailing zero padding (108..125).
-      const bool tmaPanel = pnp == 0x51a1 && parsed.productCode == 0x2099 &&
-          length == 512 && bytes[128] == 0x70 && bytes[256] == 0x70 &&
-          block[1] == 0x20 && block[2] == 121 && !block[4];
-      const bool tmaPad = tmaPanel && offset == 128 && block[3] == 2 && allZero(block + 107, 19);
-      const bool tmaSecond = tmaPanel && offset == 256 && displayIdVersion == 0x20 &&
-          !displayIdSectionsLeft && !block[3] && allZero(block + 108, 18);
-      if (!displayIdVersion) {
-        if (!block[1] || (!block[3] && !vx)) return EdidStatus::BadExtension;
-        displayIdVersion = block[1];
-        displayIdSectionsLeft = block[4];
-      } else if (!tmaSecond) {
-        if (!displayIdSectionsLeft || block[1] != displayIdVersion || block[3] || block[4])
+      if (displayIdSectionsLeft) {
+        if (block[1] != displayIdVersion || block[3] || block[4])
           return EdidStatus::BadExtension;
         --displayIdSectionsLeft;
+      } else {
+        // Accept any valid DisplayID 1.x/2.x standalone section (including prodType == 0
+        // and multiple independent DisplayID blocks, matching Linux drm_displayid.c).
+        const unsigned major = block[1] >> 4;
+        if (!block[1] || (major != 1 && major != 2)) return EdidStatus::BadExtension;
+        displayIdVersion = block[1];
+        displayIdSectionsLeft = block[4];
       }
-      const size_t zeroPadOffset = vx ? 68 : (tmaPad ? 107 : (tmaSecond ? 108 : 0));
-      status = parseDisplayId(parsed, block, zeroPadOffset);
+      status = parseDisplayId(parsed, block);
     }
     if (status != EdidStatus::Ok) return status;
   }

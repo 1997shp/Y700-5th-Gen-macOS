@@ -655,23 +655,36 @@ void testTl145Mdmp01DisplayIdQuirk()
   }
   CHECK(saw120 && saw60);
 
-  // Negative 1: wrong productCode must NOT match the TL145MDMP01 quirk
-  std::vector<uint8_t> wrongProd(kTl145Edid, kTl145Edid + sizeof(kTl145Edid));
-  wrongProd[10] ^= 1u;
-  rechecksum(wrongProd, 0, false);
-  CHECK(parseEdid(wrongProd.data(), wrongProd.size(), info) == EdidStatus::BadExtension);
+  // Generic behavior: changing PNP/productCode must STILL parse (no per-panel quirk needed)
+  std::vector<uint8_t> genericPanel(kTl145Edid, kTl145Edid + sizeof(kTl145Edid));
+  genericPanel[10] ^= 1u;
+  rechecksum(genericPanel, 0, false);
+  CHECK(parseEdid(genericPanel.data(), genericPanel.size(), info) == EdidStatus::Ok);
+  CHECK(info.modeCount == 4u);
 
-  // Negative 2: non-zero byte inside block 1 trailing padding must fail
+  // Generic behavior: standalone DisplayID 1.2 block with prodType=0 and trailing zero padding
+  // (like ViewSonic VX2758-2K-PRO, but for any arbitrary monitor ID) must parse cleanly.
+  {
+    Block did12{0x70, 0x12, 121, 0, 0, 0x03, 0x01, 20,
+                0x1c, 0x5e, 0x00, 0x00, 0xff, 0x09, 0x9f, 0x00, 0x2f, 0x00, 0x1f, 0x00,
+                0x9f, 0x05, 0x28, 0x00, 0x02, 0x00, 0x04, 0x00};
+    checksum(did12, 1, 5 + did12[2]);
+    const auto edid = makeEdid(kHd60, {did12});
+    CHECK(parseEdid(edid.data(), edid.size(), info) == EdidStatus::Ok);
+    CHECK(info.modeCount == 2u && info.modes[1].timing.hActive == 2560u && info.modes[1].timing.vActive == 1440u);
+  }
+
+  // Negative 1: non-zero garbage inside block 1 trailing padding (19B tail -> 1B leftover) must fail
   std::vector<uint8_t> badPad1(kTl145Edid, kTl145Edid + sizeof(kTl145Edid));
   badPad1[128 + 120] = 0x01u;
   rechecksum(badPad1, 128, true);
   CHECK(parseEdid(badPad1.data(), badPad1.size(), info) == EdidStatus::BadExtension);
 
-  // Negative 3: non-zero byte inside block 2 trailing padding must fail
-  std::vector<uint8_t> badPad2(kTl145Edid, kTl145Edid + sizeof(kTl145Edid));
-  badPad2[256 + 124] = 0x01u;
-  rechecksum(badPad2, 256, true);
-  CHECK(parseEdid(badPad2.data(), badPad2.size(), info) == EdidStatus::BadExtension);
+  // Negative 2: unsupported DisplayID major version (e.g. 0x30) must fail
+  std::vector<uint8_t> badVer(kTl145Edid, kTl145Edid + sizeof(kTl145Edid));
+  badVer[128 + 1] = 0x30u;
+  rechecksum(badVer, 128, true);
+  CHECK(parseEdid(badVer.data(), badVer.size(), info) == EdidStatus::BadExtension);
 }
 
 } // namespace
