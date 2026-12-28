@@ -28,16 +28,17 @@ ESP_BYTES = ESP_MIB * 1024 * 1024
 
 
 # Verified 2 MiB-aligned free HLOS RAM spans below 4 GiB (from live-fdt.dtb baldur-memory-16gb.json),
-# strictly disjoint from all firmware/TZ/ADSP/TrustUI/OEM_VM/Display/Ramoops reservations AND
-# strictly disjoint from all UEFI FD/Kernel/DXE_Heap/XNU_Payload regions (666 MiB total).
-# Adopted by XNU window-outside-memory-adoption into regular VM pages, also supplying <4 GiB
-# managed pages for 32-bit DMA (such as NativeGopDisplay's 32 MiB external DP scanout buffer).
+# strictly disjoint from all firmware/TZ/ADSP/TrustUI/OEM_VM/Display/Ramoops reservations,
+# all UEFI FD/Kernel/DXE_Heap/XNU_Payload regions, AND the dedicated 32 MiB external DP scanout
+# carveout at 0xEE000000..0xF0000000 (634 MiB total adopted into XNU VM).
 LOW_2G_OUTSIDE_SPANS: tuple[tuple[int, int], ...] = (
     (0x9D000000, 0x02C00000),  # 44 MiB
     (0xA5A00000, 0x01600000),  # 22 MiB
     (0xC2200000, 0x15600000),  # 342 MiB (above ramoops 0xC2000000..0xC20C0000 with guard)
-    (0xDFE00000, 0x10200000),  # 258 MiB (below XNU_Payload 0xF0000000..0xF3800000)
+    (0xDFE00000, 0x0E200000),  # 226 MiB (0xEE000000..0xF0000000 reserved for 32 MiB ext DP scanout)
 )
+EXT_DP_SCANOUT_BASE = 0xEE000000
+EXT_DP_SCANOUT_SIZE = 0x02000000  # 32 MiB: fits 3072x1920x4 (22.5 MiB) & 3840x2160x4 (31.6 MiB)
 
 RAM_PROFILES: dict[int, dict[str, object]] = {
     16: {
@@ -189,7 +190,10 @@ def main() -> None:
                 " baldur-bt=1 sm8750-bt=1"
                 " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1"
                 " baldur-cpuidle=1 baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep=0 sm8750-wifi-sleepoff=0"
-                " baldur-port-events=1 baldur-dp=4 native-gop-display-ext=1 baldur-video=6 baldur-video-vt=1 baldur-audio=3"
+                " baldur-port-events=1 baldur-dp=4 native-gop-display-ext=1"
+                f" native-gop-display-ext-fb={EXT_DP_SCANOUT_BASE:#x}"
+                f" native-gop-display-ext-size={EXT_DP_SCANOUT_SIZE:#x}"
+                " baldur-video=6 baldur-video-vt=1 baldur-audio=3"
                 " agx-glbundle=2 agx-nmone=0 agx-nmfb=0 agx-nmv2=/"
                 + "".join(f" {arg}" for name, arg in (("torch", "baldur-torch=2"), ("camera", "baldur-camera=1"))
                           if name in args.with_drivers)

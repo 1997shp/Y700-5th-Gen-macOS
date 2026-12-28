@@ -1,5 +1,18 @@
 # 更新日志 (Changelog)
 
+## [v0.2.19] - 2026-12-28
+
+> 修复 `v0.2.18` 实机上外接高分 DP（如 Tianma TL145MDMP01 `3072×1920@120Hz`）`NativeGopDisplay` 仍回退至 `splash_region` 20.875 MiB 剩余窗口导致无画面的问题（Issue #12）。无需重刷 `boot_b` UEFI，启动异常时重启即自动回退 Android。
+
+### 修复
+- **为外接 DP 划出专用 32 MiB 低 4 GiB 扫描缓冲区 (`tools/pack-baldur-esp.py`, Issue #12)**：
+  - 根因：`v0.2.18` 实机已验证 `Sm8750Dp` 端 `edid=0` + `HBR3×4` + `dual_lm=1` + `streaming-dpu` 全部打通、且 `hw.memsize` 已成功扩容至 `13.59 GiB`，但 XNU 的 `IOBufferMemoryDescriptor::inTaskWithPhysicalMask(..., 0x00000000ffff0000)` 底层 `cpm_allocate` 仅从主线性页数组（`0x8C0000000+`）扫描连续页，无法从 `window-outside` radix-tree 分配低 4 GiB 连续页，导致 `NativeGopDisplay` 回退到 `0xfde20000`（`20.875 MiB < 22.5 MiB`）。
+  - 修复：从低 2 GiB 干净空闲段顶部划出专用 32 MiB 物理窗口 `0xEE000000..0xF0000000`（64 KiB / 2 MiB 对齐，完全位于 DPU SMMU L1[3] identity 映射区间且与 XNU VM / UEFI / 固件零重叠），并通过 `native-gop-display-ext-fb=0xee000000 native-gop-display-ext-size=0x02000000` 直接映射给 `NativeGopDisplay`，100% 确定性提供 `33,554,432` B（32 MiB）外接扫描缓冲区，完整支持 `3072×1920@120Hz`（22.5 MiB）与 `3840×2160@60Hz`（31.6 MiB）。
+  - 其余 634 MiB 低 2 GiB 空闲段继续通过 `darwinboot-memory-outside` 接管给 XNU VM，16 GB 机型总可用内存约 **~13.56 GiB**，12 GB 机型约 **~9.56 GiB**。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.18] - 2026-12-28
 
 > **可用内存扩容（+858 MiB，16 GB 机约 ~13.59 GiB / 12 GB 机约 ~9.59 GiB）+ 纯原生 Metal GPU 瘦身版**：无需重刷 `boot_b` UEFI，通过压缩顶部 DXE headroom 并接管低 2 GiB 经过实机 FDT 校验的干净空闲段进入 XNU VM（同时解锁 `< 4 GiB` 32-bit DMA 池，直接支持外接 DP 32 MiB 4K/3K 扫描缓冲区）；GPU 彻底移除旧 Turnip/Vulkan 与 `BaldurMetalGL` 回退包，仅保留纯 `NMAdrenoMetal` 原生驱动，大幅缩小 `Project` 卷体积并加快启动。启动异常时重启即自动回退 Android。
