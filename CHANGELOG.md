@@ -1,5 +1,23 @@
 # 更新日志 (Changelog)
 
+## [v0.2.18] - 2026-12-28
+
+> **可用内存扩容（+858 MiB，16 GB 机约 ~13.59 GiB / 12 GB 机约 ~9.59 GiB）+ 纯原生 Metal GPU 瘦身版**：无需重刷 `boot_b` UEFI，通过压缩顶部 DXE headroom 并接管低 2 GiB 经过实机 FDT 校验的干净空闲段进入 XNU VM（同时解锁 `< 4 GiB` 32-bit DMA 池，直接支持外接 DP 32 MiB 4K/3K 扫描缓冲区）；GPU 彻底移除旧 Turnip/Vulkan 与 `BaldurMetalGL` 回退包，仅保留纯 `NMAdrenoMetal` 原生驱动，大幅缩小 `Project` 卷体积并加快启动。启动异常时重启即自动回退 Android。
+
+### 内存扩容（方案 B，无需重刷 `boot_b`）
+- **高段连续内存扩展 (+192 MiB)**：顶部 UEFI DXE headroom 从 256 MiB 收紧至 64 MiB，主连续窗口由 `12.75 GiB` → **`12.9375 GiB`**（`0x33C000000`，16 GB 机）/ `8.75 GiB` → **`8.9375 GiB`**（`0x23C000000`，12 GB 机）。
+- **低 2 GiB 干净空闲段接管 (+666 MiB，`/chosen/darwinboot-memory-outside`)**：
+  - 写入经实机 `live-fdt.dtb` 严格校验、2 MiB 对齐且与所有固件/TZ/ADSP/TrustUI/OEM_VM/Display/Ramoops 及 UEFI 区域零重叠的 4 段低 4 GiB 常规 RAM（`0x9D000000+44M`、`0xA5A00000+22M`、`0xC2200000+342M`、`0xDFE00000+258M`），并配套提供多 bank `darwinboot-dram-banks` 与 `dram-base=0x80000000`；
+  - 由 XNU `window-outside-memory-adoption` 直接接管为常规 VM 内存，同时为外接 DP 的 32 MiB `< 4 GiB` 连续扫描缓冲区分配提供充足托管物理页（如需排查可通过 `memory-outside=0` 临时关闭）。
+
+### GPU 瘦身（纯原生 Metal）
+- **移除 Turnip / Vulkan / `BaldurMetalGL` 回退包 (`tools/build-baldur-project.py`, `tools/pack-baldur-esp.py`, `.github/workflows/build-baldur.yml`)**：
+  - `Project` APFS 卷与 `baldur.trustcache` 仅保留纯 `NMAdrenoMetal.bundle`（Adreno 840v2 `3a387b02da1a`），移除 `NativeAdrenoMetal.bundle`、`libvulkan_freedreno.dylib`、`BaldurMetalGL.bundle` 及旧 Turnip 启动参数（`tu-cb=0 ci-mps=0 m2v-msaa=1`）；
+  - 启动参数切换为纯原生 Metal 配置 `agx-glbundle=2 agx-nmone=0 agx-nmfb=0 agx-nmv2=/`。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.17] - 2026-12-28
 
 > **正式迁移至原生 Metal GPU 驱动 `NMAdrenoMetal`（AIR → NIR → IR3 → PM4，Issue #7）**，同时保留 `NativeAdrenoMetal`（Turnip）同卷并存及 `agx-nmfb` 自动回退看门狗；合入社区 PR #14 无损加密跨设备剪贴板桥接工具 `baldur-clip-bridge`；并补全 Issue #13 中蓝牙 WCN7860 纯 BT 5.0 Extended LE 模式拦截（拦截 `0x2006..0x200a` 并在 `0x2003` 前即开启 `0x2001` bit 12）。相关改动均已通过 ASan/UBSan 宿主回归测试与 arm64e 内核集合链接校验；启动异常时重启即自动回退 Android。

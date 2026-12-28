@@ -198,8 +198,7 @@ jobs:
           root = pathlib.Path(".")
           out_dir = root / sys.argv[1]
           machos = [
-              root / "build/baldur-fw/metal-addon/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal",
-              root / "build/baldur-fw/metal-addon/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib",
+              root / "build/baldur-fw/metal-addon/GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal",
               out_dir / "wifi/install/usr/local/libexec/wcn7860-firmware",
               out_dir / "wifi/install/usr/local/libexec/sm8750-wifi-controls",
               out_dir / "wifi/install/usr/local/libexec/sm8750-wifi-supplicant",
@@ -207,12 +206,6 @@ jobs:
               root / "build/baldur-fw/userland/sm8750-rotated",
               root / "build/baldur-fw/userland/baldur-osk",
           ]
-          metal_gl = root / "build/baldur-fw/metal-addon/GPUBundles/BaldurMetalGL.bundle/Contents/MacOS/BaldurMetalGL"
-          if metal_gl.is_file():
-              machos.append(metal_gl)
-          nm_metal = root / "build/baldur-fw/metal-addon/GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal"
-          if nm_metal.is_file():
-              machos.append(nm_metal)
           missing = [str(p) for p in machos if not p.is_file()]
           if missing:
               raise SystemExit("Missing Mach-O binaries for TrustCache:\n  " + "\n  ".join(missing))

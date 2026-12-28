@@ -27,33 +27,50 @@ ESP_MIB = 1024
 ESP_BYTES = ESP_MIB * 1024 * 1024
 
 
+# Verified 2 MiB-aligned free HLOS RAM spans below 4 GiB (from live-fdt.dtb baldur-memory-16gb.json),
+# strictly disjoint from all firmware/TZ/ADSP/TrustUI/OEM_VM/Display/Ramoops reservations AND
+# strictly disjoint from all UEFI FD/Kernel/DXE_Heap/XNU_Payload regions (666 MiB total).
+# Adopted by XNU window-outside-memory-adoption into regular VM pages, also supplying <4 GiB
+# managed pages for 32-bit DMA (such as NativeGopDisplay's 32 MiB external DP scanout buffer).
+LOW_2G_OUTSIDE_SPANS: tuple[tuple[int, int], ...] = (
+    (0x9D000000, 0x02C00000),  # 44 MiB
+    (0xA5A00000, 0x01600000),  # 22 MiB
+    (0xC2200000, 0x15600000),  # 342 MiB (above ramoops 0xC2000000..0xC20C0000 with guard)
+    (0xDFE00000, 0x10200000),  # 258 MiB (below XNU_Payload 0xF0000000..0xF3800000)
+)
+
 RAM_PROFILES: dict[int, dict[str, object]] = {
     16: {
         # 16 GB TB-323FU: low 2 GiB (0x80000000..0x100000000) + high 14 GiB (0x880000000..0xC00000000).
         # Clean contiguous high-DDR bank above 0x8C0000000 is 13 GiB (0x340000000);
-        # 12.75 GiB (0x330000000) managed window leaves 256 MiB top-down headroom for UEFI DXE.
+        # 12.9375 GiB (0x33C000000) managed window leaves 64 MiB top-down headroom for UEFI DXE,
+        # plus 666 MiB adopted from low 2 GiB via darwinboot-memory-outside (~13.59 GiB total).
         "dts_reg": "<0x8 0xc0000000 0x3 0x40000000>",
         "dram_size": 0x340000000,
-        "owned_memory_size": 0x330000000,
+        "total_dram_size": 0x400000000,
+        "dram_banks": [(0x80000000, 0x80000000), (0x880000000, 0x380000000)],
+        "owned_memory_size": 0x33C000000,
+        "outside": LOW_2G_OUTSIDE_SPANS,
         "outside_kept": [(0x8C0000000, 0x40000000), (0xA00000000, 0x200000000)],
     },
     12: {
         # 12 GB TB-323FU: low 2 GiB (0x80000000..0x100000000) + high 10 GiB (0x880000000..0xB00000000).
         # Clean contiguous high-DDR bank above 0x8C0000000 is 9 GiB (0x240000000);
-        # 8.75 GiB (0x230000000) managed window leaves 256 MiB top-down headroom for UEFI DXE.
+        # 8.9375 GiB (0x23C000000) managed window leaves 64 MiB top-down headroom for UEFI DXE,
+        # plus 666 MiB adopted from low 2 GiB via darwinboot-memory-outside (~9.59 GiB total).
         # Requires matching 12 GB UEFI boot_b (RAM_High_9G @ 0x8C0000000 + 0x240000000).
         "dts_reg": "<0x8 0xc0000000 0x2 0x40000000>",
         "dram_size": 0x240000000,
-        "owned_memory_size": 0x230000000,
+        "total_dram_size": 0x300000000,
+        "dram_banks": [(0x80000000, 0x80000000), (0x880000000, 0x280000000)],
+        "owned_memory_size": 0x23C000000,
+        "outside": LOW_2G_OUTSIDE_SPANS,
         "outside_kept": [(0x8C0000000, 0x40000000), (0xA00000000, 0x100000000)],
     },
 }
 
 USERLAND_CRITICAL_BOOT_ARGS = (
     "sm8750-rotate=3",
-    "tu-cb=0",
-    "ci-mps=0",
-    "m2v-msaa=1",
     "sm8750-wifi-native-boot=1",
 )
 
@@ -69,8 +86,6 @@ def main() -> None:
     ap.add_argument("--reset-after", type=int, default=0, help="Auto-reset seconds (0 = continuous)")
     ap.add_argument("--gpu-ifpc", action="store_true",
                     help="Let the GMU collapse the GPU core between frames (gpu-ifpc=1, idle power; not yet proven on the tablet)")
-    ap.add_argument("--gpu-backend", choices=("nativemetal", "turnip"), default="nativemetal",
-                    help="GPU Metal plugin backend (default: nativemetal with agx-nmfb watchdog fallback to Turnip)")
     ap.add_argument("--with", dest="with_drivers", action="append", default=[], choices=("torch", "camera"),
                     help="Turn on this driver, off by default (repeatable)")
     ap.add_argument("--without", action="append", default=[], choices=("sdhc",),
@@ -165,7 +180,7 @@ def main() -> None:
             "native-gop-display-status=1 native-gop-display-builtin=1 native-gop-display-copy=3 native-gop-display-hz=165 stdio-log=WindowServer"
             + (
                 " project-image=1 gpuprobe=7 iceagx_client=1 baldur-touch=1"
-                " baldur-adsp=1 baldur-battery=1 sm8750-sensors=4 sm8750-sensors-axes=a-x+y+z sm8750-rotate=3 tu-cb=0 ci-mps=0 m2v-msaa=1"
+                " baldur-adsp=1 baldur-battery=1 sm8750-sensors=4 sm8750-sensors-axes=a-x+y+z sm8750-rotate=3"
                 " baldur-buttons=2 baldur-backlight=2"
                 " baldur-usbhost=1 sm8750-usbhost=6 sm8750-usbhost-a2=1 sm8750-usbhost-smmu=2 sm8750-usbhost-spmi=0 sm8750-usbhost-probe=0 sm8750-usbhost-delay=15"
                 " baldur-wifi=1 sm8750-wifi=8 sm8750-wifi-blind=1 sm8750-wifi-l8status=0"
@@ -175,7 +190,7 @@ def main() -> None:
                 " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1"
                 " baldur-cpuidle=1 baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep=0 sm8750-wifi-sleepoff=0"
                 " baldur-port-events=1 baldur-dp=4 native-gop-display-ext=1 baldur-video=6 baldur-video-vt=1 baldur-audio=3"
-                + (" agx-glbundle=2 agx-nmone=0 agx-nmv2=/" if args.gpu_backend == "nativemetal" else " agx-glbundle=1")
+                " agx-glbundle=2 agx-nmone=0 agx-nmfb=0 agx-nmv2=/"
                 + "".join(f" {arg}" for name, arg in (("torch", "baldur-torch=2"), ("camera", "baldur-camera=1"))
                           if name in args.with_drivers)
                 + ("" if "sdhc" in args.without else " baldur-sdhc=1") +
@@ -192,12 +207,17 @@ def main() -> None:
         "kernel-ctrr-to-be-enabled": 0,
         "display-scale": 2,
     })
+    outside_raw = b"".join(struct.pack("<QQ", base, size) for base, size in ram_cfg["outside"])
+    assert len(ram_cfg["outside"]) <= 16, "Exceeds XNU ARM_VM_OUTSIDE_RANGES (16)"
     chosen.setdefault("bytes", {}).update({
         "boot-manifest-hash": "00" * 48,
         "syscfg-v2-data": "ff" * 24,
         # Placeholder: the kernel derives each tablet's own address (drivers/common/include/BaldurUnitSeed.h).
         "mac-address-wifi0": "025049414e01",
-        "darwinboot-memory-outside": "00" * (16 * 16),
+        "darwinboot-dram-banks": b"".join(
+            struct.pack("<QQ", base, size) for base, size in ram_cfg["dram_banks"]
+        ).hex(),
+        "darwinboot-memory-outside": outside_raw.ljust(16 * 16, b"\0").hex(),
         "darwinboot-memory-outside-kept": b"".join(
             struct.pack("<QQ", base, size) for base, size in ram_cfg["outside_kept"]
         ).hex(),
@@ -241,7 +261,19 @@ def main() -> None:
         if name == "arm-io":
             return orig_node(name, properties, [*children, *extra])
         if name == "chosen":
-            return orig_node(name, properties, [*children, *chosen_children])
+            # Replace dram-base / dram-size with full multi-bank DDR range (0x80000000..end) so
+            # XNU arm_vm_outside_init() accepts low-2GiB darwinboot-memory-outside spans while
+            # darwinboot-dram-banks prevents the inter-bank hole from being treated as DRAM.
+            total_dram = int(ram_cfg["total_dram_size"])
+            patched_props = []
+            for k, v in properties:
+                if k == "dram-base":
+                    patched_props.append((k, struct.pack("<Q", 0x80000000)))
+                elif k == "dram-size":
+                    patched_props.append((k, struct.pack("<Q", total_dram)))
+                else:
+                    patched_props.append((k, v))
+            return orig_node(name, patched_props, [*children, *chosen_children])
         return orig_node(name, properties, children)
     devicetree.node = patched_node
     try:
