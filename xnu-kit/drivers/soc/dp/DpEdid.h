@@ -294,7 +294,7 @@ inline EdidStatus parseDisplayIdTile(EdidTile &tile, const uint8_t *payload, siz
   return EdidStatus::Ok;
 }
 
-inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block, bool vxPadding = false)
+inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block, size_t zeroPadOffset = 0)
 {
   const size_t end = 5 + size_t(block[2]); // DisplayID checksum follows the payload
   if (end >= kEdidBlockBytes - 1) return EdidStatus::BadExtension;
@@ -305,7 +305,7 @@ inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block, bool vxPa
 
   const unsigned version = block[1] >> 4;
   for (size_t offset = 5; offset < end;) {
-    if (vxPadding && offset == 68 && allZero(block + offset, end - offset)) break;
+    if (zeroPadOffset && offset == zeroPadOffset && allZero(block + offset, end - offset)) break;
     if (end - offset < 3) return EdidStatus::BadExtension;
     const unsigned tag = block[offset], revision = block[offset + 1], length = block[offset + 2];
     offset += 3;
@@ -378,16 +378,27 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
           length == 384 && offset == 256 && bytes[128] == 2 && !displayIdVersion &&
           block[1] == 0x12 && block[2] == 121 && !block[3] && !block[4] &&
           block[5] == 3 && block[6] == 1 && block[7] == 60 && allZero(block + 68, 58);
+      // Tianma TL145MDMP01: two DisplayID 2.0 extension blocks where block 1
+      // declares extCount=0 with 19 bytes of trailing zero padding (107..125)
+      // and block 2 is a second standalone DisplayID 2.0 block (prodType=0, extCount=0)
+      // with 18 bytes of trailing zero padding (108..125).
+      const bool tmaPanel = pnp == 0x51a1 && parsed.productCode == 0x2099 &&
+          length == 512 && bytes[128] == 0x70 && bytes[256] == 0x70 &&
+          block[1] == 0x20 && block[2] == 121 && !block[4];
+      const bool tmaPad = tmaPanel && offset == 128 && block[3] == 2 && allZero(block + 107, 19);
+      const bool tmaSecond = tmaPanel && offset == 256 && displayIdVersion == 0x20 &&
+          !displayIdSectionsLeft && !block[3] && allZero(block + 108, 18);
       if (!displayIdVersion) {
         if (!block[1] || (!block[3] && !vx)) return EdidStatus::BadExtension;
         displayIdVersion = block[1];
         displayIdSectionsLeft = block[4];
-      } else {
+      } else if (!tmaSecond) {
         if (!displayIdSectionsLeft || block[1] != displayIdVersion || block[3] || block[4])
           return EdidStatus::BadExtension;
         --displayIdSectionsLeft;
       }
-      status = parseDisplayId(parsed, block, vx);
+      const size_t zeroPadOffset = vx ? 68 : (tmaPad ? 107 : (tmaSecond ? 108 : 0));
+      status = parseDisplayId(parsed, block, zeroPadOffset);
     }
     if (status != EdidStatus::Ok) return status;
   }

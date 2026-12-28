@@ -22,8 +22,11 @@ constexpr uint32_t kFallbackWidthMm = 600u;
 constexpr uint32_t kFallbackHeightMm = 340u;
 constexpr uint32_t kUnpluggedMinHz = 24u;
 constexpr uint32_t kUnpluggedMaxHz = 165u;
-constexpr uint64_t kScanoutAlign = 0x10000ULL;  // 64 KiB guard alignment above primary panel FB
-constexpr uint32_t kStrideAlign = 64u;          // DPU 13.0 DMA0/DMA1 burst-friendly row pitch
+constexpr uint64_t kScanoutAlign = 0x10000ULL;            // 64 KiB guard alignment above primary panel FB
+constexpr uint64_t kDesiredExtScanoutBytes = 32ULL << 20; // Fits up to 3840x2160x4 (31.6 MiB), incl. 3072x1920x4 (22.5 MiB)
+constexpr uint64_t kIdentityIovaBase = 0x80000000ULL;     // DPU SMMU L1[2..3] identity range [2 GiB, 4 GiB)
+constexpr uint64_t kIdentityIovaEnd = 0x100000000ULL;
+constexpr uint32_t kStrideAlign = 64u;                    // DPU 13.0 DMA0/DMA1 burst-friendly row pitch
 constexpr uint32_t kMaxSrcPipeWidth = 8192u;    // Allows native 3440x1440 and 2x HiDPI backing
 constexpr uint32_t kMaxSrcPipeHeight = 4320u;
 
@@ -98,6 +101,25 @@ constexpr ExtScanoutWindow computeExtScanout(uint64_t splashBase, uint64_t splas
     out.size = size;
     out.valid = true;
     return out;
+}
+
+// Validate a dynamically allocated contiguous DMA scanout buffer for external DP.
+// Must be 64 KiB aligned, completely inside DPU SMMU's 2-4 GiB identity range
+// [kIdentityIovaBase, kIdentityIovaEnd), and strictly disjoint from primary panel FB.
+constexpr bool isValidExtScanoutBuffer(uint64_t phys, uint64_t segLen, uint64_t wantBytes,
+                                       uint64_t primaryPhys, uint64_t primaryBytes)
+{
+    if (!phys || !wantBytes || segLen < wantBytes)
+        return false;
+    if ((phys & (kScanoutAlign - 1ULL)) != 0ULL)
+        return false;
+    if (phys < kIdentityIovaBase)
+        return false;
+    if (phys + wantBytes < phys || phys + wantBytes > kIdentityIovaEnd)
+        return false;
+    if (rangesOverlap(phys, wantBytes, primaryPhys, primaryBytes))
+        return false;
+    return true;
 }
 
 struct ExtMode {

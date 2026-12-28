@@ -462,6 +462,7 @@ private:
     uint32_t fExtDpPollAttempts = 0;
     uint64_t fExtBasePhys = 0;
     uint64_t fExtMaxBytes = 0;
+    IOBufferMemoryDescriptor *fExtScanoutBuf = nullptr;
     uint32_t fExtActiveDpMode = baldurdp::kKeepActiveMode;
     uint16_t fExtMfgId = 0x1614u;
     uint16_t fExtProductId = 0x8751u;
@@ -961,6 +962,50 @@ bool NativeGopDisplay::readExternalFramebuffer()
     }
     fExtBasePhys = win.phys;
     fExtMaxBytes = win.size;
+    if (!(ovBase && ovSize) && fExtMaxBytes < gopext::kDesiredExtScanoutBytes) {
+        IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task,
+            static_cast<IOOptionBits>(kIODirectionInOut) |
+                static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) |
+                static_cast<IOOptionBits>(kIOMemoryMapperNone),
+            gopext::kDesiredExtScanoutBytes,
+            0x00000000ffff0000ULL);
+        if (buf) {
+            if (buf->prepare() == kIOReturnSuccess) {
+                IOByteCount segLen = 0;
+                const IOPhysicalAddress phys = buf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+                uint8_t *cached = static_cast<uint8_t *>(buf->getBytesNoCopy());
+                if (cached && gopext::isValidExtScanoutBuffer(
+                                  static_cast<uint64_t>(phys), static_cast<uint64_t>(segLen),
+                                  gopext::kDesiredExtScanoutBytes, primaryPhys, primaryBytes)) {
+                    // Zero via the cacheable alias and clean+invalidate to PoC before mapping WC,
+                    // preventing any stale WB dirty cache lines from evicting over WC scanout writes.
+                    bzero(cached, gopext::kDesiredExtScanoutBytes);
+                    uint64_t ctr = 0;
+                    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+                    const uint64_t line = 4ull << ((ctr >> 16) & 15);
+                    const uintptr_t end = reinterpret_cast<uintptr_t>(cached) + gopext::kDesiredExtScanoutBytes;
+                    for (uintptr_t p = reinterpret_cast<uintptr_t>(cached) & ~(line - 1); p < end; p += line)
+                        __asm__ volatile("dc civac, %0" ::"r"(p) : "memory");
+                    __asm__ volatile("dsb sy" ::: "memory");
+
+                    fExtScanoutBuf = buf;
+                    fExtBasePhys = static_cast<uint64_t>(phys);
+                    fExtMaxBytes = gopext::kDesiredExtScanoutBytes;
+                    GOPLOG("external DP: allocated %llu MiB contiguous scanout buffer at %#llx (splash remainder was %llu bytes)\n",
+                           fExtMaxBytes >> 20, fExtBasePhys, win.size);
+                } else {
+                    buf->complete();
+                    buf->release();
+                }
+            } else {
+                buf->release();
+            }
+        }
+        if (!fExtScanoutBuf)
+            GOPLOG("external DP: contiguous %llu MiB alloc unavailable; falling back to splash window %#llx (+%llu bytes)\n",
+                   gopext::kDesiredExtScanoutBytes >> 20, fExtBasePhys, fExtMaxBytes);
+    }
     fExtModes = gopext::fallbackExtModes(fExtMaxBytes, kTimingID);
     const gopext::ExtMode &initMode = fExtModes.modes[0];
     memset(&fVideo, 0, sizeof(fVideo));
@@ -1084,13 +1129,21 @@ bool NativeGopDisplay::start(IOService *provider)
             fRefreshPolicy = gopcompose::kRefreshUncovered;
         if (!readExternalFramebuffer())
             return false;
-        IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(fExtBasePhys, fExtMaxBytes, kIODirectionInOut);
-        if (memory) {
-            fScanoutMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-            memory->release();
+        if (fExtScanoutBuf) {
+            fScanoutMap = fExtScanoutBuf->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+        } else {
+            IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(fExtBasePhys, fExtMaxBytes, kIODirectionInOut);
+            if (memory) {
+                fScanoutMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+                memory->release();
+            }
         }
         if (!fScanoutMap) {
             GOPLOG("external DP: cannot map scanout window at %#llx (%#llx bytes)\n", fExtBasePhys, fExtMaxBytes);
+            if (fExtScanoutBuf) {
+                fExtScanoutBuf->complete();
+                OSSafeReleaseNULL(fExtScanoutBuf);
+            }
             return false;
         }
         fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
@@ -1112,6 +1165,10 @@ bool NativeGopDisplay::start(IOService *provider)
             if (fSwapWaitLock) IOLockFree(fSwapWaitLock);
             fSwapWaitLock = nullptr;
             OSSafeReleaseNULL(fScanoutMap);
+            if (fExtScanoutBuf) {
+                fExtScanoutBuf->complete();
+                OSSafeReleaseNULL(fExtScanoutBuf);
+            }
             fScanout = nullptr;
             return false;
         }
@@ -1121,6 +1178,10 @@ bool NativeGopDisplay::start(IOService *provider)
             stopCopies();
             stopSwapWaiters();
             OSSafeReleaseNULL(fScanoutMap);
+            if (fExtScanoutBuf) {
+                fExtScanoutBuf->complete();
+                OSSafeReleaseNULL(fExtScanoutBuf);
+            }
             fScanout = nullptr;
             return false;
         }
@@ -1460,6 +1521,10 @@ void NativeGopDisplay::stop(IOService *provider)
         surface = nullptr;
     }
     OSSafeReleaseNULL(fScanoutMap);
+    if (fExtScanoutBuf) {
+        fExtScanoutBuf->complete();
+        OSSafeReleaseNULL(fExtScanoutBuf);
+    }
     fScanout = nullptr;
     OSSafeReleaseNULL(fGpu);
     OSSafeReleaseNULL(fGpuFenceSymbol);

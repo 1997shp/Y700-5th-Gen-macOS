@@ -2431,7 +2431,37 @@ void testExternalDpContract()
     CHECK(u32at(36) == 1481u && u32at(40) == 1440u && u32at(44) == 10u && u32at(48) == 28u && u32at(52) == 3u && u32at(56) == (60u << 16) && u32at(60) == 0u);
     CHECK(u32at(68) == 319750000u);
 
-    // 5. Fallback mode & string sanitization
+    // 5. Dynamic contiguous external scanout buffer validation (32 MiB fits 3072x1920 & 3840x2160)
+    const uint64_t primaryPhys = 0xfc800000ULL;
+    const uint64_t primaryBytes = 7616ULL * 3040ULL;
+    CHECK(kDesiredExtScanoutBytes == (32ULL << 20));
+    CHECK(uint64_t(alignedStride(3072u)) * 1920u == 23592960ULL);
+    CHECK(uint64_t(alignedStride(3072u)) * 1920u <= kDesiredExtScanoutBytes);
+    CHECK(uint64_t(alignedStride(3840u)) * 2160u <= kDesiredExtScanoutBytes);
+    // Valid 64 KiB-aligned buffer inside DPU SMMU [0x80000000, 0x100000000) and disjoint from primary FB
+    CHECK(isValidExtScanoutBuffer(0x90000000ULL, kDesiredExtScanoutBytes, kDesiredExtScanoutBytes, primaryPhys, primaryBytes));
+    // Reject below DPU SMMU identity base (< 2 GiB), above 4 GiB, unaligned, short segment, or overlapping primary FB
+    CHECK(!isValidExtScanoutBuffer(0x70000000ULL, kDesiredExtScanoutBytes, kDesiredExtScanoutBytes, primaryPhys, primaryBytes));
+    CHECK(!isValidExtScanoutBuffer(0xff000000ULL, kDesiredExtScanoutBytes, kDesiredExtScanoutBytes, primaryPhys, primaryBytes));
+    CHECK(!isValidExtScanoutBuffer(0x90001000ULL, kDesiredExtScanoutBytes, kDesiredExtScanoutBytes, primaryPhys, primaryBytes));
+    CHECK(!isValidExtScanoutBuffer(0x90000000ULL, kDesiredExtScanoutBytes - 4096ULL, kDesiredExtScanoutBytes, primaryPhys, primaryBytes));
+    CHECK(!isValidExtScanoutBuffer(0xfc000000ULL, kDesiredExtScanoutBytes, kDesiredExtScanoutBytes, primaryPhys, primaryBytes));
+    // With 32 MiB scanout budget, both 3840x2160@60 and 3072x1920@120 are admitted
+    BaldurDpDisplayInfo hiResInfo{};
+    hiResInfo.size = sizeof(hiResInfo);
+    hiResInfo.version = kContractVersion;
+    hiResInfo.generation = 3;
+    hiResInfo.connected = 1;
+    hiResInfo.activeModeIdx = 0;
+    hiResInfo.modeCount = 2;
+    hiResInfo.modes[0] = {3232, 3072, 48, 32, 80, 2016, 1920, 3, 6, 87, 1, 0, {0, 0}, 781886000u, 120u << 16};
+    hiResInfo.modes[1] = {4400, 3840, 88, 296, 176, 2250, 2160, 10, 72, 8, 1, 1, {0, 0}, 594000000u, 60u << 16};
+    const ExtModeTable hiResTable = buildExtModes(hiResInfo, kDesiredExtScanoutBytes, 2000u);
+    CHECK(hiResTable.count == 2u);
+    CHECK(hiResTable.modes[0].desc.hActive == 3840u || hiResTable.modes[1].desc.hActive == 3840u);
+    CHECK(hiResTable.modes[0].desc.hActive == 3072u || hiResTable.modes[1].desc.hActive == 3072u);
+
+    // 6. Fallback mode & string sanitization
     const ExtModeTable fb = fallbackExtModes(win.size, 1000u);
     CHECK(fb.count == 1u && fb.modes[0].desc.hActive == 1920u && fb.modes[0].desc.vActive == 1080u && fb.modes[0].dpModeIndex == kKeepActiveMode);
     char mfg[4] = {};
