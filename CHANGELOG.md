@@ -1,5 +1,22 @@
 # 更新日志 (Changelog)
 
+## [v0.2.16] - 2026-12-28
+
+> 修复 `v0.2.14`/`v0.2.15` 中 `bluetoothd` 下发 Legacy LE 扫描命令（`0x200b`/`0x200c`）将 WCN7860 锁定在 Legacy LE 模式，进而导致 `bcmAdvExtDisallowed` 静默丢弃所有 AirDrop BLE Type 5 唤醒广播的问题（Issue #13）。相关驱动改动已通过 ASan/UBSan 宿主回归测试，**完整镜像尚待实机验收**；启动异常时重启即自动回退 Android。
+
+### 修复
+- **保持 WCN7860 处于纯 BT 5.0 Extended LE 模式 (`BaldurBtHciShim.h`, Issue #13)**：
+  - 当控制器在 `0x2003`（`LE_Read_Local_Supported_Features`）中声明支持 LE Extended Advertising（`leFeatures[1] & 0x10`）时，在 H4 TX 路径自动将标准 Legacy LE 命令翻译为 BT 5.0 Extended LE 版本后再发往 WCN7860，并将回包 opcode 映射回原命令：
+    - `0x200b`（`LE_Set_Scan_Parameters`）→ `0x2041`（`LE_Set_Extended_Scan_Parameters`）；
+    - `0x200c`（`LE_Set_Scan_Enable`）→ `0x2042`（`LE_Set_Extended_Scan_Enable`）；
+    - `0x200d`（`LE_Create_Connection`）→ `0x2043`（`LE_Extended_Create_Connection`，保留原始 Command Status `0x0f` 状态码）。
+  - 彻底避免 Legacy LE 命令进入 WCN7860 触发 `0x2035..0x203c` 返回 `0x0c`（`Command Disallowed`），恢复 AirDrop Type 5、AirPlay 与 NearbyInfo 的真实并发空口 BLE 广播，使隔空投送可正常唤醒附近休眠的 Mac 与 iPhone。
+- **回归单测 (`hci_shim.cpp`)**：
+  - 新增 `testLegacyLeToExtLeTranslation()`，覆盖 `0x200b/0x200c/0x200d` 翻译与回包映射及后续 `0xfd48..0xfd4d` -> `0x2036..0x2039` 并发广播路径，ASan/UBSan 全量通过。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.15] - 2026-12-28
 
 > 通用化外接 DisplayPort 的 DisplayID 1.x / 2.0 EDID 解析（彻底移除按机型硬编码的面板 quirk），并将外接 DP 帧缓冲预算从 `splash_region` 剩余窗口（16 GB 机型约 20.875 MiB）动态扩展至 32 MiB，修复 Tianma TL145MDMP01（`3072×1920@120Hz`）及同类高分外接显示器无信号问题（Issue #12）。相关驱动改动已通过 ASan/UBSan 宿主回归测试，**完整镜像尚待实机验收**；启动异常时重启即自动回退 Android。
