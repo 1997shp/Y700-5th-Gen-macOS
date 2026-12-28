@@ -69,6 +69,8 @@ def main() -> None:
     ap.add_argument("--reset-after", type=int, default=0, help="Auto-reset seconds (0 = continuous)")
     ap.add_argument("--gpu-ifpc", action="store_true",
                     help="Let the GMU collapse the GPU core between frames (gpu-ifpc=1, idle power; not yet proven on the tablet)")
+    ap.add_argument("--gpu-backend", choices=("nativemetal", "turnip"), default="nativemetal",
+                    help="GPU Metal plugin backend (default: nativemetal with agx-nmfb watchdog fallback to Turnip)")
     ap.add_argument("--with", dest="with_drivers", action="append", default=[], choices=("torch", "camera"),
                     help="Turn on this driver, off by default (repeatable)")
     ap.add_argument("--without", action="append", default=[], choices=("sdhc",),
@@ -172,7 +174,8 @@ def main() -> None:
                 " baldur-bt=1 sm8750-bt=1"
                 " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1"
                 " baldur-cpuidle=1 baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep=0 sm8750-wifi-sleepoff=0"
-                " baldur-port-events=1 baldur-dp=4 native-gop-display-ext=1 baldur-video=6 baldur-video-vt=1 baldur-audio=3 agx-glbundle=1"
+                " baldur-port-events=1 baldur-dp=4 native-gop-display-ext=1 baldur-video=6 baldur-video-vt=1 baldur-audio=3"
+                + (" agx-glbundle=2 agx-nmone=0 agx-nmv2=/" if args.gpu_backend == "nativemetal" else " agx-glbundle=1")
                 + "".join(f" {arg}" for name, arg in (("torch", "baldur-torch=2"), ("camera", "baldur-camera=1"))
                           if name in args.with_drivers)
                 + ("" if "sdhc" in args.without else " baldur-sdhc=1") +

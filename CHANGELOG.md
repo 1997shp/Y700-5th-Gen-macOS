@@ -1,5 +1,25 @@
 # 更新日志 (Changelog)
 
+## [v0.2.17] - 2026-12-28
+
+> **正式迁移至原生 Metal GPU 驱动 `NMAdrenoMetal`（AIR → NIR → IR3 → PM4，Issue #7）**，同时保留 `NativeAdrenoMetal`（Turnip）同卷并存及 `agx-nmfb` 自动回退看门狗；合入社区 PR #14 无损加密跨设备剪贴板桥接工具 `baldur-clip-bridge`；并补全 Issue #13 中蓝牙 WCN7860 纯 BT 5.0 Extended LE 模式拦截（拦截 `0x2006..0x200a` 并在 `0x2003` 前即开启 `0x2001` bit 12）。相关改动均已通过 ASan/UBSan 宿主回归测试与 arm64e 内核集合链接校验；启动异常时重启即自动回退 Android。
+
+### 新特性与迁移
+- **默认迁移至原生 Metal GPU 驱动 `NMAdrenoMetal` (`tools/build-baldur-project.py`, `tools/pack-baldur-esp.py`, `.github/workflows/build-baldur.yml`, Issue #7)**：
+  - 将基于 `NativeMetal`（Adreno 840v2 `3a387b02da1a`）的 `NMAdrenoMetal.bundle` 打入 `Project` APFS 卷并签名入 `baldur.trustcache`，彻底绕过 `metal2vulkan` + Vulkan/Turnip 中间层，直通 `AIR → NIR → IR3 → PM4`；
+  - 默认启用 `agx-glbundle=2 agx-nmone=0 agx-nmv2=/`：全系统进程（含 `WindowServer` 与所有 App）默认运行在 `NMAdrenoMetal`，OpenGL 走原生 `AppleMetalOpenGLRenderer`；
+  - **双驱动安全回退**：`Project` 卷同时保留 `NativeAdrenoMetal.bundle`（Turnip）并保持 `agx-nmfb` 自动回退看门狗激活（`agx-nmone=0`）——若 `WindowServer` 连续 2 次无画面退出，当次启动自动回退至 `NativeAdrenoMetal`，避免黑屏风险；打包脚本亦新增 `--gpu-backend {nativemetal,turnip}` 选项。
+- **跨设备无损加密剪贴板桥接 (`tools/baldur-clip-bridge/`, PR #14，感谢 @fxxx23333)**：
+  - 新增零依赖原生 Swift（`AppKit` + `CryptoKit`）双向无损剪贴板与访达文件直传工具（AES-256-GCM 加密、空闲 0 网络发包、~5.5 MB 内存占用），解决无 SEP 平台无法使用原生 Universal Clipboard 的痛点。
+
+### 修复
+- **补全 WCN7860 纯 BT 5.0 Extended LE 模式拦截 (`BaldurBtHciShim.h`, `hci_shim.cpp`, Issue #13)**：
+  - 根因（`v0.2.16` 实机 `ioreg` 追踪）：① `bluetoothd` 启动时下发 `0x2007`（`LE_Read_Advertising_Physical_Channel_Tx_Power`）将 WCN7860 锁入 Legacy LE 模式，触发 `bcmAdvExtDisallowed`；② `0x2001`（`LE_Set_Event_Mask`）在 `0x2003` 完成前即到达，导致 bit 12（`LE_Extended_Advertising_Report`）未开启、`sm8750-bt-h4-le-reports = 0`。
+  - 修复：在 `hasExtAdvFeature()` 下本地拦截 `0x2007`（返回 `status=0x00, tx_power=+4 dBm`）及 `0x2006/0x2008/0x2009/0x200a`（返回 `status=0x00`），确保零 Legacy LE 命令触碰 WCN7860；同时无论 `0x2001` 在 `0x2003` 之前还是之后到达，只要主机开启 bit 1 均自动置位 bit 12（`0x1000`），恢复 Extended Scan 上报与 AirDrop BLE Type 5 并发空口广播。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.16] - 2026-12-28
 
 > 修复 `v0.2.14`/`v0.2.15` 中 `bluetoothd` 下发 Legacy LE 扫描命令（`0x200b`/`0x200c`）将 WCN7860 锁定在 Legacy LE 模式，进而导致 `bcmAdvExtDisallowed` 静默丢弃所有 AirDrop BLE Type 5 唤醒广播的问题（Issue #13）。相关驱动改动已通过 ASan/UBSan 宿主回归测试，**完整镜像尚待实机验收**；启动异常时重启即自动回退 Android。

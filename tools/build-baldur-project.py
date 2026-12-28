@@ -665,6 +665,14 @@ def main() -> None:
         (metal / "NativeAdrenoMetal.publish",
          "System/Library/Extensions/NativeAdrenoMetal.publish", 0o644),
         *((
+            (metal / "NMAdrenoMetal.bundle/Contents/Info.plist",
+             "System/Library/Extensions/NMAdrenoMetal.bundle/Contents/Info.plist", 0o644),
+            (metal / "NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal",
+             "System/Library/Extensions/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal", 0o755),
+            (metal / "NMAdrenoMetal.bundle/Contents/_CodeSignature/CodeResources",
+             "System/Library/Extensions/NMAdrenoMetal.bundle/Contents/_CodeSignature/CodeResources", 0o644),
+        ) if (metal / "NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal").is_file() else ()),
+        *((
             (metal / "BaldurMetalGL.bundle/Contents/Info.plist",
              "System/Library/Extensions/BaldurMetalGL.bundle/Contents/Info.plist", 0o644),
             (metal / "BaldurMetalGL.bundle/Contents/MacOS/BaldurMetalGL",
