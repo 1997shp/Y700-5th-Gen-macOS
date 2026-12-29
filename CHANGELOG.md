@@ -1,5 +1,20 @@
 # 更新日志 (Changelog)
 
+## [v0.2.20] - 2026-12-29
+
+> 合入社区 PR #18（发布标准 `PerformanceStatistics` 恢复 GPU 占用率显示）、PR #15（修复 SM8850 Iris4 视频硬解断电复位导致黑屏死锁）与 PR #16（修复多进程并发硬解串帧与数组越界竞态）。已完成 arm64e 内核集合链接校验，无需重刷 `boot_b` UEFI；启动异常时重启即自动回退 Android。
+
+### 修复与增强
+- **发布标准 GPU `PerformanceStatistics` 字典 (`BaldurAgxAccelerator.cpp`, PR #18，感谢 @fxxx23333)**：
+  - 在 `AGXAccelerator` 的 `serializeProperties()` 与 `copyProperty("PerformanceStatistics")` 中发布基于实时硬件 `busyPct` 的 `Device Utilization %`、`Renderer Utilization %`、`Tiler Utilization %` 与 `GPU Activity(%)`，恢复 macOS 活动监视器与 Status Trio 等监控工具的 GPU 占用率读取。
+- **修复 SM8850 视频硬解断电复位死锁 (`VideoHw.h`, `VideoPower.h`, PR #15，感谢 @simonpham)**：
+  - 对齐高通 `msm_vidc_iris4.c`，在 SM8850 解码器断电时将 4 路复位（`AXI1`、`AXI0`、`MVS0C_FREERUN`、`MVS0_FREERUN`）同时拉高保持 400 us 后逆序释放，避免解码器断电重开后引发总线挂死与黑屏 panic。
+- **修复多进程并发 VideoToolbox 硬解串帧与竞态 (`Sm8750VideoVTParavirt.cpp`, PR #16，感谢 @simonpham)**：
+  - 将 `surfaces[]` 改为直接从当前调用的栈局部数组传给 `droidvm_vthost_message()`，并以原子操作递增全局日志序号 `droidvm_vtpv_messages`，彻底消除多进程并发硬解时从共享日志槽位回读 `surface_count` 导致的串帧与越界风险。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 只需更新 `macos_esp`（`boot_b` UEFI 与 v0.2.5 相同，附件仅供首次安装）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.19] - 2026-12-28
 
 > 修复 `v0.2.18` 实机上外接高分 DP（如 Tianma TL145MDMP01 `3072×1920@120Hz`）`NativeGopDisplay` 仍回退至 `splash_region` 20.875 MiB 剩余窗口导致无画面的问题（Issue #12）。无需重刷 `boot_b` UEFI，启动异常时重启即自动回退 Android。
