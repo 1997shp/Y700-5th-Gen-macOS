@@ -196,7 +196,8 @@ def graphics():
     # Compile BaldurGpu (SM8850 Gen 8.2 GMU + 3D + NativeAdreno ABI v2 AGXAccelerator) into Sm8750Gpu kext.
     gpu = DRIVERS / 'soc/gpu'
     bgpu = gpu / 'BaldurGpu'
-    sources = [bgpu / n for n in ('BaldurGpuProbe.cpp', 'BaldurAgxAccelerator.cpp', 'BaldurGpuGlue.cpp', 'BaldurGpuFirmware.c')]
+    sources = [bgpu / n for n in ('BaldurGpuProbe.cpp', 'BaldurAgxAccelerator.cpp', 'BaldurGpuGlue.cpp', 'BaldurMemoryRequest.cpp',
+                                     'BaldurGpuFirmware.c')]
     compile_driver('Sm8750Gpu', sources, [bgpu, INCLUDE, gpu],
                    ['XNU_TARGET_OS_OSX=1'], descriptor=gpu / 'Sm8750Gpu.json')
 

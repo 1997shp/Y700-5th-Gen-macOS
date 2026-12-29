@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "BaldurGen8Regs.h"
+#include "BaldurMemoryRequest.h"
 #include "BaldurPowerProto.h"
 #include "BaldurGpuDiag.h"
 #include "BaldurGlSurface.h"
@@ -275,6 +276,20 @@ static void testGlSurfaceWireAndLayout() {
            info.address[2] == 0ULL && info.address[3] == 0xc00ULL && info.pixelFormat == 0x0cu);
 }
 
+// The memory goes slow only when no display needs it: a dark panel beside a lit monitor (a closed lid) must not.
+void testMemoryRequest() {
+    using namespace baldur_memory;
+    using D = Display;
+    const D none[4] = {}, starting[4] = {D::unknown}, lit[4] = {D::lit}, dark[4] = {D::off};
+    const D closed[4] = {D::off, D::lit}, newMonitor[4] = {D::off, D::unknown}, bothOff[4] = {D::off, D::off}, gone[4] = {D::none, D::off};
+    assert(!allOff(none) && !allOff(starting) && !allOff(lit) && !allOff(closed) && !allOff(newMonitor));
+    assert(allOff(dark) && allOff(bothOff) && allOff(gone));
+    const uint32_t words[] = {kBoot.memory, kBoot.cache, kDark.memory, kDark.cache};
+    for (const uint32_t word : words) assert(word >> 29 == 3u);                 // commit, valid
+    assert((kDark.memory & 0x3fffu) < (kBoot.memory & 0x3fffu) && (kDark.cache & 0x3fffu) < (kBoot.cache & 0x3fffu));
+    assert(kBoot.cache == rpmhBcmVoteWord(806000u * 16u, 4800000u, 64u, 16u, false) + 1u);     // cmd-db's SH0, 16 bytes a tick, rounded up
+}
+
 int main() {
     testSpeedBinAndOppTables();
     testBusTableAndAcdPacking();
@@ -282,6 +297,7 @@ int main() {
     testDcvsAndBwDcvsOnSm8850();
     testAbiParityAndRegs();
     testGlSurfaceWireAndLayout();
+    testMemoryRequest();
     std::puts("PASS: baldur-gpu-sm8850 (QFPROM bins 16/18/19 OPPs, 20.8GB/s bus, ACD, TSENS5, DCVS/BW-DCVS, FNC1 ABI v2, GL surface 0x20)");
     return 0;
 }
