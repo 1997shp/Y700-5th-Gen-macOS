@@ -47,6 +47,7 @@ void    opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassive
 uint32_t opd2515_thermal_get_profile_gen(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
 int opd2515_buttons_is_screen_off(void);
+void baldur_memory_follow_displays(uint32_t memoryBus, uint32_t cacheBus);     // BaldurMemoryRequest.cpp
 extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_fast_swap_abs;
 extern volatile uint32_t opd2515_ui_swap_boost;
@@ -4066,6 +4067,12 @@ void runGpuProbe(void *arg, wait_result_t) {
     gSmmu = baldur_io_map(kSmmuPhys, kSmmuSize, VM_WIMG_IO);
     gCmdDbVa = baldur_io_map(kCmdDbPhys, kCmdDbSize, VM_WIMG_WCOMB);
     gCmdDb = reinterpret_cast<const volatile uint8_t *>(gCmdDbVa);
+    {
+        const volatile uint8_t *aux = nullptr;
+        unsigned auxLen = 0;
+        const uint32_t memoryBus = cmdDbFind("MC0", &aux, &auxLen);
+        baldur_memory_follow_displays(memoryBus, cmdDbFind("SH0", &aux, &auxLen));
+    }
     gLlcc0   = baldur_io_map(kLlcc0Phys,        kLlccMapSize, VM_WIMG_IO);
     gLlccOr  = baldur_io_map(kLlccBcastOrPhys,  kLlccMapSize, VM_WIMG_IO);
     gLlccAnd = baldur_io_map(kLlccBcastAndPhys, kLlccMapSize, VM_WIMG_IO);
