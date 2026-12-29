@@ -147,7 +147,15 @@ constexpr SleepBranch kSleepBranches[] = {
   {sm8750hw::kGccUsb3PhyAux, HaltCheck::kHalt},    {sm8750hw::kGccUsb3PhyComAux, HaltCheck::kHalt},
   {sm8750hw::kGccAggreUsb3Axi, HaltCheck::kVoted}, {sm8750hw::kGccCfgNocUsb3Axi, HaltCheck::kVoted},
 };
+constexpr SleepBranch kBaldurSleepBranches[] = {
+  {sm8750hw::kGccUsb30Master, HaltCheck::kHalt},         {sm8750hw::kGccUsb30MockUtmi, HaltCheck::kHalt},
+  {sm8750hw::kGccUsb30Sleep, HaltCheck::kHalt},          {sm8750hw::kBaldurGccUsb3PhyPipe, HaltCheck::kSkip},
+  {sm8750hw::kBaldurGccUsb3PhyAux, HaltCheck::kHalt},    {sm8750hw::kBaldurGccUsb3PhyComAux, HaltCheck::kHalt},
+  {sm8750hw::kBaldurGccAggreUsb3Axi, HaltCheck::kVoted}, {sm8750hw::kBaldurGccCfgNocUsb3Axi, HaltCheck::kVoted},
+};
 constexpr unsigned kSleepBranchCount = sizeof kSleepBranches / sizeof kSleepBranches[0];
+static_assert(sizeof kBaldurSleepBranches == sizeof kSleepBranches, "sleep branch tables must match");
+inline const SleepBranch *sleepBranches(bool baldur) { return baldur ? kBaldurSleepBranches : kSleepBranches; }
 // Both GDSCs carry PWRSTS_RET_ON | RETAIN_FF_ENABLE in Linux drivers/clk/qcom/gcc-sm8750.c.
 constexpr uint32_t kSleepGdscs[] = {sm8750hw::kGccUsb30Gdsc, sm8750hw::kGccUsb3PhyGdsc};
 constexpr unsigned kSleepGdscCount = sizeof kSleepGdscs / sizeof kSleepGdscs[0];
@@ -192,12 +200,13 @@ template <class H> void uncollapseGdsc(H &h, uint32_t gdsc)
   if (gdsc == kGccUsb30Gdsc) h.gccWrite(gdsc, (g & ~(kGdscSwCollapse | kGdscWaitMask)) | kGdscWaits | kGdscRetainFf);
   else h.gccWrite(gdsc, (g & ~kGdscSwCollapse) | kGdscRetainFf);
 }
-template <class H> void rollbackBranches(H &h, uint32_t gatedMask)
+template <class H> void rollbackBranches(H &h, uint32_t gatedMask, bool baldur = false)
 {
   using namespace sm8750hw;
+  const SleepBranch *branches = sleepBranches(baldur);
   for (unsigned j = kSleepBranchCount; j-- > 0;) {
     if (!(gatedMask & (1u << j))) continue;
-    const SleepBranch &b = kSleepBranches[j];
+    const SleepBranch &b = branches[j];
     const uint32_t v = h.gcc(b.offset);
     h.gccWrite(b.offset, v | kCbcrClkEnable);
     if (b.halt == HaltCheck::kHalt || (b.halt == HaltCheck::kVoted && !(v & kCbcrHwCtl)))
@@ -210,18 +219,19 @@ template <class H> void rollbackBranches(H &h, uint32_t gatedMask)
 // preserve RETAIN_FF_ENABLE without SW_COLLAPSE on both PWRSTS_RET_ON GDSCs per Linux
 // drivers/clk/qcom/gcc-sm8750.c (gcc_usb30_prim_gdsc, gcc_usb3_phy_gdsc) and gdsc.c (gdsc_disable),
 // and clear TCSR USB2/USB3 clkref enables after DWC3 halt.
-template <class H> SleepPowerResult sleepPowerDown(H &h)
+template <class H> SleepPowerResult sleepPowerDown(H &h, bool baldur = false)
 {
   using namespace sm8750hw;
+  const SleepBranch *branches = sleepBranches(baldur);
   SleepPowerResult res;
   uint32_t gatedMask = 0;
   for (unsigned i = 0; i < kSleepBranchCount; ++i) {
-    const SleepBranch &b = kSleepBranches[i];
+    const SleepBranch &b = branches[i];
     const uint32_t v = h.gcc(b.offset);
     if (v & kCbcrClkEnable) { h.gccWrite(b.offset, v & ~kCbcrClkEnable); gatedMask |= 1u << i; ++res.branchesGated; }
     if (b.halt == HaltCheck::kHalt) {
       if (!waitSleepGcc(h, b.offset, kCbcrClkOff, kCbcrClkOff, kSleepBranchPollUs)) {
-        rollbackBranches(h, gatedMask); res.rolledBack = true; return res;
+        rollbackBranches(h, gatedMask, baldur); res.rolledBack = true; return res;
       }
     } else h.udelay(kSleepPollStepUs);   // clk-branch.c: BRANCH_HALT_SKIP / BRANCH_HALT_VOTED disable -> 10 us
   }
@@ -238,9 +248,10 @@ template <class H> SleepPowerResult sleepPowerDown(H &h)
 }
 
 // Re-enable TCSR USB2/USB3 clkrefs, un-collapse both GDSCs, and re-enable the 8 GCC clocks in reverse order.
-template <class H> SleepWakeResult sleepPowerUp(H &h)
+template <class H> SleepWakeResult sleepPowerUp(H &h, bool baldur = false)
 {
   using namespace sm8750hw;
+  const SleepBranch *branches = sleepBranches(baldur);
   SleepWakeResult res;
   if (const uint32_t u2 = h.tcsrUsb2(); !(u2 & 1u)) h.tcsrUsb2Write(u2 | 1u);
   if (const uint32_t u3 = h.tcsrUsb3(); !(u3 & 1u)) h.tcsrUsb3Write(u3 | 1u);
@@ -252,7 +263,7 @@ template <class H> SleepWakeResult sleepPowerUp(H &h)
   if (!res.gdscOn) return res;
   res.clocksOn = true;
   for (unsigned i = kSleepBranchCount; i-- > 0;) {
-    const SleepBranch &b = kSleepBranches[i];
+    const SleepBranch &b = branches[i];
     const uint32_t v = h.gcc(b.offset);
     const bool checkOn = b.halt == HaltCheck::kHalt || (b.halt == HaltCheck::kVoted && !(v & kCbcrHwCtl));
     if (!(v & kCbcrClkEnable) || (checkOn && (v & kCbcrClkOff))) {

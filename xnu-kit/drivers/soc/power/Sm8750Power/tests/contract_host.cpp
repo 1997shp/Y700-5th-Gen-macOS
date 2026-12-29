@@ -305,5 +305,22 @@ static void asynchronousNonPd() {
     assert(stuck.step()==1 && stuck.c.cci==0 && !stuck.c.quarantined);
     uint8_t request[544]; assert(!sm8750_contract_next(&stuck.c,deadline,request));
     assert(stuck.c.quarantined && stuck.c.last_error==SM8750_CONTRACT_TIMEOUT && stuck.writes==writes && !stuck.c.status_valid);
+    // Dual-connector PPM (baldur): connector 2 change event on connector 1 observer
+    // refreshes cleanly without failing with SM8750_CONTRACT_CCI.
+    {
+        Ppm dual; dual.connectorCount=2; dual.complete();
+        assert(dual.c.cap_connectors==2 && dual.c.valid && dual.c.status_valid);
+        const auto seq = dual.c.seq;
+        uint8_t notify[24]={}; sm8750_contract_put32(notify,SM8750_CONTRACT_OWNER);
+        sm8750_contract_put32(notify+8,SM8750_CONTRACT_NOTIFY);
+        assert(sm8750_contract_receive(&dual.c,dual.now,notify,24)==1);
+        dual.cciConnector=2; dual.snapshots=0;
+        for(unsigned i=0;i<100 && dual.c.seq==seq;++i) assert(dual.step()>=0);
+        assert(dual.c.last_error==0 && dual.c.seq==seq+1 && dual.c.valid && dual.c.status_valid && dual.connectorAcks>=1);
+        // Out-of-range connector 3 must still fail.
+        Ppm bad; bad.connectorCount=2; bad.complete();
+        sm8750_contract_refresh(&bad.c); bad.cciConnector=3; bad.step();
+        assert(bad.step()==-1 && bad.c.last_error==SM8750_CONTRACT_CCI);
+    }
 }
 int main() { decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }

@@ -7,6 +7,7 @@
 #include "UsbSleep.h"
 #include "Sm8750UsbHw.h"
 #include <cstdio>
+#include <map>
 
 using namespace sm8750usb;
 static int failures;
@@ -112,10 +113,50 @@ static void testQscratch()
   CHECK(m.recorded() == UsbSleep::kRecorded && m.lost() == 2 && m.deferred() == UsbSleep::kRecorded + 2);
 }
 
+static void testBaldurSleepPower()
+{
+  using namespace sm8750hw;
+  struct BaldurSleepHal {
+    std::map<uint32_t, uint32_t> regs;
+    uint32_t u2 = 1, u3 = 1;
+    BaldurSleepHal()
+    {
+      for (unsigned i = 0; i < kSleepBranchCount; ++i)
+        regs[sleepBranches(true)[i].offset] = kCbcrClkEnable;
+      regs[kGccUsb30Gdsc] = kGdscPwrOn | kGdscRetainFf;
+      regs[kGccUsb30Gdsc + kGdscCfgOff] = kGdscPowerUpComplete;
+      regs[kGccUsb3PhyGdsc] = kGdscPwrOn | kGdscRetainFf;
+      regs[kGccUsb3PhyGdsc + kGdscCfgOff] = kGdscPowerUpComplete;
+    }
+    uint32_t gcc(uint32_t off) { return regs[off]; }
+    void gccWrite(uint32_t off, uint32_t v)
+    {
+      regs[off] = v;
+      if (off != kGccUsb30Gdsc && off != kGccUsb3PhyGdsc) {
+        if (v & kCbcrClkEnable) regs[off] &= ~kCbcrClkOff;
+        else regs[off] |= kCbcrClkOff;
+      }
+    }
+    uint32_t tcsrUsb2() { return u2; }
+    void tcsrUsb2Write(uint32_t v) { u2 = v; }
+    uint32_t tcsrUsb3() { return u3; }
+    void tcsrUsb3Write(uint32_t v) { u3 = v; }
+    void udelay(unsigned) {}
+  } h;
+  const SleepPowerResult down = sleepPowerDown(h, true);
+  CHECK(down.ok() && down.branchesGated == kSleepBranchCount && !(h.u2 & 1u) && !(h.u3 & 1u));
+  CHECK(!(h.regs[kBaldurGccAggreUsb3Axi] & kCbcrClkEnable) && !(h.regs[kBaldurGccCfgNocUsb3Axi] & kCbcrClkEnable));
+  CHECK(!(h.regs[kBaldurGccUsb3PhyPipe] & kCbcrClkEnable) && !(h.regs[kBaldurGccUsb3PhyAux] & kCbcrClkEnable));
+  const SleepWakeResult up = sleepPowerUp(h, true);
+  CHECK(up.ok() && up.branchesEnabled == kSleepBranchCount && (h.u2 & 1u) && (h.u3 & 1u));
+  CHECK((h.regs[kBaldurGccAggreUsb3Axi] & kCbcrClkEnable) && (h.regs[kBaldurGccCfgNocUsb3Axi] & kCbcrClkEnable));
+}
+
 int main()
 {
   testOffOn();
   testQscratch();
+  testBaldurSleepPower();
   std::printf("usb_sleep_host: %s (%d failures)\n", failures ? "FAILED" : "ok", failures);
   return failures ? 1 : 0;
 }

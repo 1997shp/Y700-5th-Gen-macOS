@@ -48,22 +48,23 @@ struct Clocks {
 };
 inline bool gdscOn(uint32_t v) { return (v & sm8750hw::kGdscPwrOn) != 0; }
 inline bool branchOn(uint32_t v) { return (v & sm8750hw::kCbcrClkOff) == 0; }
-template <class Load> Clocks surveyClocks(Load &&load)
+template <class Load> Clocks surveyClocks(Load &&load, bool baldur = false)
 {
   using namespace sm8750hw;
+  const BoardHw bh = sm8750hw::hw(baldur);
   Clocks c;
   c.usb30Gdsc = load(kGcc + kGccUsb30Gdsc);
   c.master = load(kGcc + kGccUsb30Master);
   c.sleep = load(kGcc + kGccUsb30Sleep);
   c.mockUtmi = load(kGcc + kGccUsb30MockUtmi);
-  c.cfgNoc = load(kGcc + kGccCfgNocUsb3Axi);
-  c.aggre = load(kGcc + kGccAggreUsb3Axi);
+  c.cfgNoc = load(kGcc + bh.gccCfgNocUsb3Axi);
+  c.aggre = load(kGcc + bh.gccAggreUsb3Axi);
   c.phyGdsc = load(kGcc + kGccUsb3PhyGdsc);
-  c.aux = load(kGcc + kGccUsb3PhyAux);
-  c.comAux = load(kGcc + kGccUsb3PhyComAux);
-  c.pipe = load(kGcc + kGccUsb3PhyPipe);
-  c.clkrefUsb2 = load(kTcsrUsb2ClkRef);
-  c.clkrefUsb3 = load(kTcsrUsb3ClkRef);
+  c.aux = load(kGcc + bh.gccUsb3PhyAux);
+  c.comAux = load(kGcc + bh.gccUsb3PhyComAux);
+  c.pipe = load(kGcc + bh.gccUsb3PhyPipe);
+  c.clkrefUsb2 = load(bh.tcsrUsb2ClkRef);
+  c.clkrefUsb3 = load(bh.tcsrUsb3ClkRef);
   // Sm8750Dwc3's rule for its own probe (clocksOn()): the power domain and the three clocks of the register interface.
   c.coreOn = gdscOn(c.usb30Gdsc) && branchOn(c.master) && branchOn(c.cfgNoc) && branchOn(c.aggre);
   c.phyOn = gdscOn(c.phyGdsc) && branchOn(c.aux) && branchOn(c.comAux);

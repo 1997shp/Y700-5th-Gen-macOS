@@ -369,6 +369,23 @@ static void testCoreDecode()
   CHECK(std::strcmp(prtcapName(prtcap(2u << 12)), "device") == 0 && std::strcmp(prtcapName(prtcap(1u << 12)), "host") == 0);
 }
 
+static void testBaldurClocks()
+{
+  using namespace sm8750hw;
+  Soc s;
+  const BoardHw bh = hw(true);
+  s.regs[kGcc + kGccUsb30Gdsc] = kGdscPwrOn;
+  for (uint32_t b : {kGccUsb30Master, kGccUsb30Sleep, kGccUsb30MockUtmi, bh.gccCfgNocUsb3Axi, bh.gccAggreUsb3Axi})
+    s.regs[kGcc + b] = kCbcrClkEnable;
+  s.regs[kGcc + kGccUsb3PhyGdsc] = kGdscPwrOn;
+  for (uint32_t b : {bh.gccUsb3PhyAux, bh.gccUsb3PhyComAux, bh.gccUsb3PhyPipe})
+    s.regs[kGcc + b] = kCbcrClkEnable;
+  s.regs[bh.tcsrUsb2ClkRef] = 1;
+  s.regs[bh.tcsrUsb3ClkRef] = 1;
+  const Clocks c = surveyClocks(loader(s), true);
+  CHECK(c.coreOn && c.phyOn && c.clkrefUsb2 == 1 && c.clkrefUsb3 == 1);
+}
+
 int main()
 {
   testGates();
@@ -378,6 +395,7 @@ int main()
   testOrientation();
   testRole();
   testCoreDecode();
+  testBaldurClocks();
   if (failures) {
     std::printf("usbhost_host: %d failure(s)\n", failures);
     return 1;

@@ -86,7 +86,58 @@ constexpr uint8_t kRptForceEn5 = 0xe8, kRptForceVal5 = 0xed, kRptClk19p2 = 1u <<
 constexpr uint8_t kRptTuneFirst = 0x50, kRptTuneLast = 0x5b;
 // RPMh (apps_rsc, DT rsc@16500000, qcom,drv-id 2): this processor's DRV at 0x16520000, its TCS block +0xd00; the AOP command
 // database at 0x81c60000 + 0x20000 (package/BaldurKeyboard, package/Sm8750Bluetooth: the same addresses, hardware-verified there).
-constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000, kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;
+constexpr uint64_t kRscDrv2 = 0x16520000, kBaldurRscDrv2 = 0x18920000, kRscDrv2Bytes = 0x10000,
+                   kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;
 constexpr uint32_t kRscTcsBlock = 0xd00;
+
+// SM8850 (baldur, Lenovo Legion Tab Y700 5th Gen) deltas from SM8750:
+//   SMMU: 2 MiB window; GCC USB30 RCG/PHY/AXI offsets shifted by +4; TCSR: 0x01fd505c / 0x01fd504c;
+//   SPMI arbiter v8 (>= 0x80000000); TLMM GPIO30 mux (0 = bottom USB 3.2+DP, 1 = side USB 2.0); M31 +0x1bc bit 4.
+constexpr uint64_t kBaldurSmmuBytes = 0x200000;
+constexpr uint32_t kBaldurGccUsb30MasterRcg = 0x39034, kBaldurGccUsb30MockUtmiRcg = 0x3904c,
+                   kBaldurGccUsb3PhyAux = 0x39068, kBaldurGccUsb3PhyComAux = 0x3906c, kBaldurGccUsb3PhyPipe = 0x39070,
+                   kBaldurGccCfgNocUsb3Axi = 0x39090, kBaldurGccAggreUsb3Axi = 0x39094;
+constexpr uint64_t kBaldurTcsrUsb2ClkRef = 0x01fd505c, kBaldurTcsrUsb3ClkRef = 0x01fd504c;
+constexpr uint64_t kTlmmGpio30 = 0x0f100000 + 30u * 0x1000u;
+constexpr uint32_t kM31HsDiscEn = 0x1bc, kM31HsDiscEnTxBit = 1u << 4;
+constexpr uint32_t kSpmiV8VersionMin = 0x80000000u;
+constexpr uint64_t kSpmiV8ChnlMap = 0x0c403000, kSpmiV8Bus0Owner = 0x0c42a000, kSpmiV8Bus1Owner = 0x0c43b000,
+                   kSpmiV8Obs = 0x0c4c0000, kSpmiV8Chnl = 0x0c900000;
+constexpr uint32_t kSpmiV8ObsStride = 0x20u, kSpmiV8ChnlStride = 0x200u;
+
+struct BoardHw {
+  bool baldur;
+  uint64_t smmuBytes;
+  uint32_t gccUsb30MasterRcg;
+  uint32_t gccUsb30MockUtmiRcg;
+  uint32_t gccUsb3PhyAux;
+  uint32_t gccUsb3PhyComAux;
+  uint32_t gccUsb3PhyPipe;
+  uint32_t gccCfgNocUsb3Axi;
+  uint32_t gccAggreUsb3Axi;
+  uint64_t tcsrUsb2ClkRef;
+  uint64_t tcsrUsb3ClkRef;
+  uint64_t rscDrv2;
+};
+
+constexpr BoardHw kPianoHw = {
+  false, kSmmuBytes,
+  kGccUsb30MasterRcg, kGccUsb30MockUtmiRcg,
+  kGccUsb3PhyAux, kGccUsb3PhyComAux, kGccUsb3PhyPipe,
+  kGccCfgNocUsb3Axi, kGccAggreUsb3Axi,
+  kTcsrUsb2ClkRef, kTcsrUsb3ClkRef,
+  kRscDrv2,
+};
+
+constexpr BoardHw kBaldurHw = {
+  true, kBaldurSmmuBytes,
+  kBaldurGccUsb30MasterRcg, kBaldurGccUsb30MockUtmiRcg,
+  kBaldurGccUsb3PhyAux, kBaldurGccUsb3PhyComAux, kBaldurGccUsb3PhyPipe,
+  kBaldurGccCfgNocUsb3Axi, kBaldurGccAggreUsb3Axi,
+  kBaldurTcsrUsb2ClkRef, kBaldurTcsrUsb3ClkRef,
+  kBaldurRscDrv2,
+};
+
+constexpr BoardHw hw(bool baldur) { return baldur ? kBaldurHw : kPianoHw; }
 
 }  // namespace sm8750hw
