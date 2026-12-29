@@ -85,12 +85,10 @@ def main() -> None:
                     help="Target TB-323FU RAM variant in GiB (16 = 12.75 GiB window, 12 = 8.75 GiB window)")
     ap.add_argument("--unique-chip-id", default="0000000042414C44")
     ap.add_argument("--reset-after", type=int, default=0, help="Auto-reset seconds (0 = continuous)")
-    ap.add_argument("--gpu-ifpc", action="store_true",
-                    help="Let the GMU collapse the GPU core between frames (gpu-ifpc=1, idle power; not yet proven on the tablet)")
     ap.add_argument("--with", dest="with_drivers", action="append", default=[], choices=("torch", "camera"),
                     help="Turn on this driver, off by default (repeatable)")
-    ap.add_argument("--without", action="append", default=[], choices=("sdhc",),
-                    help="Leave out this driver's boot argument, so it stays off")
+    ap.add_argument("--without", action="append", default=[], choices=("sdhc", "gpu-ifpc"),
+                    help="Leave out this boot argument, so it stays off (repeatable)")
     ap.add_argument("--trustcache", type=Path, default=None, help="Override trustcache path")
     ap.add_argument("--project-image", type=Path, default=None, help="Packed APFS project image appended to scratch-disk.img")
     args = ap.parse_args()
@@ -200,7 +198,8 @@ def main() -> None:
                 + ("" if "sdhc" in args.without else " baldur-sdhc=1") +
                 # The station dozes between beacons once idle (machdep.sm8750_wifi_ps switches it live).
                 " sm8750-wifi-ps=1"
-                + (" gpu-ifpc=1" if args.gpu_ifpc else "")
+                # The GMU takes the power off the GPU core between two frames, as Android's kernel lets it.
+                + ("" if "gpu-ifpc" in args.without else " gpu-ifpc=1")
                 if project_image else ""
             )
         ),

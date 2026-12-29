@@ -4148,7 +4148,7 @@ void runGpuProbe(void *arg, wait_result_t) {
 
                     // Prime TSENS5 GPU die temp and enable dynamic GPU DCVS by default unless
                     // pinned with gpu-opp=N or explicitly disabled with gpu-dcvs=0.
-                    // IFPC stays opt-in via gpu-ifpc=1 so existing boot stability cannot regress.
+                    // IFPC needs gpu-ifpc=1; tools/pack-baldur-esp.py sets it unless --without gpu-ifpc.
                     const int32_t initTemp = opd2515_thermal_get_gpu_deci();
                     uint32_t dcvsBoot = oppPinned ? 0u : 1u;
                     uint32_t ifpcBoot = 0u;
