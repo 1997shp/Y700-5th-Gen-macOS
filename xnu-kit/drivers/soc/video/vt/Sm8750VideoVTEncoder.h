@@ -11,6 +11,7 @@
 #include <string.h>
 #include "Sm8750VideoVTWire.h"
 #include "Sm8750VideoVTContract.h"
+#include "Sm8750VideoHEVC.h"
 #include "../VideoEncGeometry.h"
 #include "../VideoEncSession.h"
 
@@ -350,12 +351,14 @@ struct EncSettings {
     else if (strncmp(p, "Main10_", 7) == 0) { profile = 2; p += 7; }
     else return false;
     if (!strcmp(p, "AutoLevel")) { level = kAutoLevel; return true; }
-    if (!strcmp(p, "3_1")) { level = 4; return true; }
-    if (!strcmp(p, "4_0")) { level = 5; return true; }
-    if (!strcmp(p, "4_1")) { level = 6; return true; }
-    if (!strcmp(p, "5_0")) { level = 7; return true; }
-    if (!strcmp(p, "5_1")) { level = 8; return true; }
-    if (!strcmp(p, "5_2")) { level = 9; return true; }
+    // Accept every H.265 Table A.8 level name (1.0 through 6.2).
+    static const uint8_t kLevels[] = {10, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62};
+    for (const uint8_t l : kLevels) {
+      if (p[0] == '0' + l / 10 && p[1] == '_' && p[2] == '0' + l % 10 && !p[3]) {
+        level = sm8750video::hevc::level(l * 3u);
+        return true;
+      }
+    }
     return false;
   }
 

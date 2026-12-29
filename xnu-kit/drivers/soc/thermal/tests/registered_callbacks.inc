@@ -3,7 +3,7 @@
 namespace registered_callbacks {
 
 enum perfcontrol_event { CONTEXT_SWITCH, QUANTUM_EXPIRY, THREAD_GROUP_UPDATE, PERFCONTROL_ATTR_UPDATE };
-enum { PERFCONTROL_CLASS_IDLE = 1, PERFCONTROL_CLASS_NONUI = 6, SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5 };
+enum { PERFCONTROL_CLASS_IDLE = 1, PERFCONTROL_CLASS_UTILITY = 2, PERFCONTROL_CLASS_BACKGROUND = 3, PERFCONTROL_CLASS_NONUI = 6, SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5 };
 struct perfcontrol_thread_data { int perfctl_class; void *perfctl_state; };
 struct perfcontrol_cpu_counters {};
 struct sched_perfcontrol_callbacks {

@@ -1008,7 +1008,8 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       enc::PlistView pv;
       if (pv.parse(fprParam.value, fprParam.size)) {
         pv.forEachDict(pv.topObject, [&](const char *k, uint64_t vr) {
-          if (!strcmp(k, "ForceKeyFrame")) { bool b = false; if (pv.asBool(vr, b)) forceKey = b; }
+          // kVTEncodeFrameOptionKey_ForceKeyFrame is "EncoderForceKeyframe" (keep legacy fallback).
+          if (!strcmp(k, "EncoderForceKeyframe") || !strcmp(k, "ForceKeyFrame")) { bool b = false; if (pv.asBool(vr, b)) forceKey = b; }
           return true;
         });
       }

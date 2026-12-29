@@ -13,6 +13,7 @@
 #include "PumpLink.h"
 #include "PenLink.h"
 #include "UsbcWake.h"
+#include "BaldurPowerHid.h"
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
@@ -1014,7 +1015,9 @@ public:
         } else if (PE_parse_boot_argn("baldur-skip-legacy", &baldurSkip, sizeof(baldurSkip)) && baldurSkip) {
             return false;
         }
-        return IOService::start(provider) && baldurpower::start(this);
+        if (!IOService::start(provider) || !baldurpower::start(this)) return false;
+        sm8750_hid::publish<BaldurPowerHidService>(this, baldurpower::kBatteryHidSensors);
+        return true;
     }
 };
 OSDefineMetaClassAndStructors(BaldurPower, IOService)
