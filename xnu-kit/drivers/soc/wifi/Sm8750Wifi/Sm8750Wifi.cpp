@@ -101,6 +101,7 @@
 IOReturn baldur_wifi_accept_firmware(OSData *&, OSDictionary *, uint64_t, bool *);
 void baldur_wifi_release_firmware();
 #include "WifiLink.h"
+#include "WifiLinkRest.h"
 #include "WifiMhi.h"
 #include "WifiNet.h"
 #include "WifiPbl.h"
@@ -146,7 +147,7 @@ struct Args {
   bool nativeBoot, currentJoinReceipt;
   uint32_t l8, l8status, l8blocks, l8tracems, awdlTx;
   uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
-  uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, ps, psIdleMs, bgScanS, phy, apple80211;
+  uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, ps, psIdleMs, linkRest, bgScanS, phy, apple80211;
   uint32_t rxba, reoPool, kickoutEnds;
   char country[3];   // sm8750-wifi-country=XX: the radio's country; empty keeps the firmware's own domain
 };
@@ -334,6 +335,10 @@ void readArgs()
   gArgs.ps = bootArg("sm8750-wifi-ps", 0) ? 1 : 0;
   gArgs.psIdleMs = bootArg("sm8750-wifi-psidle", 200);
   if (!gArgs.psIdleMs || gArgs.psIdleMs > 10000) gArgs.psIdleMs = 200;
+  // sm8750-wifi-link=N: how deep the PCIe link to the radio may rest between two packets (WifiLinkRest.h): 0 never, 1 L1, 2 L1.2 as
+  // well; machdep.sm8750_wifi_link changes it at run time (root). It takes effect once the port is open.
+  gArgs.linkRest = bootArg("sm8750-wifi-link", kLinkAwake);
+  if (gArgs.linkRest > kLinkL12) gArgs.linkRest = kLinkL12;
   // sm8750-wifi-phy=N (boot 10r): the most wanted PHY of a join: 0 legacy (every level up to 10q: TCP about 24 Mbit/s, the 54 Mbit/s
   // rate's ceiling), 1 HT, 2 HT and VHT; what the network offers decides the rest (WifiHtVht.h). The root-only sysctl
   // machdep.sm8750_wifi_phy changes it at run time and makes the station join again with it.
@@ -3511,6 +3516,23 @@ int sysctlPs(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 struct sysctl_oid gOidPs;
 
+// machdep.sm8750_wifi_link: how deep the PCIe link may rest (sm8750-wifi-link); the ladder's thread sets it at its next turn.
+extern volatile uint32_t gLinkRestWanted;
+int sysctlLinkRest(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gLinkRestWanted, __ATOMIC_ACQUIRE));
+  int err = SYSCTL_OUT(req, &value, sizeof value);
+  if (err || !req->newptr) return err;
+  int incoming = 0;
+  if (req->newlen != sizeof incoming) return EINVAL;
+  err = SYSCTL_IN(req, &incoming, sizeof incoming);
+  if (err) return err;
+  if (incoming < int(kLinkAwake) || incoming > int(kLinkL12)) return EINVAL;
+  __atomic_store_n(&gLinkRestWanted, uint32_t(incoming), __ATOMIC_RELEASE);
+  return 0;
+}
+struct sysctl_oid gOidLinkRest;
+
 // A raw Apple80211 power request does not identify user intent. Root can arm
 // physical OFF explicitly; this is one-way for the rest of this boot.
 int sysctlPowerExplicit(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -3752,6 +3774,7 @@ void registerPsSysctl()
   note("Sm8750WifiBootPowerGuardV1 sm8750-wifi-boot-on=%u: unarmed OFF %s; only explicit root arm enables physical OFF",
        gBootPower.enabled ? 1u : 0u, gBootPower.enabled ? "refused" : "unrestricted");
   __atomic_store_n(&gPsWanted, gArgs.ps, __ATOMIC_RELEASE);
+  __atomic_store_n(&gLinkRestWanted, gArgs.linkRest, __ATOMIC_RELEASE);
   gOidDatapath.oid_parent = &sysctl__machdep_children;
   gOidDatapath.oid_number = OID_AUTO;
   gOidDatapath.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
@@ -3772,6 +3795,11 @@ void registerPsSysctl()
   gOidPs.oid_version = SYSCTL_OID_VERSION;
   gOidPs.oid_refcnt = 0;
   sysctl_register_oid(&gOidPs);
+  gOidLinkRest = gOidPs;
+  gOidLinkRest.oid_name = "sm8750_wifi_link";
+  gOidLinkRest.oid_handler = sysctlLinkRest;
+  gOidLinkRest.oid_descr = "Sm8750Wifi's PCIe link may rest between packets: 0 never, 1 L1, 2 L1.2 (root writes; the change is logged)";
+  sysctl_register_oid(&gOidLinkRest);
 }
 
 void registerJoinSysctl()
@@ -4557,6 +4585,12 @@ struct PsState {
   uint32_t applied = 0, generation = 0, step = 0, changes = 0;
 };
 PsState gPs;
+// The PCIe link's rest: wanted (the boot argument, then the sysctl), asked and in force since the association of `generation`.
+volatile uint32_t gLinkRestWanted;
+struct LinkRestState {
+  uint32_t asked = kLinkAwake, level = kLinkAwake, generation = 0;
+};
+LinkRestState gLinkRest;
 struct VdevCounters {
   bool seen = false;
   uint32_t recordBytes = 0, answers = 0, asked = 0;
@@ -5670,6 +5704,22 @@ __attribute__((noinline)) void psTurn()
        want ? "on" : "off", want, want ? ", dozing after the inactivity time" : "", gPs.generation, gPs.changes);
 }
 
+// The PCIe link's rest (WifiLinkRest.h), once the port is open: the firmware's loader does not stand a sleeping link, and a restart
+// trains the link anew, so every association starts from "never".
+__attribute__((noinline)) void linkRestTurn()
+{
+  if (gLinkRest.generation != gNetLink.generation) {
+    gLinkRest = {};
+    gLinkRest.generation = gNetLink.generation;
+  }
+  const uint32_t want = __atomic_load_n(&gLinkRestWanted, __ATOMIC_ACQUIRE);
+  if (want == gLinkRest.asked || !gLinkState || !(dbiRd(kPortDebug1) & kPortDebug1LinkUp)) return;
+  gLinkRest.asked = want;
+  gLinkRest.level = linkRest(gHw, linkRestPlaces(gHw, gLinkState->expCap, gLinkState->endpointCap), want);
+  note("level 8: the PCIe link may rest: asked %u, in force %u (0 never, 1 L1, 2 L1.2), association generation %u (machdep.sm8750_wifi_link)",
+       want, gLinkRest.level, gLinkRest.generation);
+}
+
 // The counters, in lines short enough for the console (boot 10e: the console and the kernel log cut a line at about 250
 // bytes, and the release, exception and refill counts of the old two-line form never came out).
 void level8Status(uint64_t now, const char *why)
@@ -6297,7 +6347,10 @@ bool level8Turn(uint64_t now)
     gL8.nextPointers = now - gL8.associatedAt < 1000 ? now + 50 : now - gL8.associatedAt < 10000 ? now + 1000 : 0;
   }
   if (gL8.live && !gRelRecordsLogged && gDp.st.relRecorded >= kDpRelRecords) level8Releases("after 16 releases", true);
-  if (gL8.live && gSta.authorized) psTurn();
+  if (gL8.live && gSta.authorized) {
+    psTurn();
+    linkRestTurn();
+  }
   if (gArgs.l8status && gL8.live && now >= gL8.lastStatus + gArgs.l8status) {
     gL8.lastStatus = now;
     level8Status(now, "while associated");
