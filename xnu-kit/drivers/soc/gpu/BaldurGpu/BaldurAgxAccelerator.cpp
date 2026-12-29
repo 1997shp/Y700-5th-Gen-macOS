@@ -1621,6 +1621,13 @@ class AGXDeviceUserClient : public IOUserClient
 	void dropViews(IOMemoryDescriptor * memory);
 	uint64_t maxBytes(void);
 	int pid_;                       /* gains1 (P6): the opening process, for the memory telemetry's per-client row */
+	/* Activity Monitor AppUsage: per-client submission count & hardware busy-time attribution */
+	volatile uint32_t appSubmits_;
+	uint32_t appSubmitsSeen_;
+	volatile uint64_t appAccumGpuNs_;
+	volatile uint64_t appLastSubmitNs_;
+	OSArray * copyAppUsage(void) const;
+	static void distributeGpuTime(void);
 	/* render1: one fence wait of the client's (outside lock_: atomics) */
 	void noteWait(uint64_t abs)
 	{
@@ -1655,6 +1662,11 @@ public:
 	virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits * options, IOMemoryDescriptor ** memory) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * arguments, IOExternalMethodDispatch * dispatch,
 	    OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
+	using IOUserClient::copyProperty;
+	virtual OSObject * copyProperty(const OSSymbol * key) const APPLE_KEXT_OVERRIDE;
+	virtual OSObject * copyProperty(const OSString * key) const APPLE_KEXT_OVERRIDE;
+	virtual OSObject * copyProperty(const char * key) const APPLE_KEXT_OVERRIDE;
+	virtual bool serializeProperties(OSSerialize * s) const APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient);
@@ -3442,6 +3454,13 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 			ipN_++;
 		}
 		submits_++;
+		{
+			uint64_t submitNs = 0;
+
+			absolutetime_to_nanoseconds(mach_absolute_time(), &submitNs);
+			__atomic_store_n(&appLastSubmitNs_, submitNs, __ATOMIC_RELEASE);
+			__atomic_fetch_add(&appSubmits_, 1u, __ATOMIC_RELAXED);
+		}
 		ibs_ += s->buffer_count;
 		qfence_[s->queue] = fence;
 		for (uint32_t i = 0; i < s->buffer_count; i++) {
@@ -4313,6 +4332,132 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	return r;
 }
 
+static uint64_t agx_last_busy_ns;
+
+void
+AGXDeviceUserClient::distributeGpuTime(void)
+{
+	const uint64_t totalBusy = baldur_gpu_total_busy_ns();
+	IOLock * lock = agx_clients_lock_get();
+
+	if (lock == NULL) {
+		return;
+	}
+	IOLockLock(lock);
+	if (totalBusy > agx_last_busy_ns) {
+		const uint64_t deltaBusy = totalBusy - agx_last_busy_ns;
+		uint64_t sumDeltaSub = 0;
+
+		for (AGXDeviceUserClient * c = agx_clients; c != NULL; c = c->link_) {
+			const uint32_t cur = __atomic_load_n(&c->appSubmits_, __ATOMIC_ACQUIRE);
+			const uint32_t deltaSub = cur - c->appSubmitsSeen_;
+			if (deltaSub > 0) {
+				sumDeltaSub += static_cast<uint64_t>(deltaSub);
+			}
+		}
+		if (sumDeltaSub > 0) {
+			for (AGXDeviceUserClient * c = agx_clients; c != NULL; c = c->link_) {
+				const uint32_t cur = __atomic_load_n(&c->appSubmits_, __ATOMIC_ACQUIRE);
+				const uint32_t deltaSub = cur - c->appSubmitsSeen_;
+				if (deltaSub > 0) {
+					const uint64_t share = (deltaBusy * static_cast<uint64_t>(deltaSub)) / sumDeltaSub;
+
+					__atomic_fetch_add(&c->appAccumGpuNs_, share, __ATOMIC_RELAXED);
+					c->appSubmitsSeen_ = cur;
+				}
+			}
+		}
+		agx_last_busy_ns = totalBusy;
+	}
+	IOLockUnlock(lock);
+}
+
+OSArray *
+AGXDeviceUserClient::copyAppUsage(void) const
+{
+	distributeGpuTime();
+	OSArray * arr = OSArray::withCapacity(1);
+
+	if (arr == NULL) {
+		return NULL;
+	}
+	const uint64_t lastSub = __atomic_load_n(&appLastSubmitNs_, __ATOMIC_ACQUIRE);
+	const uint64_t accum = __atomic_load_n(&appAccumGpuNs_, __ATOMIC_ACQUIRE);
+
+	if (lastSub != 0) {
+		OSDictionary * entry = OSDictionary::withCapacity(3);
+
+		if (entry != NULL) {
+			OSString * api = OSString::withCString("Metal");
+			OSNumber * accumNum = OSNumber::withNumber(accum, 64);
+			OSNumber * lastNum = OSNumber::withNumber(lastSub, 64);
+
+			if (api != NULL) {
+				entry->setObject("API", api);
+				api->release();
+			}
+			if (accumNum != NULL) {
+				entry->setObject("accumulatedGPUTime", accumNum);
+				accumNum->release();
+			}
+			if (lastNum != NULL) {
+				entry->setObject("lastSubmittedTime", lastNum);
+				lastNum->release();
+			}
+			arr->setObject(entry);
+			entry->release();
+		}
+	}
+	return arr;
+}
+
+OSObject *
+AGXDeviceUserClient::copyProperty(const OSSymbol * key) const
+{
+	if (key != NULL && strcmp(key->getCStringNoCopy(), "AppUsage") == 0) {
+		return copyAppUsage();
+	}
+	return IOUserClient::copyProperty(key);
+}
+
+OSObject *
+AGXDeviceUserClient::copyProperty(const OSString * key) const
+{
+	if (key != NULL && strcmp(key->getCStringNoCopy(), "AppUsage") == 0) {
+		return copyAppUsage();
+	}
+	return IOUserClient::copyProperty(key);
+}
+
+OSObject *
+AGXDeviceUserClient::copyProperty(const char * key) const
+{
+	if (key != NULL && strcmp(key, "AppUsage") == 0) {
+		return copyAppUsage();
+	}
+	return IOUserClient::copyProperty(key);
+}
+
+bool
+AGXDeviceUserClient::serializeProperties(OSSerialize * s) const
+{
+	OSDictionary * table = dictionaryWithProperties();
+
+	if (table == NULL) {
+		return IOUserClient::serializeProperties(s);
+	}
+	OSArray * usage = copyAppUsage();
+
+	if (usage != NULL) {
+		table->setObject("AppUsage", usage);
+		usage->release();
+	}
+	const bool ok = table->serialize(s);
+
+	OSSafeReleaseNULL(table);
+	return ok;
+}
+
 /*
  * Progress markers (g6b-2): an open of type 0x4147xxxx, xxxx nonzero, is not a connection but one step of a process's
  * progress, refused as Adreno740 refuses it (a8fa18f NativeAdrenoPublish.cpp:1103-1151), so that a process the sandbox
@@ -4959,9 +5104,6 @@ agx_attach_baldur_diag(OSDictionary * table)
 	agx_set_u32(table, "BaldurGpuFencesRetired", diag.retired);
 	agx_set_u32(table, "BaldurGpuIrqs", diag.irqs);
 	agx_set_u32(table, "BaldurGpuCb0Fsr", diag.cb0Fsr);
-	agx_set_u32(table, "BaldurGpuSmmuFaults", diag.smmuFaults);
-	agx_set_u32(table, "BaldurGpuLastFaultFsr", diag.lastFaultFsr);
-	agx_set_u32(table, "BaldurGpuStalls", diag.stalls);
 	agx_set_u32(table, "BaldurGpuAcd", diag.acdArmed);
 	agx_set_u32(table, "BaldurGpuLlcc", diag.llccOn);
 	agx_set_u32(table, "BaldurGpuGxOn", diag.gxOn);

@@ -30,9 +30,6 @@ struct BaldurGpuDiag {
     uint32_t retired;
     uint32_t irqs;
     uint32_t cb0Fsr;
-    uint32_t smmuFaults;
-    uint32_t lastFaultFsr;
-    uint32_t stalls;
     uint32_t acdArmed;
     uint32_t llccOn;
     uint32_t gxOn;
@@ -63,6 +60,7 @@ static_assert(sizeof(BaldurFencePage) == 24, "NativeAdrenoAbiFencePage ABI v2 la
 #endif
 
 void baldur_gpu_get_diag(struct BaldurGpuDiag *out);
+uint64_t baldur_gpu_total_busy_ns(void);
 void baldur_gpu_agx_fence_page(void *page);
 void baldur_gpu_wake_dcvs(void);
 

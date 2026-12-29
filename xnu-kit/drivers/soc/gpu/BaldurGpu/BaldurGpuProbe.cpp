@@ -47,7 +47,6 @@ void    opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassive
 uint32_t opd2515_thermal_get_profile_gen(void);
 int32_t opd2515_thermal_get_gpu_deci(void);
 int opd2515_buttons_is_screen_off(void);
-void baldur_memory_follow_displays(uint32_t memoryBus, uint32_t cacheBus);     // BaldurMemoryRequest.cpp
 extern volatile uint64_t opd2515_ui_swap_abs;
 extern volatile uint64_t opd2515_ui_fast_swap_abs;
 extern volatile uint32_t opd2515_ui_swap_boost;
@@ -655,6 +654,7 @@ volatile uint32_t gGpuDcvsWant = 0u;
 volatile uint32_t gGpuDcvsOn   = 0u;
 int gGpuDcvsEvt = 0;
 volatile uint32_t gGpuBusyPct  = 0u;
+volatile uint64_t gGpuTotalBusyNs = 0ULL;
 opd2515_power::GpuDcvsState gDcvs = {};
 uint32_t gDcvsSaved[3] = {};
 uint64_t gDcvsLastBusyTicks = 0ULL;
@@ -1874,6 +1874,10 @@ void gpuDcvsTick() {
     if (nowAbs > gDcvsLastAbs) absolutetime_to_nanoseconds(nowAbs - gDcvsLastAbs, &spanNs);
     const uint64_t deltaTicks = (busyNow >= gDcvsLastBusyTicks) ? (busyNow - gDcvsLastBusyTicks) : 0ULL;
     const uint64_t busyNs = (deltaTicks * 625ULL) / 12ULL; // 19.2 MHz XO clock = 52.083 ns/tick
+    if (spanNs > 0ULL) {
+        const uint64_t clampedBusyNs = (busyNs > spanNs) ? spanNs : busyNs;
+        __atomic_fetch_add(&gGpuTotalBusyNs, clampedBusyNs, __ATOMIC_RELAXED);
+    }
     gDcvsLastBusyTicks = busyNow;
     gDcvsLastAbs       = nowAbs;
     if (spanNs == 0ULL) return;
@@ -2252,7 +2256,6 @@ constexpr uint32_t kCpNop                 = 0x10u;
 constexpr uint32_t kCpWaitMemWrites       = 0x12u;
 constexpr uint32_t kCpWaitTimestamp       = 0x14u;
 constexpr uint32_t kCpThreadControl       = 0x17u;
-constexpr uint32_t kCpResetContextState   = 0x1fu;
 constexpr uint32_t kCpWaitForIdle         = 0x26u;
 constexpr uint32_t kCpMemWrite            = 0x3du;
 constexpr uint32_t kCpIndirectBuffer      = 0x3fu;
@@ -2263,13 +2266,9 @@ constexpr uint32_t kCpSetMarker           = 0x65u;
 constexpr uint32_t kCpSetSecureMode       = 0x66u;
 constexpr uint32_t kCpMemcpy              = 0x75u;
 
-constexpr uint32_t kResetContextAll       = 0x0fu;  // CLEAR_ON_CHIP_TS | CLEAR_RESOURCE_TABLE | CLEAR_BV_BR_COUNTER | RESET_GLOBAL_LOCAL_TS
 constexpr uint32_t kEvCcuInvalidateDepth  = 0x18u;
 constexpr uint32_t kEvCcuInvalidateColor  = 0x19u;
-constexpr uint32_t kEvLrzCacheFlush       = 0x26u;
 constexpr uint32_t kEvCacheClean          = 0x31u;
-constexpr uint32_t kEvCacheFlush7         = 0x32u;
-constexpr uint32_t kEvCacheInvalidate7    = 0x33u;
 constexpr uint32_t kEv7WriteEnabled       = 1u << 27;
 constexpr uint32_t kEv7Irq                = 1u << 31;
 constexpr uint32_t kThreadSync            = 1u << 31;
@@ -2433,9 +2432,6 @@ volatile bool gApertureOk = false;
 uint32_t gCurSpace = kSpaceKernel;
 volatile uint32_t gRestartLost = 0;
 volatile uint32_t gRestartDone = 0;
-volatile uint32_t gSmmuFaultCount = 0;
-volatile uint32_t gLastFaultFsr = 0;
-volatile uint32_t gStallCount = 0;
 volatile SharedStatLine *gStatLine = nullptr;
 volatile BaldurFencePage *gFencePage = nullptr;
 volatile uint32_t gStatSeq = 0;
@@ -3495,12 +3491,6 @@ void ringTableSwitch(uint64_t ttbrPa, uint32_t asid) {
     ringPkt7(kCpWaitForIdle, 0);
     ringPkt7(kCpThreadControl, 1);
     ringPush(kThreadSync | kThreadBoth);
-    ringPkt7(kCpResetContextState, 1);
-    ringPush(kResetContextAll);
-    ringPkt7(kCpThreadControl, 1);
-    ringPush(kThreadSync | kThreadBoth);
-    ringPkt7(kCpEventWrite7, 1);
-    ringPush(kEvLrzCacheFlush);
     ringPkt7(kCpSmmuTableUpdate, 4);
     ringPush(static_cast<uint32_t>(ttbrPa));
     ringPush((static_cast<uint32_t>(ttbrPa >> 32) & 0xffffu) | (asid << 16));
@@ -4067,12 +4057,6 @@ void runGpuProbe(void *arg, wait_result_t) {
     gSmmu = baldur_io_map(kSmmuPhys, kSmmuSize, VM_WIMG_IO);
     gCmdDbVa = baldur_io_map(kCmdDbPhys, kCmdDbSize, VM_WIMG_WCOMB);
     gCmdDb = reinterpret_cast<const volatile uint8_t *>(gCmdDbVa);
-    {
-        const volatile uint8_t *aux = nullptr;
-        unsigned auxLen = 0;
-        const uint32_t memoryBus = cmdDbFind("MC0", &aux, &auxLen);
-        baldur_memory_follow_displays(memoryBus, cmdDbFind("SH0", &aux, &auxLen));
-    }
     gLlcc0   = baldur_io_map(kLlcc0Phys,        kLlccMapSize, VM_WIMG_IO);
     gLlccOr  = baldur_io_map(kLlccBcastOrPhys,  kLlccMapSize, VM_WIMG_IO);
     gLlccAnd = baldur_io_map(kLlccBcastAndPhys, kLlccMapSize, VM_WIMG_IO);
@@ -4155,7 +4139,7 @@ void runGpuProbe(void *arg, wait_result_t) {
 
                     // Prime TSENS5 GPU die temp and enable dynamic GPU DCVS by default unless
                     // pinned with gpu-opp=N or explicitly disabled with gpu-dcvs=0.
-                    // IFPC needs gpu-ifpc=1; tools/pack-baldur-esp.py sets it unless --without gpu-ifpc.
+                    // IFPC stays opt-in via gpu-ifpc=1 so existing boot stability cannot regress.
                     const int32_t initTemp = opd2515_thermal_get_gpu_deci();
                     uint32_t dcvsBoot = oppPinned ? 0u : 1u;
                     uint32_t ifpcBoot = 0u;
@@ -4213,16 +4197,10 @@ void runGpuProbe(void *arg, wait_result_t) {
                         const uint32_t fsr = smmuReadable() ? rd32(gSmmu + smmuCb(0) + kCbFsr) : 0u;
                         if ((fsr & kFsrAll) && fsr != lastLoggedFsr) {
                             lastLoggedFsr = fsr;
-                            const uint32_t farHi = rd32(gSmmu + smmuCb(0) + kCbFar + 4);
-                            const uint32_t farLo = rd32(gSmmu + smmuCb(0) + kCbFar);
-                            const uint32_t fsynr0 = rd32(gSmmu + smmuCb(0) + kCbFsynr0);
-                            __atomic_add_fetch(&gSmmuFaultCount, 1u, __ATOMIC_RELAXED);
-                            __atomic_store_n(&gLastFaultFsr, fsr, __ATOMIC_RELEASE);
-                            IOLog("OPD2515-GPU: CORE SMMU FAULT (live): fsr=0x%x far=0x%x%08x fsynr0=0x%x curSpace=%u\n",
-                                  fsr, farHi, farLo, fsynr0, gCurSpace);
                             sm8845_usbcon_printf(
                                 "\r\n[gpu] CORE SMMU FAULT (live): fsr=0x%x far=0x%x%08x fsynr0=0x%x curSpace=%u\r\n",
-                                fsr, farHi, farLo, fsynr0, gCurSpace);
+                                fsr, rd32(gSmmu + smmuCb(0) + kCbFar + 4),
+                                rd32(gSmmu + smmuCb(0) + kCbFar), rd32(gSmmu + smmuCb(0) + kCbFsynr0), gCurSpace);
                             wr32(gSmmu + smmuCb(0) + kCbFsr, fsr);
                         }
                         const uint32_t issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
@@ -4230,16 +4208,12 @@ void runGpuProbe(void *arg, wait_result_t) {
                         if (issued != retired) {
                             if (retired == stallFence) {
                                 if (++stallTicks == 5u) {
-                                    __atomic_add_fetch(&gStallCount, 1u, __ATOMIC_RELAXED);
                                     const bool gxOnW = (gGpu && gmuReadable()) && ((rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) && gCoreOob;
                                     const uint32_t rptrW = gxOnW ? rdG(CP_RB_RPTR) : (gFenceView ? (gFenceView[0] & (kRingWords - 1u)) : 0u);
                                     const uint32_t wptrW = gxOnW ? rdG(CP_RB_WPTR) : gRingAt;
                                     const uint32_t rbbmW = gxOnW ? rdG(RBBM_STATUS) : 0u;
                                     const uint32_t int0W = gxOnW ? rdG(RBBM_INT_0_STATUS) : 0u;
                                     const uint32_t cpIntW = gxOnW ? rdG(CP_INTERRUPT_STATUS_GLOBAL) : 0u;
-                                    IOLog("OPD2515-GPU: WATCHDOG STALL >10s: issued=%u retired=%u irqs=%u gx=%u oob=%u rptr=%u wptr=%u rbbm=0x%x int0=0x%x cpInt=0x%x fsr=0x%x curSpace=%u\n",
-                                          issued, retired, gIrqCount, gxOnW ? 1u : 0u, gCoreOob ? 1u : 0u,
-                                          rptrW, wptrW, rbbmW, int0W, cpIntW, fsr, gCurSpace);
                                     sm8845_usbcon_printf(
                                         "\r\n[gpu] WATCHDOG STALL >10s: issued=%u retired=%u irqs=%u gx=%u oob=%u rptr=%u wptr=%u rbbm=0x%x int0=0x%x cpInt=0x%x fsr=0x%x curSpace=%u\r\n",
                                         issued, retired, gIrqCount, gxOnW ? 1u : 0u, gCoreOob ? 1u : 0u,
@@ -4411,9 +4385,7 @@ void opd2515_gpu_space_destroy(uint32_t space) {
 
     // Ensure the GPU is no longer pointing CB0 TTBR0 at this space before freeing its L1.
     IOLockLock(gSubmitLock);
-    if (opd2515_gpu_agx_up() && gCurSpace == space && ringRoom(40u)) {
-        ringPkt7(kCpThreadControl, 1);
-        ringPush(kThreadSync | kThreadBr);
+    if (opd2515_gpu_agx_up() && gCurSpace == space && ringRoom(28)) {
         ringPkt7(kCpSetMarker, 1);
         ringPush(0x101u);  // IFPC off
         ringTableSwitch(gTablePa[0], 0);
@@ -4423,8 +4395,6 @@ void opd2515_gpu_space_destroy(uint32_t space) {
         ringPush(kScratchIova + kFenceOff);
         ringPush(0);
         ringPush(f);
-        ringPkt7(kCpThreadControl, 1);
-        ringPush(kThreadBoth);
         ringPkt7(kCpSetMarker, 1);
         ringPush(0x100u);  // IFPC on
         gCurSpace = kSpaceKernel;
@@ -4595,7 +4565,7 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     IOLockUnlock(gSpaceLock);
     if (!ttbrPa) return -1;
 
-    const uint32_t need = 64u + 4u * n;
+    const uint32_t need = 16u + 4u * n + 5u + 40u;
     IOLockLock(gSubmitLock);
     if (!opd2515_gpu_agx_up()) {
         IOLockUnlock(gSubmitLock);
@@ -4623,20 +4593,14 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
         return -2;  // kIOReturnBusy: ring full, Turnip retries cleanly
     }
 
-    // Full A8XX submission form: BR/BV sync, per-process context reset + LRZ flush + TTBR0 switch,
-    // per-submission UCHE flush/invalidate + WFI, IFPC markers, CCU depth/color invalidate,
-    // BV fence + BR wait_timestamp, main EV7_IRQ fence.
+    // Full A8XX Turnip submission form: BR/BV sync, per-process TTBR0 switch, IFPC markers,
+    // CCU depth/color invalidate, BV fence + BR wait_timestamp, main EV7_IRQ fence.
     ringPkt7(kCpThreadControl, 1);
     ringPush(kThreadSync | kThreadBr);
     if (id != gCurSpace) {
         ringTableSwitch(ttbrPa, asid);
         gCurSpace = id;
     }
-    ringPkt7(kCpEventWrite7, 1);
-    ringPush(kEvCacheFlush7);
-    ringPkt7(kCpEventWrite7, 1);
-    ringPush(kEvCacheInvalidate7);
-    ringPkt7(kCpWaitForIdle, 0);
     ringPkt7(kCpThreadControl, 1);
     ringPush(kThreadBoth);
     ringPkt7(kCpSetMarker, 1);
@@ -4908,12 +4872,13 @@ void baldur_gpu_get_diag(BaldurGpuDiag *out) {
     out->retired   = (gt.up && gFenceView) ? gFenceView[kFenceOff / 4u] : 0u;
     out->irqs      = __atomic_load_n(&gIrqCount, __ATOMIC_ACQUIRE);
     out->cb0Fsr    = gt.cb0Fsr;
-    out->smmuFaults = __atomic_load_n(&gSmmuFaultCount, __ATOMIC_ACQUIRE);
-    out->lastFaultFsr = __atomic_load_n(&gLastFaultFsr, __ATOMIC_ACQUIRE);
-    out->stalls    = __atomic_load_n(&gStallCount, __ATOMIC_ACQUIRE);
     out->acdArmed  = __atomic_load_n(&gGpuAcdArmed, __ATOMIC_ACQUIRE);
     out->llccOn    = __atomic_load_n(&gGpuLlccOn, __ATOMIC_ACQUIRE);
     out->gxOn      = gt.gxOn;
+}
+
+uint64_t baldur_gpu_total_busy_ns(void) {
+    return __atomic_load_n(&gGpuTotalBusyNs, __ATOMIC_ACQUIRE);
 }
 
 static volatile uint32_t gPendingGpuOpp = 0u;
