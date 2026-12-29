@@ -63,6 +63,7 @@
 #include <LogLine.h>
 #include "Sm8750UsbHw.h"
 #include "Dwc3Gadget.h"
+#include "QmpUsb3Phy.h"       // QMP USB3/DP Combo PHY v8 bring-up (sm8750-usb-ss=1)
 #include "SmmuStream.h"
 #include <Sm8750SmmuLock.h>
 #include "HidInput.h"
@@ -126,6 +127,7 @@ struct Args {
   uint32_t net;       // sm8750-usb-net=1: a CDC-NCM network function after the ports, an Ethernet interface for macOS (Sm8750UsbNet)
   uint32_t netTxFlow; // sm8750-usb-net-txflow=1: stall and retry TX when the frame ring fills (default 0)
   uint32_t netFifo;   // sm8750-usb-net-fifo: 1 (default) the TX FIFO plan for the endpoints in use, 0 keep the sizes the reset left
+  uint32_t ss;        // sm8750-usb-ss=1: bring up QMP USB3 Combo PHY v8 for USB 3.0 SuperSpeed (5 Gbps); safe HS fallback on failure
   uint32_t irq;       // sm8750-usb-irq=1: the core's interrupt (SPI 133) wakes the USB thread (default 0: polled, adaptive)
   uint32_t idle;      // sm8750-usb-idle: 1 (default) the adaptive wait (UsbIdle.h), 0 the old loop (1 ms after every quiet pass)
   uint32_t handoff;   // sm8750-usb-handoff=1: Sm8750UsbHost may borrow the controller for host mode (UsbHandoff.h; default 0)
@@ -196,7 +198,8 @@ void readArgs(IOService *provider = nullptr)
   gArgs.net = bootArg("sm8750-usb-net", 0);
   gArgs.netTxFlow = bootArg("sm8750-usb-net-txflow", 0);
   gArgs.netFifo = bootArg("sm8750-usb-net-fifo", 1);
-  gArgs.irq = bootArg("sm8750-usb-irq", 0);
+  gArgs.ss = bootArg("sm8750-usb-ss", 0);
+  gArgs.irq = bootArg("sm8750-usb-irq", gArgs.ss ? 1 : 0);
   gArgs.idle = bootArg("sm8750-usb-idle", 1);
   gArgs.handoff = bootArg("sm8750-usb-handoff", 0);
   if (!gArgs.idle) gArgs.irq = 0;   // the old loop is the old loop
@@ -267,7 +270,7 @@ uint64_t nowNs()
 
 // ------------------------------------------------------------------------------------------------------------------- state
 Region gGccUsb, gGccQusb, gGccPhy, gGccPll, gGccVote, gTcsrUsb2, gTcsrUsb3, gDwc, gQs, gM31, gSmmu, gSpmiCore, gSpmiCnfg, gSpmiObs,
-       gSpmiV8Map, gSpmiV8Bus0, gSpmiV8Bus1, gTlmm61, gTlmm30;
+       gSpmiV8Map, gSpmiV8Bus0, gSpmiV8Bus1, gTlmm61, gTlmm30, gQmp, gQmpTcsr3;
 bool gCoreClocked;
 uint32_t gSnpsId;
 IOBufferMemoryDescriptor *gDma;
@@ -1534,6 +1537,40 @@ void selectUtmi()
   note("QSCRATCH general %08x: UTMI clock as PIPE clock", rd32(cfg));
 }
 
+bool startSuperSpeedPhy()
+{
+  const bool isSm8850 = gArgs.baldur;
+  const qmp::BoardClocks &clk = isSm8850 ? qmp::kSm8850Clocks : qmp::kSm8750Clocks;
+  if (!mapRegion(gQmp, qmp::kQmpBase, qmp::kQmpBytes) || !mapRegion(gQmpTcsr3, clk.tcsrUsb3, 4)) {
+    note("QMP USB3 PHY: MMIO map failed; falling back to USB 2.0 High-Speed");
+    return false;
+  }
+  bool reverse = false;
+  if (mapRegion(gTlmm61, sm8750hw::kTlmmGpio61, 8)) {
+    reverse = (rd32(gTlmm61.va + 4) & 1u) != 0u;
+  }
+  struct QmpHal {
+    uint32_t rdGcc(uint32_t off) { return gcc(off); }
+    void wrGcc(uint32_t off, uint32_t v) { gccWrite(off, v); }
+    uint32_t rdTcsr3() { return rd32(gQmpTcsr3.va); }
+    void wrTcsr3(uint32_t v) { wr32(gQmpTcsr3.va, v); dsb(); }
+    uint32_t rdQmp(uint32_t off) { return rd32(gQmp.va + off); }
+    void wrQmp(uint32_t off, uint32_t v) { wr32(gQmp.va + off, v); dsb(); }
+    uint32_t rdQs(uint32_t off) { return rd32(gQs.va + off); }
+    void wrQs(uint32_t off, uint32_t v) { qsWrite(off, v); }
+    void udelay(uint32_t us) { IODelay(us); }
+  } qh;
+  const qmp::InitResult r = qmp::powerOnUsb3(qh, clk, reverse);
+  if (r.ok) {
+    note("QMP USB3 PHY v8 (%s) locked in %u us (dp=%u orient=%s gdsc=%08x pcs=%08x): SuperSpeed enabled",
+         isSm8850 ? "SM8850" : "SM8750", r.pollUs, r.dpActive ? 1u : 0u, reverse ? "CC2" : "CC1", r.gdsc, r.pcsStatus);
+    return true;
+  }
+  note("QMP USB3 PHY v8 failed at %s (gdsc=%08x pcs=%08x): falling back to USB 2.0 High-Speed",
+       r.failStage ? r.failStage : "unknown", r.gdsc, r.pcsStatus);
+  return false;
+}
+
 // The Qualcomm glue's VBUS/session override: without it the core sees no attach (Project-SunUEFI test 65 on piano). Set by the
 // takeover, cleared and set again as UCSI reports the port (Dwc3Gadget.h followPort), the bits and order of Linux's
 // dwc3_qcom_vbus_override_enable.
@@ -1940,9 +1977,15 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
     stage(14, "takeover: M31 eUSB2 PHY init");
     phyInit();
   }
-  if (gArgs.utmi) {
+  bool ssActive = false;
+  if (gArgs.ss) {
+    stage(15, "takeover: QMP USB3 SuperSpeed PHY v8");
+    ssActive = startSuperSpeedPhy();
+    gGadget.setSuperSpeed(ssActive);
+  } else if (gArgs.utmi) {
     stage(15, "takeover: UTMI clock select");
     selectUtmi();
+    gGadget.setSuperSpeed(false);
   }
   stage(16, "takeover: core soft reset");
   uint32_t waited = 0;
@@ -1968,7 +2011,7 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
       packets[bulkEp(p)] = 4;
     }
     packets[kNetNotifyEp] = 1;
-    packets[kNetBulkEp] = 12;
+    packets[kNetBulkEp] = ssActive ? 16 : 12;
     const uint32_t fifo0 = gHal.rd(GTXFIFOSIZ0);
     const TxFifoPlan plan = planTxFifos(packets, TxFifoPlan::kMax, fifo0,
                                         txFifoRamWords(gHal.rd(GHWPARAMS1), gHal.rd(GHWPARAMS6), gHal.rd(GHWPARAMS7)),
