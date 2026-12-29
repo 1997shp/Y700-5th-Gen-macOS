@@ -3678,7 +3678,7 @@ bool perProcessSmmuSelfTest() {
 }
 
 __attribute__((noinline))
-bool coreUp(unsigned level) {
+bool coreUp(unsigned level, bool isRecovery = false) {
     const uint8_t *sqeImg = reinterpret_cast<const uint8_t *>(reinterpret_cast<uintptr_t>(opd2515_sqe_fw_image));
     if (opd2515_sqe_fw_size < 8 || (opd2515_sqe_fw_size - 4) > kSqeSize) {
         IOLog("OPD2515-GPU: gen80900_sqe.fw invalid size %llu\n", (unsigned long long)opd2515_sqe_fw_size);
@@ -3763,7 +3763,7 @@ bool coreUp(unsigned level) {
     IOLog("OPD2515-GPU: >>> FIRST FENCE BACK! word=0x%08x fence=%u rptr_shadow=%u <<<\n",
           gFenceView[kTest1Off / 4u], gFenceView[kFenceOff / 4u], gFenceView[0]);
 
-    if (stage5) {
+    if (stage5 && !isRecovery) {
         volatile uint32_t *ib = reinterpret_cast<volatile uint32_t *>(gCoreIb.va);
         ib[0] = makePkt7(kCpMemWrite, 3);
         ib[1] = kScratchIova + kTest2Off;
@@ -3805,7 +3805,7 @@ bool coreUp(unsigned level) {
         IOLog("OPD2515-GPU: kernel IB page 0x%x unmapped + TLBIVA synced\n", kIbIova);
     }
 
-    if (level >= 6) {
+    if (level >= 6 && !isRecovery) {
         if (!perProcessSmmuSelfTest()) return false;
     }
     return true;
@@ -3855,6 +3855,78 @@ void coreDown() {
         baldur_io_unmap(reinterpret_cast<vm_offset_t>(gFenceView), kScratchSize);
         gFenceView = nullptr;
     }
+}
+
+// Recover a hung Adreno 840v2 core/GMU from the watchdog thread:
+// 1. Mark gApiUp=0 and wake blocked opd2515_gpu_wait() callers so they release before unmapping gFenceView.
+// 2. Under gSubmitLock, cleanly tear down core + CB0 SMMU + GMU + GX GDSC.
+// 3. Re-bring up GMU + 3D core while preserving all per-process gSpaces[] page tables.
+// 4. Advance retired fence to savedLastFence (monotonic continuity) and increment gRestartDone (suspends)
+//    so NMAdrenoMetal / Turnip GetStatus observes the restart and rebuilds userland contexts cleanly.
+__attribute__((noinline))
+bool gpuRecoverHang() {
+    if (!gSubmitLock || !gSpaceLock) return false;
+    IOLockLock(gSubmitLock);
+    const uint32_t savedLastFence = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+    const bool wasIfpcWant = (__atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u);
+    __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuIfpcWant, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gApiUp, 0u, __ATOMIC_RELEASE);
+    statPublish();
+    thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
+    // Give any in-flight opd2515_gpu_wait() threads time to observe gApiUp==0 before unmapping gFenceView.
+    IOSleep(25);
+
+    IOLog("OPD2515-GPU: >>> HANG RECOVERY START (savedLastFence=%u) <<<\n", savedLastFence);
+    sm8845_usbcon_printf("\r\n[gpu] HANG RECOVERY START (fence=%u)\r\n", savedLastFence);
+
+    coreDown();
+    coreSmmuOff();
+    gmuForceOff();
+    gxCheck();
+    IOSleep(20);
+
+    gCurSpace = kSpaceKernel;
+    bool ok = gmuUp(gFixedGpuOpp);
+    if (ok) {
+        ok = coreUp(5, /*isRecovery=*/true);
+    }
+
+    if (ok && gFenceView) {
+        // Invalidate TLB for every live per-process address space so stale entries cannot survive reset.
+        IOLockLock(gSpaceLock);
+        if (gSpaces && smmuReadable()) {
+            for (unsigned i = 0; i < kMaxSpaces; ++i) {
+                if (gSpaces[i].used) {
+                    (void)cb0TlbInvAsid(gSpaces[i].asid);
+                }
+            }
+        }
+        IOLockUnlock(gSpaceLock);
+
+        gFenceView[kFenceOff / 4u] = savedLastFence;
+        gFenceView[kBvFenceOff / 4u] = savedLastFence;
+        settle();
+        __atomic_store_n(&gLastFence, savedLastFence, __ATOMIC_RELEASE);
+        const uint32_t done = __atomic_add_fetch(&gRestartDone, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&gApiUp, 1u, __ATOMIC_RELEASE);
+        if (wasIfpcWant) {
+            __atomic_store_n(&gGpuIfpcWant, 1u, __ATOMIC_RELEASE);
+        }
+        statPublish();
+        thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
+        checkDisplayWatchRetired();
+        IOLog("OPD2515-GPU: >>> HANG RECOVERY OK (suspends=%u, fence=%u) <<<\n", done, savedLastFence);
+        sm8845_usbcon_printf("\r\n[gpu] HANG RECOVERY OK (suspends=%u, fence=%u)\r\n", done, savedLastFence);
+    } else {
+        const uint32_t lost = __atomic_add_fetch(&gRestartLost, 1u, __ATOMIC_ACQ_REL);
+        statPublish();
+        thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
+        IOLog("OPD2515-GPU: >>> HANG RECOVERY FAILED (faults=%u) <<<\n", lost);
+        sm8845_usbcon_printf("\r\n[gpu] HANG RECOVERY FAILED (faults=%u)\r\n", lost);
+    }
+    IOLockUnlock(gSubmitLock);
+    return ok;
 }
 
 volatile uint32_t gCcLive = 0u;
@@ -4229,7 +4301,7 @@ void runGpuProbe(void *arg, wait_result_t) {
                         const uint32_t retired = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
                         if (issued != retired) {
                             if (retired == stallFence) {
-                                if (++stallTicks == 5u) {
+                                if (++stallTicks == 3u) {
                                     __atomic_add_fetch(&gStallCount, 1u, __ATOMIC_RELAXED);
                                     const bool gxOnW = (gGpu && gmuReadable()) && ((rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) && gCoreOob;
                                     const uint32_t rptrW = gxOnW ? rdG(CP_RB_RPTR) : (gFenceView ? (gFenceView[0] & (kRingWords - 1u)) : 0u);
@@ -4237,14 +4309,20 @@ void runGpuProbe(void *arg, wait_result_t) {
                                     const uint32_t rbbmW = gxOnW ? rdG(RBBM_STATUS) : 0u;
                                     const uint32_t int0W = gxOnW ? rdG(RBBM_INT_0_STATUS) : 0u;
                                     const uint32_t cpIntW = gxOnW ? rdG(CP_INTERRUPT_STATUS_GLOBAL) : 0u;
-                                    IOLog("OPD2515-GPU: WATCHDOG STALL >10s: issued=%u retired=%u irqs=%u gx=%u oob=%u rptr=%u wptr=%u rbbm=0x%x int0=0x%x cpInt=0x%x fsr=0x%x curSpace=%u\n",
+                                    IOLog("OPD2515-GPU: WATCHDOG STALL >6s: issued=%u retired=%u irqs=%u gx=%u oob=%u rptr=%u wptr=%u rbbm=0x%x int0=0x%x cpInt=0x%x fsr=0x%x curSpace=%u\n",
                                           issued, retired, gIrqCount, gxOnW ? 1u : 0u, gCoreOob ? 1u : 0u,
                                           rptrW, wptrW, rbbmW, int0W, cpIntW, fsr, gCurSpace);
                                     sm8845_usbcon_printf(
-                                        "\r\n[gpu] WATCHDOG STALL >10s: issued=%u retired=%u irqs=%u gx=%u oob=%u rptr=%u wptr=%u rbbm=0x%x int0=0x%x cpInt=0x%x fsr=0x%x curSpace=%u\r\n",
+                                        "\r\n[gpu] WATCHDOG STALL >6s: issued=%u retired=%u irqs=%u gx=%u oob=%u rptr=%u wptr=%u rbbm=0x%x int0=0x%x cpInt=0x%x fsr=0x%x curSpace=%u\r\n",
                                         issued, retired, gIrqCount, gxOnW ? 1u : 0u, gCoreOob ? 1u : 0u,
                                         rptrW, wptrW, rbbmW, int0W, cpIntW, fsr, gCurSpace);
                                     if (gxOnW) coreDumpState("watchdog");
+                                    if (__atomic_load_n(&gRestartDone, __ATOMIC_ACQUIRE) < 8u) {
+                                        if (gpuRecoverHang()) {
+                                            stallFence = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+                                            stallTicks = 0;
+                                        }
+                                    }
                                 }
                             } else {
                                 stallFence = retired;
