@@ -39,7 +39,7 @@ def run(*args, **kwargs):
 def stage_common_headers():
     INCLUDE.mkdir(parents=True, exist_ok=True)
     for src in (DRIVERS / 'common/smmu/Sm8750SmmuLock.h', DRIVERS / 'common/smmu/DramStage1.h',
-                DRIVERS / 'common/log/LogLine.h',
+                DRIVERS / 'common/log/LogLine.h', DRIVERS / 'common/hid/Sm8750HidSensor.h',
                 DRIVERS / 'soc/frametrace/FrameTrace.h', DRIVERS / 'soc/gpu/DisplayHold.h'):
         dst = INCLUDE / src.name
         if not dst.is_file() or dst.read_bytes() != src.read_bytes():
@@ -399,7 +399,8 @@ def thermal_driver():
     thermal = DRIVERS / 'soc/thermal'
     stage_common_headers()
     run(sys.executable, thermal / 'board-header.py', PROJECT / 'boards/baldur/board.toml', INCLUDE / 'BaldurThermalConnectors.h')
-    compile_driver('Sm8750Thermal', [thermal / 'Sm8750Thermal.cpp'], [INCLUDE], descriptor=thermal / 'Sm8750Thermal.json')
+    compile_driver('Sm8750Thermal', [thermal / 'Sm8750Thermal.cpp'], [INCLUDE, DRIVERS / 'common/hid'],
+                   ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=thermal / 'Sm8750Thermal.json')
 
 
 def software_aes():
