@@ -139,6 +139,58 @@ typedef struct _EFI_GRAPHICS_OUTPUT_PROTOCOL {
     EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE *Mode;
 } EFI_GRAPHICS_OUTPUT_PROTOCOL;
 
+#define EFI_FILE_MODE_READ    0x0000000000000001ULL
+#define EFI_FILE_MODE_WRITE   0x0000000000000002ULL
+#define EFI_FILE_MODE_CREATE  0x8000000000000000ULL
+
+typedef struct _EFI_FILE_PROTOCOL EFI_FILE_PROTOCOL;
+struct _EFI_FILE_PROTOCOL {
+    uint64_t Revision;
+    EFI_STATUS (*Open)(EFI_FILE_PROTOCOL *This, EFI_FILE_PROTOCOL **NewHandle, CHAR16 *FileName, uint64_t OpenMode, uint64_t Attributes);
+    EFI_STATUS (*Close)(EFI_FILE_PROTOCOL *This);
+    EFI_STATUS (*Delete)(EFI_FILE_PROTOCOL *This);
+    EFI_STATUS (*Read)(EFI_FILE_PROTOCOL *This, UINTN *BufferSize, void *Buffer);
+    EFI_STATUS (*Write)(EFI_FILE_PROTOCOL *This, UINTN *BufferSize, void *Buffer);
+    EFI_STATUS (*GetPosition)(EFI_FILE_PROTOCOL *This, uint64_t *Position);
+    EFI_STATUS (*SetPosition)(EFI_FILE_PROTOCOL *This, uint64_t Position);
+    void *GetInfo;
+    void *SetInfo;
+    EFI_STATUS (*Flush)(EFI_FILE_PROTOCOL *This);
+};
+
+typedef struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL EFI_SIMPLE_FILE_SYSTEM_PROTOCOL;
+struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
+    uint64_t Revision;
+    EFI_STATUS (*OpenVolume)(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This, EFI_FILE_PROTOCOL **Root);
+};
+
+typedef struct {
+    uint32_t          Revision;
+    uint32_t          _pad;
+    EFI_HANDLE        ParentHandle;
+    void             *SystemTable;
+    EFI_HANDLE        DeviceHandle;
+} EFI_LOADED_IMAGE_PROTOCOL;
+
+typedef struct _UNIXNU_LOADER_PROTOCOL UNIXNU_LOADER_PROTOCOL;
+typedef struct {
+    EFI_HANDLE    Volume;
+    const CHAR16 *KernelPath;
+    const CHAR16 *BootArgs;
+    void         *DeviceTree;
+    UINTN         DeviceTreeSize;
+    void         *Ramdisk;
+    UINTN         RamdiskSize;
+    const void   *Kexts;
+    UINTN         KextCount;
+} UNIXNU_LOADER_BOOT_REQUEST;
+
+struct _UNIXNU_LOADER_PROTOCOL {
+    uint32_t Revision;
+    uint32_t _pad;
+    EFI_STATUS (*Boot)(UNIXNU_LOADER_PROTOCOL *This, const UNIXNU_LOADER_BOOT_REQUEST *Request);
+};
+
 typedef struct {
     EFI_TABLE_HEADER Hdr;                 /* +0x00 */
     void *RaiseTPL;                       /* +0x18 */
@@ -146,7 +198,7 @@ typedef struct {
     void *AllocatePages;                  /* +0x28 */
     void *FreePages;                      /* +0x30 */
     void *GetMemoryMap;                   /* +0x38 */
-    void *AllocatePool;                   /* +0x40 */
+    EFI_STATUS (*AllocatePool)(uint32_t PoolType, UINTN Size, void **Buffer); /* +0x40 */
     EFI_STATUS (*FreePool)(void *Buffer); /* +0x48 */
     EFI_STATUS (*CreateEvent)(uint32_t Type, EFI_TPL NotifyTpl, void *NotifyFn, void *NotifyCtx, EFI_EVENT *Event); /* +0x50 */
     EFI_STATUS (*SetTimer)(EFI_EVENT Event, uint32_t Type, uint64_t TriggerTime); /* +0x58 */
@@ -648,7 +700,7 @@ static void draw_os_card(const Canvas *c, int item, int selected) {
     if (item == ITEM_ANDROID) {
         draw_android_icon(c, cx, icon_cy, selected ? 0x3DDC84U : 0x2A9D62U, fill);
         draw_text_centered(c, cx, y + 540, "Android", 9, TEXT_PRIMARY);
-        draw_text_centered(c, cx, y + 648, "Android  (Slot A)", 4, subcol);
+        draw_text_centered(c, cx, y + 648, "ColorOS 16  (Slot A)", 4, subcol);
     } else {
         draw_macos_icon(c, cx, icon_cy, selected);
         draw_text_centered(c, cx, y + 540, "macOS", 9, TEXT_PRIMARY);
@@ -733,7 +785,7 @@ static void draw_full_scene(const Canvas *c, int selected, int ticks_left, int p
 
     /* Bottom controls legend */
     draw_text_centered(c, CANVAS_W / 2, 1730,
-        "VOL+ / VOL- : Switch      |      POWER : Confirm      |      VOL+ & VOL- : Flip Screen",
+        "VOL+ / VOL- : Switch     |     POWER : Confirm     |     VOL+ & VOL- : Flip & Save",
         3, TEXT_DIM);
 }
 
@@ -746,6 +798,300 @@ static EFI_GUID gEfiGopGuid = {
 static EFI_GUID gEfiSimpleTextInputGuid = {
     0x387477C1U, 0x69C7U, 0x11D2U, {0x8EU, 0x39U, 0x00U, 0xA0U, 0xC9U, 0x69U, 0x72U, 0x3BU}
 };
+static EFI_GUID gEfiLoadedImageGuid = {
+    0x5B1B31A1U, 0x9562U, 0x11D2U, {0x8EU, 0x3FU, 0x00U, 0xA0U, 0xC9U, 0x69U, 0x72U, 0x3BU}
+};
+static EFI_GUID gEfiSimpleFileSystemGuid = {
+    0x964E5B22U, 0x6459U, 0x11D2U, {0x8EU, 0x39U, 0x00U, 0xA0U, 0xC9U, 0x69U, 0x72U, 0x3BU}
+};
+static EFI_GUID gUniXNULoaderProtocolGuid = {
+    0x0F0A492EU, 0x5A6AU, 0x49F6U, {0xA1U, 0xBFU, 0x74U, 0x3CU, 0x87U, 0xABU, 0x1CU, 0xFEU}
+};
+
+static CHAR16 kRotCfgPath[] = {
+    '\\','E','F','I','\\','U','n','i','X','N','U','\\','b','a','l','d','u','r','_','g','u','i','.','c','f','g', 0
+};
+static CHAR16 kUniXnuTomlPath[] = {
+    '\\','E','F','I','\\','U','n','i','X','N','U','\\','u','n','i','x','n','u','.','t','o','m','l', 0
+};
+
+static EFI_FILE_PROTOCOL *open_esp_root_with_handle(EFI_HANDLE img, EFI_SYSTEM_TABLE *st, EFI_HANDLE *out_vol) {
+    if (out_vol) *out_vol = NULL;
+    if (!st || !st->BootServices) return NULL;
+    EFI_BOOT_SERVICES *bs = st->BootServices;
+
+    /* 1. Fast path: ImageHandle -> LoadedImage -> DeviceHandle -> SimpleFileSystem */
+    if (img && bs->HandleProtocol) {
+        EFI_LOADED_IMAGE_PROTOCOL *li = NULL;
+        if (!EFI_ERROR(bs->HandleProtocol(img, &gEfiLoadedImageGuid, (void **)&li)) &&
+            li && li->DeviceHandle) {
+            EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
+            if (!EFI_ERROR(bs->HandleProtocol(li->DeviceHandle, &gEfiSimpleFileSystemGuid, (void **)&sfs)) &&
+                sfs && sfs->OpenVolume) {
+                EFI_FILE_PROTOCOL *root = NULL;
+                if (!EFI_ERROR(sfs->OpenVolume(sfs, &root)) && root) {
+                    if (out_vol) *out_vol = li->DeviceHandle;
+                    return root;
+                }
+            }
+        }
+    }
+
+    /* 2. Fallback: scan all SimpleFileSystem volumes for \EFI\UniXNU\unixnu.toml */
+    if (bs->LocateHandleBuffer && bs->HandleProtocol) {
+        EFI_HANDLE *handles = NULL;
+        UINTN count = 0;
+        if (!EFI_ERROR(bs->LocateHandleBuffer(ByProtocol, &gEfiSimpleFileSystemGuid, NULL, &count, &handles)) && handles) {
+            EFI_FILE_PROTOCOL *found = NULL;
+            EFI_HANDLE found_vol = NULL;
+            for (UINTN i = 0; i < count; i++) {
+                EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
+                if (EFI_ERROR(bs->HandleProtocol(handles[i], &gEfiSimpleFileSystemGuid, (void **)&sfs)) || !sfs || !sfs->OpenVolume) {
+                    continue;
+                }
+                EFI_FILE_PROTOCOL *root = NULL;
+                if (EFI_ERROR(sfs->OpenVolume(sfs, &root)) || !root || !root->Open) {
+                    continue;
+                }
+                EFI_FILE_PROTOCOL *probe = NULL;
+                if (!EFI_ERROR(root->Open(root, &probe, kUniXnuTomlPath, EFI_FILE_MODE_READ, 0)) && probe) {
+                    if (probe->Close) probe->Close(probe);
+                    found = root;
+                    found_vol = handles[i];
+                    break;
+                }
+                if (root->Close) root->Close(root);
+            }
+            if (bs->FreePool) bs->FreePool(handles);
+            if (found) {
+                if (out_vol) *out_vol = found_vol;
+                return found;
+            }
+        }
+    }
+    return NULL;
+}
+
+static EFI_FILE_PROTOCOL *open_esp_root(EFI_HANDLE img, EFI_SYSTEM_TABLE *st) {
+    return open_esp_root_with_handle(img, st, NULL);
+}
+
+/* Returns 1 (270 CW), 2 (90 CW), or 0 if not saved/unreadable */
+static int load_saved_rotation(EFI_HANDLE img, EFI_SYSTEM_TABLE *st) {
+    EFI_FILE_PROTOCOL *root = open_esp_root(img, st);
+    if (!root) return 0;
+
+    int mode = 0;
+    EFI_FILE_PROTOCOL *f = NULL;
+    if (root->Open && !EFI_ERROR(root->Open(root, &f, kRotCfgPath, EFI_FILE_MODE_READ, 0)) && f) {
+        uint8_t buf[16];
+        UINTN sz = sizeof(buf) - 1;
+        memset(buf, 0, sizeof(buf));
+        if (f->Read && !EFI_ERROR(f->Read(f, &sz, buf)) && sz >= 5) {
+            if (buf[0] == 'r' && buf[1] == 'o' && buf[2] == 't' && buf[3] == '=') {
+                if (buf[4] == '1') mode = 1;
+                else if (buf[4] == '2') mode = 2;
+            }
+        }
+        if (f->Close) f->Close(f);
+    }
+    if (root->Close) root->Close(root);
+    return mode;
+}
+
+/* Returns 1 on successful write+flush to ESP, 0 otherwise */
+static int save_rotation(EFI_HANDLE img, EFI_SYSTEM_TABLE *st, int rot_mode) {
+    if (rot_mode != 1 && rot_mode != 2) return 0;
+    EFI_FILE_PROTOCOL *root = open_esp_root(img, st);
+    if (!root) return 0;
+
+    int ok = 0;
+    EFI_FILE_PROTOCOL *f = NULL;
+    if (root->Open &&
+        !EFI_ERROR(root->Open(root, &f, kRotCfgPath,
+                              EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0)) && f) {
+        uint8_t data[6] = { 'r', 'o', 't', '=', (uint8_t)('0' + rot_mode), '\n' };
+        UINTN sz = sizeof(data);
+        if (f->SetPosition) (void)f->SetPosition(f, 0);
+        if (f->Write && !EFI_ERROR(f->Write(f, &sz, data)) && sz == sizeof(data)) {
+            if (f->Flush) (void)f->Flush(f);
+            ok = 1;
+        }
+        if (f->Close) f->Close(f);
+    }
+    if (ok && root->Flush) (void)root->Flush(root);
+    if (root->Close) root->Close(root);
+    return ok;
+}
+
+static int parse_toml_quoted_value(const char *toml, UINTN toml_len, const char *key, char *out, UINTN out_cap) {
+    UINTN klen = 0;
+    while (key[klen]) klen++;
+    int in_macos = 0;
+    UINTN pos = 0;
+    while (pos < toml_len) {
+        UINTN line_start = pos;
+        while (pos < toml_len && toml[pos] != '\n' && toml[pos] != '\r') pos++;
+        UINTN line_end = pos;
+        while (pos < toml_len && (toml[pos] == '\n' || toml[pos] == '\r')) pos++;
+
+        while (line_start < line_end && (toml[line_start] == ' ' || toml[line_start] == '\t')) line_start++;
+        UINTN llen = line_end - line_start;
+        if (llen == 0 || toml[line_start] == '#') continue;
+
+        if (toml[line_start] == '[') {
+            /* New section header */
+            if (in_macos) break;
+            continue;
+        }
+
+        /* Check for id = "macos" */
+        if (!in_macos) {
+            if (llen >= 2 && toml[line_start] == 'i' && toml[line_start + 1] == 'd') {
+                UINTN p = line_start + 2;
+                while (p < line_end && (toml[p] == ' ' || toml[p] == '\t')) p++;
+                if (p < line_end && toml[p] == '=') {
+                    p++;
+                    while (p < line_end && (toml[p] == ' ' || toml[p] == '\t')) p++;
+                    if (p + 7 <= line_end &&
+                        toml[p] == '"' && toml[p+1] == 'm' && toml[p+2] == 'a' &&
+                        toml[p+3] == 'c' && toml[p+4] == 'o' && toml[p+5] == 's' && toml[p+6] == '"') {
+                        in_macos = 1;
+                    }
+                }
+            }
+            continue;
+        }
+
+        /* Inside [[entry]] id = "macos": match key = "..." */
+        if (llen > klen) {
+            int match = 1;
+            for (UINTN i = 0; i < klen; i++) {
+                if (toml[line_start + i] != key[i]) { match = 0; break; }
+            }
+            if (!match) continue;
+            UINTN p = line_start + klen;
+            while (p < line_end && (toml[p] == ' ' || toml[p] == '\t')) p++;
+            if (p >= line_end || toml[p] != '=') continue;
+            p++;
+            while (p < line_end && (toml[p] == ' ' || toml[p] == '\t')) p++;
+            if (p >= line_end || toml[p] != '"') continue;
+            p++;
+            UINTN o = 0;
+            while (p < line_end && toml[p] != '"') {
+                char ch = toml[p++];
+                if (ch == '\\' && p < line_end) ch = toml[p++];
+                if (o + 1 < out_cap) out[o++] = ch;
+            }
+            out[o] = '\0';
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void build_esp_path16(const char *rel_or_abs, CHAR16 *out, UINTN out_cap) {
+    UINTN o = 0;
+    if (rel_or_abs[0] != '\\' && rel_or_abs[0] != '/') {
+        const char *pfx = "\\EFI\\UniXNU\\";
+        for (UINTN i = 0; pfx[i] && o + 1 < out_cap; i++) out[o++] = (CHAR16)pfx[i];
+    }
+    for (UINTN i = 0; rel_or_abs[i] && o + 1 < out_cap; i++) {
+        char c = rel_or_abs[i];
+        out[o++] = (CHAR16)(c == '/' ? '\\' : c);
+    }
+    out[o] = 0;
+}
+
+/*
+ * Directly invoke DarwinBoot via UNIXNU_LOADER_PROTOCOL so UniXNU's built-in
+ * Menu.c never draws or runs after BaldurBootGui.efi. Returns only on error
+ * (in which case EfiMain falls back cleanly to UniXNU).
+ */
+static void try_direct_boot_macos(EFI_HANDLE img, EFI_SYSTEM_TABLE *st) {
+    if (!st || !st->BootServices || !st->BootServices->LocateProtocol) return;
+    EFI_BOOT_SERVICES *bs = st->BootServices;
+
+    UNIXNU_LOADER_PROTOCOL *loader = NULL;
+    if (EFI_ERROR(bs->LocateProtocol(&gUniXNULoaderProtocolGuid, NULL, (void **)&loader)) ||
+        !loader || !loader->Boot) {
+        return;
+    }
+
+    EFI_HANDLE vol_handle = NULL;
+    EFI_FILE_PROTOCOL *root = open_esp_root_with_handle(img, st, &vol_handle);
+    if (!root || !vol_handle) {
+        if (root && root->Close) root->Close(root);
+        return;
+    }
+
+    static char toml_buf[4096];
+    UINTN toml_sz = sizeof(toml_buf) - 1;
+    int have_toml = 0;
+    EFI_FILE_PROTOCOL *tf = NULL;
+    if (root->Open && !EFI_ERROR(root->Open(root, &tf, kUniXnuTomlPath, EFI_FILE_MODE_READ, 0)) && tf) {
+        if (tf->Read && !EFI_ERROR(tf->Read(tf, &toml_sz, toml_buf)) && toml_sz > 0) {
+            toml_buf[toml_sz] = '\0';
+            have_toml = 1;
+        }
+        if (tf->Close) tf->Close(tf);
+    }
+
+    static char kpath_a[256], initrd_a[256], args_a[1024];
+    static CHAR16 kpath_w[256], initrd_w[256], args_w[1024];
+    int has_kpath  = have_toml && parse_toml_quoted_value(toml_buf, toml_sz, "path",   kpath_a,  sizeof(kpath_a));
+    int has_initrd = have_toml && parse_toml_quoted_value(toml_buf, toml_sz, "initrd", initrd_a, sizeof(initrd_a));
+    int has_args   = have_toml && parse_toml_quoted_value(toml_buf, toml_sz, "args",   args_a,   sizeof(args_a));
+
+    if (has_kpath) {
+        build_esp_path16(kpath_a, kpath_w, 256);
+    } else {
+        build_esp_path16("Payloads/kernel.macho", kpath_w, 256);
+    }
+
+    if (has_args) {
+        UINTN i = 0;
+        for (; args_a[i] && i + 1 < 1024; i++) args_w[i] = (CHAR16)(uint8_t)args_a[i];
+        args_w[i] = 0;
+    }
+
+    void *ramdisk_buf = NULL;
+    UINTN ramdisk_sz = 0;
+    if (has_initrd && initrd_a[0] != '\0' && bs->AllocatePool) {
+        build_esp_path16(initrd_a, initrd_w, 256);
+        EFI_FILE_PROTOCOL *rf = NULL;
+        if (root->Open && !EFI_ERROR(root->Open(root, &rf, initrd_w, EFI_FILE_MODE_READ, 0)) && rf) {
+            UINTN cap = 65536;
+            if (!EFI_ERROR(bs->AllocatePool(2U, cap, &ramdisk_buf)) && ramdisk_buf) {
+                UINTN rsz = cap;
+                if (rf->Read && !EFI_ERROR(rf->Read(rf, &rsz, ramdisk_buf)) && rsz > 0) {
+                    ramdisk_sz = rsz;
+                } else {
+                    if (bs->FreePool) bs->FreePool(ramdisk_buf);
+                    ramdisk_buf = NULL;
+                }
+            }
+            if (rf->Close) rf->Close(rf);
+        }
+    }
+
+    if (root->Close) root->Close(root);
+
+    UNIXNU_LOADER_BOOT_REQUEST req;
+    memset(&req, 0, sizeof(req));
+    req.Volume      = vol_handle;
+    req.KernelPath  = kpath_w;
+    req.BootArgs    = has_args ? args_w : NULL;
+    req.Ramdisk     = ramdisk_buf;
+    req.RamdiskSize = ramdisk_sz;
+
+    /* On success, DarwinBoot calls ExitBootServices() and jumps straight into XNU (never returns). */
+    (void)loader->Boot(loader, &req);
+
+    if (ramdisk_buf && bs->FreePool) {
+        bs->FreePool(ramdisk_buf);
+    }
+}
 
 #define MAX_INPUTS 16
 
@@ -974,7 +1320,6 @@ static int baldur_power_on_usb30(EFI_SYSTEM_TABLE *st) {
 }
 
 EFI_STATUS EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
-    (void)ImageHandle;
     if (!SystemTable || !SystemTable->BootServices) {
         return EFI_SUCCESS;
     }
@@ -1006,7 +1351,8 @@ EFI_STATUS EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     cv.b_shift   = mask_shift(gop->Mode->Info->PixelInformation.BlueMask);
 
     if (cv.phys_w < cv.phys_h) {
-        cv.rot_mode = 1; /* 270° CW landscape matching sm8750-rotate=3 */
+        int saved_rot = load_saved_rotation(ImageHandle, SystemTable);
+        cv.rot_mode = (saved_rot == 1 || saved_rot == 2) ? saved_rot : 1; /* Default 270° CW landscape matching sm8750-rotate=3 */
         cv.log_w    = (int)cv.phys_h;
         cv.log_h    = (int)cv.phys_w;
     } else {
@@ -1067,11 +1413,19 @@ EFI_STATUS EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
                 chosen = selected;
                 break;
             } else if (key.ScanCode == SCAN_ESC) {
-                /* Flip 180 deg in case tablet is held inverted */
+                /* Flip 180 deg in case tablet is held inverted, and auto-save to ESP */
                 if (cv.rot_mode == 1) cv.rot_mode = 2;
                 else if (cv.rot_mode == 2) cv.rot_mode = 1;
+                int saved = save_rotation(ImageHandle, SystemTable, cv.rot_mode);
                 paused = 1;
                 draw_full_scene(&cv, selected, ticks_left, paused);
+                if (saved) {
+                    draw_status_banner(&cv,
+                        cv.rot_mode == 2 ? "Screen flipped 180 deg (auto-saved)" : "Screen restored (auto-saved)",
+                        0x34D399U);
+                } else {
+                    draw_status_banner(&cv, "Screen flipped (ESP save failed)", 0xFBBF24U);
+                }
                 continue;
             }
 
@@ -1101,7 +1455,7 @@ EFI_STATUS EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     }
 
     if (chosen == ITEM_ANDROID) {
-        draw_status_banner(&cv, "Rebooting to Android...", 0x34D399U);
+        draw_status_banner(&cv, "Rebooting to Android (ColorOS 16)...", 0x34D399U);
         if (bs->Stall) bs->Stall(150000U);
         if (rt && rt->ResetSystem) {
             rt->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
@@ -1123,6 +1477,8 @@ EFI_STATUS EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         draw_status_banner(&cv, msg, 0x38BDF8U);
         if (bs->Stall) bs->Stall(400000U);
         fill_rect(&cv, 0, 0, CANVAS_W, CANVAS_H, 0x000000U);
+        /* Boot macOS directly via DarwinBoot (skips UniXNU's built-in menu completely); falls back if Boot() fails. */
+        try_direct_boot_macos(ImageHandle, SystemTable);
     }
 
     return EFI_SUCCESS;
