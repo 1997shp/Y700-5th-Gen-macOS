@@ -3795,10 +3795,17 @@ void registerPsSysctl()
   gOidPs.oid_version = SYSCTL_OID_VERSION;
   gOidPs.oid_refcnt = 0;
   sysctl_register_oid(&gOidPs);
-  gOidLinkRest = gOidPs;
+  gOidLinkRest.oid_parent = &sysctl__machdep_children;
+  gOidLinkRest.oid_number = OID_AUTO;
+  gOidLinkRest.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidLinkRest.oid_arg1 = nullptr;
+  gOidLinkRest.oid_arg2 = 0;
   gOidLinkRest.oid_name = "sm8750_wifi_link";
   gOidLinkRest.oid_handler = sysctlLinkRest;
+  gOidLinkRest.oid_fmt = "I";
   gOidLinkRest.oid_descr = "Sm8750Wifi's PCIe link may rest between packets: 0 never, 1 L1, 2 L1.2 (root writes; the change is logged)";
+  gOidLinkRest.oid_version = SYSCTL_OID_VERSION;
+  gOidLinkRest.oid_refcnt = 0;
   sysctl_register_oid(&gOidLinkRest);
 }
 
