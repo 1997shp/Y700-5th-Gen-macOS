@@ -123,12 +123,21 @@ struct Rail {
   uint8_t sid, page, altPage;
   uint16_t minMv, maxMv;
 };
-constexpr unsigned kRails = 3, kRailL2d = 0, kRailL15b = 1, kRailL5b = 2;
+constexpr unsigned kRails = 3, kBaldurRails = 5, kMaxRails = kBaldurRails, kRailL2d = 0, kRailL15b = 1, kRailL5b = 2;
 constexpr Rail kRailTable[kRails] = {
   {"vreg_l2d_0p88", "ldod2", "M31 vdd, QMP vdda-phy", 3, 0xc2, 0x41, 880, 912},
   {"vreg_l15b_1p8", "ldob15", "repeater vdd18", 1, 0x4e, 0xcf, 1800, 1800},
   {"vreg_l5b_3p1", "ldob5", "repeater vdd3", 1, 0x44, 0xc5, 3100, 3148},
 };
+constexpr Rail kBaldurRailTable[kBaldurRails] = {
+  {"vreg_l4f_0p88", "L4F_E0", "M31 vdd, QMP vdda-pll", 5, 0x43, 0xc4, 880, 912},
+  {"vreg_l15b_1p8", "L15B_E0", "repeater vdd18", 1, 0x4e, 0xcf, 1800, 1800},
+  {"vreg_l5b_3p1", "L5B_E0", "repeater vdd3", 1, 0x44, 0xc5, 3100, 3148},
+  {"vreg_l1d_1p2", "L1D_E0", "M31 vdda12, QMP vdda-phy", 3, 0x40, 0xc1, 1200, 1256},
+  {"vreg_l3d_0p88", "L3D_E0", "M31 vdd_refgen", 3, 0x42, 0xc3, 880, 880},
+};
+inline unsigned railCount(bool baldur) { return baldur ? kBaldurRails : kRails; }
+inline const Rail *railTable(bool baldur) { return baldur ? kBaldurRailTable : kRailTable; }
 // A PMIC5 LDO's registers (as Sm8750Wifi/Sm8750Bluetooth read them): TYPE 0x04 (LDO 0x04), STATUS1 0x08 (b7 on), the set point
 // 0x40/0x41 (mV, little-endian), MODE 0x45, EN_CTL 0x46 (b7 enabled).
 constexpr uint8_t kRegType = 0x04, kTypeLdo = 0x04, kRegStatus = 0x08, kRegVsetLb = 0x40, kRegVsetUb = 0x41, kRegMode = 0x45,
@@ -175,6 +184,11 @@ inline bool isDwc3(uint32_t snpsId)
 inline const char *roleName(uint32_t role) { return role == 2 ? "device" : role == 1 ? "host" : role == 3 ? "OTG" : "none"; }
 constexpr uint32_t kBranches[] = {sm8750hw::kGccCfgNocUsb3Axi, sm8750hw::kGccAggreUsb3Axi, sm8750hw::kGccUsb30Master,
                                   sm8750hw::kGccUsb30Sleep, sm8750hw::kGccUsb30MockUtmi};
+constexpr uint32_t kBaldurBranches[] = {sm8750hw::kBaldurGccCfgNocUsb3Axi, sm8750hw::kBaldurGccAggreUsb3Axi,
+                                        sm8750hw::kGccUsb30Master, sm8750hw::kGccUsb30Sleep, sm8750hw::kGccUsb30MockUtmi};
+inline const uint32_t *branchTable(bool baldur) { return baldur ? kBaldurBranches : kBranches; }
+constexpr unsigned kBranchCount = sizeof kBranches / sizeof kBranches[0];
+static_assert(sizeof kBaldurBranches == sizeof kBranches, "branch tables must match");
 
 // ------------------------------------------------------------------------------------------------------- the inherited state
 struct Inherited {
@@ -191,7 +205,7 @@ struct Inherited {
   bool rptRead = false;
   int rptOwner = -1;
   uint8_t rptStatus = 0, rptEnable = 0, rptForceEn = 0, rptForceVal = 0;
-  RailRead rails[kRails];
+  RailRead rails[kMaxRails];
   bool gpioRead = false;
   uint32_t gpioCfg = 0, gpioIo = 0;
   TypeC typec;
@@ -214,22 +228,25 @@ inline const char *whyName(unsigned bit)
   };
   return bit < kWhyCount ? names[bit] : "?";
 }
-inline uint32_t reasons(const Inherited &s)
+inline uint32_t reasons(const Inherited &s, bool baldur = false)
 {
   using namespace sm8750hw;
   uint32_t r = 0;
   if (!(s.gdsc & kGdscPwrOn)) r |= kWhyGdsc;
   else if (!s.clocked) r |= kWhyClocks;
-  if ((s.masterCfg & kRcgCfgMask) != kRcgMasterCfg || (s.mockCfg & kRcgCfgMask) != kRcgMockUtmiCfg) r |= kWhyRcg;
+  const uint32_t mockCfg = s.mockCfg & kRcgCfgMask;
+  const bool mockOk = mockCfg == kRcgMockUtmiCfg || (baldur && mockCfg == 0u);
+  if ((s.masterCfg & kRcgCfgMask) != kRcgMasterCfg || !mockOk) r |= kWhyRcg;
   if (!(s.clkref & 1u)) r |= kWhyClkRef;
   if (s.clocked && !s.coreRead) r |= kWhyCore;
   if (s.coreRead && s.role() != 2) r |= kWhyRole;
   if (s.devRead && !s.gevntLo && !s.gevntHi && !s.devten) r |= kWhyNeverRan;
   if (s.phyRead && !m31Ready(s.phy)) r |= kWhyPhy;
   if (s.rptRead && !((s.rptStatus & kRptOk) && (s.rptEnable & kRptEnable))) r |= kWhyRepeater;
-  if (s.rptRead && (s.rptForceEn & kRptClk19p2)) r |= kWhyRepeaterHost;
-  for (const RailRead &rail : s.rails)
-    if (rail.off()) r |= kWhyRails;
+  if (!baldur && s.rptRead && (s.rptForceEn & kRptClk19p2)) r |= kWhyRepeaterHost;
+  const unsigned nRails = railCount(baldur);
+  for (unsigned i = 0; i < nRails; ++i)
+    if (s.rails[i].off()) r |= kWhyRails;
   return r;
 }
 // "a, b, c" for the reasons in r (or "none"), into out (always terminated).
@@ -267,16 +284,17 @@ template <class H> bool waitCore(H &h, uint32_t off, uint32_t mask, uint32_t wan
   }
   return (h.core(off) & mask) == want;
 }
-template <class H> bool glueClocked(H &h)
+template <class H> bool glueClocked(H &h, bool baldur = false)
 {
   if (!(h.gcc(sm8750hw::kGccUsb30Gdsc) & sm8750hw::kGdscPwrOn)) return false;
-  for (uint32_t b : kBranches)
-    if (h.gcc(b) & sm8750hw::kCbcrClkOff) return false;
+  const uint32_t *branches = branchTable(baldur);
+  for (unsigned i = 0; i < kBranchCount; ++i)
+    if (h.gcc(branches[i]) & sm8750hw::kCbcrClkOff) return false;
   return true;
 }
-template <class H> void readRail(H &h, unsigned i, RailRead &s)
+template <class H> void readRail(H &h, unsigned i, RailRead &s, bool baldur = false)
 {
-  const Rail &r = kRailTable[i];
+  const Rail &r = railTable(baldur)[i];
   s = RailRead();
   const uint8_t pages[2] = {r.page, r.altPage};
   for (unsigned k = 0; k < 2 && !s.found; ++k) {
@@ -310,29 +328,32 @@ inline const char *railState(const RailRead &s) { return !s.found ? "no LDO foun
 // ------------------------------------------------------------------------------------------------------------------ inspect
 // Read only. spmi: the rails and the repeater over SPMI (sm8750-usb-spmi). The M31 is read only with the glue clocked, its reference
 // clock on and its vdd not known off; when a test withdrew the rails' votes (railsWithdrawn) only with its vdd read back on.
-template <class H> Inherited inspect(H &h, bool spmi, bool railsWithdrawn = false)
+template <class H> Inherited inspect(H &h, bool spmi, bool railsWithdrawn = false, bool baldur = false)
 {
   using namespace sm8750hw;
   using namespace dwc3;
+  const BoardHw bh = sm8750hw::hw(baldur);
   Inherited s;
   s.gdsc = h.gcc(kGccUsb30Gdsc);
-  s.cfgNoc = h.gcc(kGccCfgNocUsb3Axi);
-  s.aggre = h.gcc(kGccAggreUsb3Axi);
+  s.cfgNoc = h.gcc(bh.gccCfgNocUsb3Axi);
+  s.aggre = h.gcc(bh.gccAggreUsb3Axi);
   s.master = h.gcc(kGccUsb30Master);
   s.sleep = h.gcc(kGccUsb30Sleep);
   s.mockUtmi = h.gcc(kGccUsb30MockUtmi);
-  s.masterCfg = h.gcc(kGccUsb30MasterRcg + 4);
-  s.mockCfg = h.gcc(kGccUsb30MockUtmiRcg + 4);
+  s.masterCfg = h.gcc(bh.gccUsb30MasterRcg + 4);
+  s.mockCfg = h.gcc(bh.gccUsb30MockUtmiRcg + 4);
   s.gpll0 = h.gcc(kGccGpll0Mode);
   s.gpllVote = h.gcc(kGccGpllVote);
   s.clkref = h.tcsr();
-  s.clocked = glueClocked(h);
+  s.clocked = glueClocked(h, baldur);
   if (spmi) {
-    for (unsigned i = 0; i < kRails; ++i) readRail(h, i, s.rails[i]);
+    const unsigned nRails = railCount(baldur);
+    for (unsigned i = 0; i < nRails; ++i) readRail(h, i, s.rails[i], baldur);
     const uint16_t p = kRepeaterPpid;
     s.rptOwner = h.spmiOwner(p);
-    s.rptRead = s.rptOwner >= 0 && h.spmiRead(p, kRepeaterStatus, &s.rptStatus) == 0 && h.spmiRead(p, kRepeaterEnable, &s.rptEnable) == 0 &&
-                h.spmiRead(p, kRptForceEn5, &s.rptForceEn) == 0 && h.spmiRead(p, kRptForceVal5, &s.rptForceVal) == 0;
+    s.rptRead = s.rptOwner >= 0 && h.spmiRead(p, kRepeaterStatus, &s.rptStatus) == 0 && h.spmiRead(p, kRepeaterEnable, &s.rptEnable) == 0;
+    if (!baldur && s.rptRead)
+      s.rptRead = h.spmiRead(p, kRptForceEn5, &s.rptForceEn) == 0 && h.spmiRead(p, kRptForceVal5, &s.rptForceVal) == 0;
   }
   if (s.clocked) {
     s.snpsId = h.core(GSNPSID);
@@ -363,16 +384,16 @@ template <class H> Inherited inspect(H &h, bool spmi, bool railsWithdrawn = fals
       s.phyRead = true;
     }
   }
-  s.gpioRead = h.gpio61(&s.gpioCfg, &s.gpioIo);
+  s.gpioRead = baldur ? false : h.gpio61(&s.gpioCfg, &s.gpioIo);
   s.typec = h.typec();
   return s;
 }
 
 // The inspect lines and the verdict. Returns the reasons.
-template <class H> uint32_t report(H &h, const Inherited &s, Mode mode, bool spmi)
+template <class H> uint32_t report(H &h, const Inherited &s, Mode mode, bool spmi, bool baldur = false)
 {
   using namespace sm8750hw;
-  const uint32_t r = reasons(s);
+  const uint32_t r = reasons(s, baldur);
   h.note("cold: inherited GCC: gdsc %08x cfg_noc %08x aggre %08x master %08x sleep %08x mock_utmi %08x; RCG cfg master %08x mock_utmi "
          "%08x; GPLL0 mode %08x vote %08x; TCSR usb2 clkref %08x",
          s.gdsc, s.cfgNoc, s.aggre, s.master, s.sleep, s.mockUtmi, s.masterCfg, s.mockCfg, s.gpll0, s.gpllVote, s.clkref);
@@ -395,10 +416,12 @@ template <class H> uint32_t report(H &h, const Inherited &s, Mode mode, bool spm
     h.note("cold: inherited repeater (SID 7 0xfd00): %s status %02x enable %02x force_en_5 %02x force_val_5 %02x (APID owner EE %d)",
            !s.rptRead ? "NOT read:" : (s.rptStatus & kRptOk) && (s.rptEnable & kRptEnable) ? "ready and enabled," : "NOT ready/enabled,",
            s.rptStatus, s.rptEnable, s.rptForceEn, s.rptForceVal, s.rptOwner);
-    for (unsigned i = 0; i < kRails; ++i) {
+    const unsigned nRails = railCount(baldur);
+    const Rail *table = railTable(baldur);
+    for (unsigned i = 0; i < nRails; ++i) {
       const RailRead &v = s.rails[i];
-      h.note("cold: inherited rail %s (%s, %s): PPID %#x status %02x enable %02x mode %02x %u mV: %s", kRailTable[i].name,
-             kRailTable[i].cmdDb, kRailTable[i].what, v.ppid, v.status, v.enable, v.mode, v.mv, railState(v));
+      h.note("cold: inherited rail %s (%s, %s): PPID %#x status %02x enable %02x mode %02x %u mV: %s", table[i].name,
+             table[i].cmdDb, table[i].what, v.ppid, v.status, v.enable, v.mode, v.mv, railState(v));
     }
   } else {
     h.note("cold: inherited: the repeater and the rails are not read (sm8750-usb-spmi=0)");
@@ -654,7 +677,7 @@ struct Result {
   int failed = 0;         // 0, or the step (1, 2) whose hard part failed
   uint32_t soft = 0;      // 1 << step for each step that failed softly (logged; the start went on)
   unsigned votes = 0;     // rails voted
-  bool voted[kRails] = {false, false, false};
+  bool voted[kMaxRails] = {};
   bool reset = false, rptInit = false, tuned = false, phyInit = false;
   bool collapsed = false; // c1 found the USB30 GDSC collapsed (c2 then takes the block reset)
   RoleSwitch role;        // c2's role switch
@@ -689,9 +712,11 @@ template <class H> void stepRcg(H &h, uint32_t cmd, uint32_t want, const char *n
 }
 
 // c1: power and clocks. Hard: the GDSC and every branch must come on (else nothing of the core may be touched).
-template <class H> bool stepPower(H &h, uint32_t steps, Result &res)
+template <class H> bool stepPower(H &h, uint32_t steps, Result &res, bool baldur = false)
 {
   using namespace sm8750hw;
+  const BoardHw bh = sm8750hw::hw(baldur);
+  const uint32_t *branches = branchTable(baldur);
   h.cold(1);
   const uint32_t g = h.gcc(kGccUsb30Gdsc);
   res.collapsed = !(g & kGdscPwrOn);
@@ -711,7 +736,8 @@ template <class H> bool stepPower(H &h, uint32_t steps, Result &res)
            "voted anyway, a bit only ever set), locked") : "voted, NOT locked within 1 ms";
   }
   unsigned switched = 0;
-  for (uint32_t b : kBranches) {
+  for (unsigned i = 0; i < kBranchCount; ++i) {
+    const uint32_t b = branches[i];
     const uint32_t v = h.gcc(b);
     if (!(v & kCbcrClkOff)) continue;
     h.gccWrite(b, v | kCbcrClkEnable);
@@ -722,15 +748,15 @@ template <class H> bool stepPower(H &h, uint32_t steps, Result &res)
     }
   }
   if (steps & kStepRcg) {
-    stepRcg(h, kGccUsb30MasterRcg, kRcgMasterCfg, "usb30_master (200 MHz)", res);
-    stepRcg(h, kGccUsb30MockUtmiRcg, kRcgMockUtmiCfg, "mock_utmi (19.2 MHz)", res);
+    stepRcg(h, bh.gccUsb30MasterRcg, kRcgMasterCfg, "usb30_master (200 MHz)", res);
+    stepRcg(h, bh.gccUsb30MockUtmiRcg, kRcgMockUtmiCfg, "mock_utmi (19.2 MHz)", res);
   }
   const uint32_t c = h.tcsr();
   if (!(c & 1u)) h.tcsrWrite(c | 1u);
   h.note("cold c1 power: GDSC %08x; GPLL0 mode %08x vote %08x (%s); branches cfg_noc %08x aggre %08x master %08x sleep %08x mock_utmi %08x "
          "(%u switched on); RCG cfg master %08x mock_utmi %08x; usb2 clkref %08x", h.gcc(kGccUsb30Gdsc), h.gcc(kGccGpll0Mode),
-         h.gcc(kGccGpllVote), gpll, h.gcc(kGccCfgNocUsb3Axi), h.gcc(kGccAggreUsb3Axi), h.gcc(kGccUsb30Master), h.gcc(kGccUsb30Sleep),
-         h.gcc(kGccUsb30MockUtmi), switched, h.gcc(kGccUsb30MasterRcg + 4), h.gcc(kGccUsb30MockUtmiRcg + 4), h.tcsr());
+         h.gcc(kGccGpllVote), gpll, h.gcc(bh.gccCfgNocUsb3Axi), h.gcc(bh.gccAggreUsb3Axi), h.gcc(kGccUsb30Master), h.gcc(kGccUsb30Sleep),
+         h.gcc(kGccUsb30MockUtmi), switched, h.gcc(bh.gccUsb30MasterRcg + 4), h.gcc(bh.gccUsb30MockUtmiRcg + 4), h.tcsr());
   return true;
 }
 
@@ -775,39 +801,42 @@ template <class H> bool stepStop(H &h, uint32_t steps, Result &res)
 }
 
 // c3: the rails. Soft: a vote that fails or a rail that does not read back on is logged; the start goes on.
-template <class H> void stepRails(H &h, uint32_t steps, Result &res, RailRead after[kRails])
+template <class H> void stepRails(H &h, uint32_t steps, Result &res, RailRead after[kMaxRails], bool baldur = false)
 {
   h.cold(3);
-  RailRead before[kRails];
-  int rc[kRails] = {1, 1, 1};   // 1: not sent
-  uint16_t mv[kRails] = {};
-  for (unsigned i = 0; i < kRails; ++i) {
-    readRail(h, i, before[i]);
+  const unsigned nRails = railCount(baldur);
+  const Rail *table = railTable(baldur);
+  RailRead before[kMaxRails];
+  int rc[kMaxRails];
+  for (unsigned i = 0; i < kMaxRails; ++i) rc[i] = 1;   // 1: not sent
+  uint16_t mv[kMaxRails] = {};
+  for (unsigned i = 0; i < nRails; ++i) {
+    readRail(h, i, before[i], baldur);
     if (!(steps & kStepRails)) continue;
-    mv[i] = voteMv(kRailTable[i], before[i]);
+    mv[i] = voteMv(table[i], before[i]);
     rc[i] = h.railVote(i, mv[i], true);
     res.voted[i] = rc[i] == 0;
     if (rc[i] == 0) ++res.votes;
   }
   if (steps & kStepRails) h.udelay(5000);
-  for (unsigned i = 0; i < kRails; ++i) {
-    readRail(h, i, after[i]);
+  for (unsigned i = 0; i < nRails; ++i) {
+    readRail(h, i, after[i], baldur);
     const RailRead &b = before[i], &a = after[i];
     if (!(steps & kStepRails)) {
-      h.note("cold c3 rail %s (%s): not voted (sm8750-usb-cold-steps): status %02x enable %02x %u mV: %s", kRailTable[i].name,
-             kRailTable[i].what, a.status, a.enable, a.mv, railState(a));
+      h.note("cold c3 rail %s (%s): not voted (sm8750-usb-cold-steps): status %02x enable %02x %u mV: %s", table[i].name,
+             table[i].what, a.status, a.enable, a.mv, railState(a));
       if (a.off()) res.soft |= 1u << 3;
       continue;
     }
     h.note("cold c3 rail %s (%s, %s): PPID %#x before status %02x enable %02x %u mV (%s); voted %u mV, mode 7, enable: %s; after status "
-           "%02x enable %02x mode %02x %u mV: %s", kRailTable[i].name, kRailTable[i].cmdDb, kRailTable[i].what, a.ppid, b.status, b.enable,
+           "%02x enable %02x mode %02x %u mV: %s", table[i].name, table[i].cmdDb, table[i].what, a.ppid, b.status, b.enable,
            b.mv, railState(b), mv[i], rc[i] == 0 ? "done" : "NOT done", a.status, a.enable, a.mode, a.mv, railState(a));
     if (rc[i] != 0 || a.off()) res.soft |= 1u << 3;
   }
 }
 
 // c4: the repeater. Soft: an APID not ours, a failed write or a status that never reads OK.
-template <class H> void stepRepeater(H &h, uint32_t steps, Result &res)
+template <class H> void stepRepeater(H &h, uint32_t steps, Result &res, bool baldur = false)
 {
   using namespace sm8750hw;
   h.cold(4);
@@ -824,14 +853,22 @@ template <class H> void stepRepeater(H &h, uint32_t steps, Result &res)
     return;
   }
   uint8_t st = 0, en = 0, fe = 0, fv = 0, tune[kRptTuneLast - kRptTuneFirst + 1] = {};
-  bool read = h.spmiRead(p, kRepeaterStatus, &st) == 0 && h.spmiRead(p, kRepeaterEnable, &en) == 0 && h.spmiRead(p, kRptForceEn5, &fe) == 0 &&
-              h.spmiRead(p, kRptForceVal5, &fv) == 0;
+  bool read = h.spmiRead(p, kRepeaterStatus, &st) == 0 && h.spmiRead(p, kRepeaterEnable, &en) == 0;
+  if (!baldur && read)
+    read = h.spmiRead(p, kRptForceEn5, &fe) == 0 && h.spmiRead(p, kRptForceVal5, &fv) == 0;
   for (unsigned i = 0; i < sizeof tune && read; ++i) read = h.spmiRead(p, uint8_t(kRptTuneFirst + i), &tune[i]) == 0;
   const bool wasOn = read && (st & kRptOk) && (en & kRptEnable);
-  bool ok = h.spmiWrite(p, kRepeaterEnable, kRptEnable) == 0;
-  const bool tuneNow = !wasOn || (steps & kStepTuneAlways);
-  for (unsigned i = 0; i < kRptTuneCount && tuneNow && ok; ++i) ok = h.spmiWrite(p, kRptTune[i].reg, kRptTune[i].value) == 0;
-  ok = ok && h.spmiWrite(p, kRptForceEn5, 0) == 0 && h.spmiWrite(p, kRptForceVal5, 0) == 0;   // device mode
+  bool ok = true;
+  bool tuneNow = false;
+  if (baldur) {
+    // SM8850 safety: NEVER write FORCE_EN_5/FORCE_VAL_5 (0xe8/0xed) on pmih010x@0x7fd; only enable EN_CTL1 if disabled.
+    if (!read || !(en & kRptEnable)) ok = h.spmiWrite(p, kRepeaterEnable, kRptEnable) == 0;
+  } else {
+    ok = h.spmiWrite(p, kRepeaterEnable, kRptEnable) == 0;
+    tuneNow = !wasOn || (steps & kStepTuneAlways);
+    for (unsigned i = 0; i < kRptTuneCount && tuneNow && ok; ++i) ok = h.spmiWrite(p, kRptTune[i].reg, kRptTune[i].value) == 0;
+    ok = ok && h.spmiWrite(p, kRptForceEn5, 0) == 0 && h.spmiWrite(p, kRptForceVal5, 0) == 0;   // device mode
+  }
   bool ready = false;
   uint8_t v = 0;
   for (unsigned i = 0; i < 100 && ok && !ready; ++i) {
@@ -840,21 +877,22 @@ template <class H> void stepRepeater(H &h, uint32_t steps, Result &res)
   }
   constexpr uint8_t reportRegs[] = {0x51, 0x52, 0x53, 0x54, 0x57};
   uint8_t st2 = 0, en2 = 0, fe2 = 0, fv2 = 0, t[sizeof reportRegs] = {};
-  (void)(h.spmiRead(p, kRepeaterStatus, &st2) || h.spmiRead(p, kRepeaterEnable, &en2) || h.spmiRead(p, kRptForceEn5, &fe2) ||
-         h.spmiRead(p, kRptForceVal5, &fv2));
+  (void)(h.spmiRead(p, kRepeaterStatus, &st2) || h.spmiRead(p, kRepeaterEnable, &en2));
+  if (!baldur) (void)(h.spmiRead(p, kRptForceEn5, &fe2) || h.spmiRead(p, kRptForceVal5, &fv2));
   for (unsigned i = 0; i < sizeof reportRegs; ++i) (void)h.spmiRead(p, reportRegs[i], &t[i]);
   res.rptInit = ok && ready;
   res.tuned = tuneNow && ok;
   h.note("cold c4 repeater: before%s status %02x enable %02x force %02x/%02x tune [51] %02x [52] %02x [53] %02x [54] %02x [57] %02x; "
-         "enable, %s, device mode: %s; after status %02x enable %02x force %02x/%02x tune %02x %02x %02x %02x %02x: %s",
+         "enable, %s, %s: %s; after status %02x enable %02x force %02x/%02x tune %02x %02x %02x %02x %02x: %s",
          read ? "" : " (NOT all read)", st, en, fe, fv, tune[1], tune[2], tune[3], tune[4], tune[7],
-         tuneNow ? "the board's tuning (DT)" : "the tuning kept (it was on)", ok ? "written" : "a write FAILED", st2, en2, fe2, fv2, t[0],
+         baldur ? "tuning kept (SM8850)" : tuneNow ? "the board's tuning (DT)" : "the tuning kept (it was on)",
+         baldur ? "override untouched" : "device mode", ok ? "written" : "a write FAILED", st2, en2, fe2, fv2, t[0],
          t[1], t[2], t[3], t[4], res.rptInit ? "ready" : "NOT ready within 10 ms");
   if (!res.rptInit) res.soft |= 1u << 4;
 }
 
 // c5: the M31 PHY. Soft: skipped while its vdd reads off (its registers would not answer), or not ready after the init.
-template <class H> void stepPhy(H &h, uint32_t steps, const RailRead &vdd, bool voted, Result &res)
+template <class H> void stepPhy(H &h, uint32_t steps, const RailRead &vdd, bool voted, Result &res, bool baldur = false)
 {
   using namespace sm8750hw;
   h.cold(5);
@@ -863,7 +901,8 @@ template <class H> void stepPhy(H &h, uint32_t steps, const RailRead &vdd, bool 
     return;
   }
   if (vdd.off() || (!vdd.read && !voted)) {
-    h.note("cold c5 PHY: vreg_l2d_0p88 (its vdd) %s: the M31 is not touched", vdd.off() ? "reads off" : "is neither read nor voted");
+    h.note("cold c5 PHY: %s (its vdd) %s: the M31 is not touched", railTable(baldur)[kRailL2d].name,
+           vdd.off() ? "reads off" : "is neither read nor voted");
     res.soft |= 1u << 5;
     return;
   }
@@ -880,6 +919,7 @@ template <class H> void stepPhy(H &h, uint32_t steps, const RailRead &vdd, bool 
     }
     h.m31Write(w.offset, w.value);
   }
+  if (baldur) h.m31Write(kM31HsDiscEn, h.m31(kM31HsDiscEn) | kM31HsDiscEnTxBit);
   const M31Read after = readM31(h);
   res.phyInit = m31Ready(after);
   h.note("cold c5 PHY (M31: reset, the stock init): before [3c] %02x [50] %02x [54] %02x [64] %02x [94] %02x, after %02x %02x %02x %02x "
@@ -894,41 +934,43 @@ inline bool prepareIdentityAtBoot(bool clocked, unsigned smmu, Mode mode)
   return !clocked && smmu == 2 && mode != Mode::inherited;
 }
 
-template <class H> bool prepareColdStart(H &h, uint32_t steps, Result &res)
+template <class H> bool prepareColdStart(H &h, uint32_t steps, Result &res, bool baldur = false)
 {
   h.note("cold: start (steps %#x: rails %u, repeater %u, M31 PHY %u, block reset %u, RCGs %u, tuning always %u)", steps, steps & kStepRails ? 1 : 0,
          steps & kStepRepeater ? 1 : 0, steps & kStepPhy ? 1 : 0, steps & kStepBcr ? 1 : 0, steps & kStepRcg ? 1 : 0,
          steps & kStepTuneAlways ? 1 : 0);
-  return stepPower(h, steps, res) && stepStop(h, steps, res);
+  return stepPower(h, steps, res, baldur) && stepStop(h, steps, res);
 }
 
-template <class H> void finishColdStart(H &h, uint32_t steps, Result &res)
+template <class H> void finishColdStart(H &h, uint32_t steps, Result &res, bool baldur = false)
 {
-  RailRead after[kRails];
-  stepRails(h, steps, res, after);
-  stepRepeater(h, steps, res);
-  stepPhy(h, steps, after[kRailL2d], res.voted[kRailL2d], res);
+  RailRead after[kMaxRails];
+  stepRails(h, steps, res, after, baldur);
+  stepRepeater(h, steps, res, baldur);
+  stepPhy(h, steps, after[kRailL2d], res.voted[kRailL2d], res, baldur);
   h.cold(6);
   h.note("cold: done: %u rail votes, repeater %s, M31 %s%s; soft failures %#x (bit n: step cn)", res.votes, res.rptInit ? "ready" : "NOT ready",
          res.phyInit ? "ready" : "NOT ready", res.reset ? ", block reset" : "", res.soft);
 }
 
 // The whole cold start (c1..c5). The caller goes on with takeover only when ok().
-template <class H> Result coldStart(H &h, uint32_t steps)
+template <class H> Result coldStart(H &h, uint32_t steps, bool baldur = false)
 {
   Result res;
-  if (prepareColdStart(h, steps, res)) finishColdStart(h, steps, res);
+  if (prepareColdStart(h, steps, res, baldur)) finishColdStart(h, steps, res, baldur);
   return res;
 }
 
 // ------------------------------------------------------------------------------------------------------- the test hook
 // sm8750-usb-cold-sim: the hardware left as the normal boot path may leave it, before the decision. Each part only where it is safe:
 // the core only while clocked (halted first), the repeater only on an APID of EE 0.
-template <class H> void simulate(H &h, uint32_t mask)
+template <class H> void simulate(H &h, uint32_t mask, bool baldur = false)
 {
   using namespace sm8750hw;
   using namespace dwc3;
-  const bool clocked = glueClocked(h);
+  const BoardHw bh = sm8750hw::hw(baldur);
+  const uint32_t *branches = branchTable(baldur);
+  const bool clocked = glueClocked(h, baldur);
   h.note("cold sim %#x (sm8750-usb-cold-sim, a test of the cold start from ABL fastboot):%s%s%s%s%s", mask,
          mask & kSimRepeater ? " [1] the repeater disabled, its host clock forced" : "", mask & kSimPhy ? " [2] the M31 reset and left "
          "uninitialised, its reference clock off" : "", mask & kSimHost ? " [4] the core in the host role, no VBUS/session override" : "",
@@ -957,13 +999,14 @@ template <class H> void simulate(H &h, uint32_t mask)
   if (mask & kSimRepeater) {
     const uint16_t p = kRepeaterPpid;
     if (h.spmiOwner(p) == 0) {
-      (void)(h.spmiWrite(p, kRepeaterEnable, 0) || h.spmiWrite(p, kRptForceEn5, kRptClk19p2) || h.spmiWrite(p, kRptForceVal5, kRptClk19p2));
+      if (baldur) (void)h.spmiWrite(p, kRepeaterEnable, 0);
+      else (void)(h.spmiWrite(p, kRepeaterEnable, 0) || h.spmiWrite(p, kRptForceEn5, kRptClk19p2) || h.spmiWrite(p, kRptForceVal5, kRptClk19p2));
     } else {
       h.note("cold sim: the repeater's APID is not EE 0's (or SPMI is off): left as it is");
     }
   }
   if (mask & kSimClocks) {
-    const uint32_t rcgs[2] = {kGccUsb30MasterRcg, kGccUsb30MockUtmiRcg};
+    const uint32_t rcgs[2] = {bh.gccUsb30MasterRcg, bh.gccUsb30MockUtmiRcg};
     for (uint32_t cmd : rcgs) {   // parked on TCXO / 1, as a disabled shared RCG is
       h.gccWrite(cmd, h.gcc(cmd) | kRcgRootEn);
       h.gccWrite(cmd + 4, (h.gcc(cmd + 4) & ~kRcgCfgMask) | 0x001u);
@@ -971,14 +1014,16 @@ template <class H> void simulate(H &h, uint32_t mask)
       waitGcc(h, cmd, kRcgUpdate, 0, 1000);
       h.gccWrite(cmd, h.gcc(cmd) & ~(kRcgRootEn | kRcgUpdate));
     }
-    for (unsigned i = sizeof kBranches / sizeof kBranches[0]; i-- > 0;) h.gccWrite(kBranches[i], h.gcc(kBranches[i]) & ~kCbcrClkEnable);
+    for (unsigned i = kBranchCount; i-- > 0;) h.gccWrite(branches[i], h.gcc(branches[i]) & ~kCbcrClkEnable);
     h.gccWrite(kGccUsb30Gdsc, h.gcc(kGccUsb30Gdsc) | kGdscSwCollapse);
     waitGcc(h, kGccUsb30Gdsc, kGdscPwrOn, 0, 10000);
   }
-  if (mask & kSimRails)
-    for (unsigned i = kRails; i-- > 0;) (void)h.railVote(i, 0, false);
+  if (mask & kSimRails) {
+    const unsigned nRails = railCount(baldur);
+    for (unsigned i = nRails; i-- > 0;) (void)h.railVote(i, 0, false);
+  }
   h.note("cold sim: done: GDSC %08x master %08x RCG cfg master %08x; usb2 clkref %08x", h.gcc(kGccUsb30Gdsc), h.gcc(kGccUsb30Master),
-         h.gcc(kGccUsb30MasterRcg + 4), h.tcsr());
+         h.gcc(bh.gccUsb30MasterRcg + 4), h.tcsr());
 }
 
 // ------------------------------------------------------------------------------------------------------------- the link watch

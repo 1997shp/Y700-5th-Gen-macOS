@@ -93,6 +93,8 @@ def main() -> None:
                     help="Leave out this driver's boot argument, so it stays off")
     ap.add_argument("--trustcache", type=Path, default=None, help="Override trustcache path")
     ap.add_argument("--project-image", type=Path, default=None, help="Packed APFS project image appended to scratch-disk.img")
+    ap.add_argument("--usb-mode", choices=("dual-role", "host", "device"), default="dual-role",
+                    help="USB controller policy: dual-role (DWC3 CDC-NCM + AppleUSBXHCI handoff), host (standalone), or device (CDC-NCM only)")
     args = ap.parse_args()
 
     if args.output is None:
@@ -159,6 +161,24 @@ def main() -> None:
     p_adt["packed_data_ramdisk"] = True
     p_adt["persistent_data"] = True
 
+    usb_mode_args = {
+        "dual-role": (
+            " baldur-usb=1 sm8750-usb=2 sm8750-usb-net=1 sm8750-usb-net-txflow=1"
+            " sm8750-usb-handoff=1 sm8750-usb-smmu=2"
+            " baldur-usbhost=1 sm8750-usbhost=4 sm8750-usbhost-handoff=6"
+            " sm8750-usbhost-a2=1 sm8750-usbhost-smmu=2"
+        ),
+        "host": (
+            " baldur-usbhost=1 sm8750-usbhost=6 sm8750-usbhost-a2=1"
+            " sm8750-usbhost-smmu=2 sm8750-usbhost-spmi=0 sm8750-usbhost-probe=0"
+            " sm8750-usbhost-delay=15"
+        ),
+        "device": (
+            " baldur-usb=1 sm8750-usb=2 sm8750-usb-net=1 sm8750-usb-net-txflow=1"
+            " sm8750-usb-smmu=2"
+        ),
+    }[args.usb_mode]
+
     adt = board.setdefault("adt", {})
     adt.setdefault("root", {}).setdefault("string", {}).update({
         "model": "Mac17,11",
@@ -183,7 +203,6 @@ def main() -> None:
                 " project-image=1 gpuprobe=7 iceagx_client=1 baldur-touch=1"
                 " baldur-adsp=1 baldur-battery=1 sm8750-sensors=4 sm8750-sensors-axes=a-x+y+z sm8750-rotate=3"
                 " baldur-buttons=2 baldur-backlight=2"
-                " baldur-usbhost=1 sm8750-usbhost=6 sm8750-usbhost-a2=1 sm8750-usbhost-smmu=2 sm8750-usbhost-spmi=0 sm8750-usbhost-probe=0 sm8750-usbhost-delay=15"
                 " baldur-wifi=1 sm8750-wifi=8 sm8750-wifi-blind=1 sm8750-wifi-l8status=0"
                 " sm8750-wifi-iova=1 sm8750-wifi-apple80211=1 sm8750-wifi-native-boot=1"
                 " sm8750-wifi-phy=3 sm8750-wifi-sheng=0x7b"
@@ -200,6 +219,7 @@ def main() -> None:
                 + ("" if "sdhc" in args.without else " baldur-sdhc=1") +
                 # The station dozes between beacons once idle (machdep.sm8750_wifi_ps switches it live).
                 " sm8750-wifi-ps=1"
+                + usb_mode_args
                 + (" gpu-ifpc=1" if args.gpu_ifpc else "")
                 if project_image else ""
             )

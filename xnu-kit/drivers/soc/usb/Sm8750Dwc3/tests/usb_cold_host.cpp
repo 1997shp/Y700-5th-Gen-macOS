@@ -995,6 +995,127 @@ static void testWhyText()
   CHECK(std::strlen(buf) < sizeof buf - 1);   // all eleven fit in the kernel's buffer
 }
 
+static void testBaldurSm8850()
+{
+  // Verify SM8850 (baldur) board parameterization, 5-rail VRM table, M31 +0x1bc bit 4,
+  // mock_utmi 0x000/0x001 tolerance, gpio61 bypass, and strict 0xe8/0xed repeater safety.
+  const BoardHw bh = sm8750hw::hw(true);
+  CHECK(bh.baldur && bh.smmuBytes == 0x200000 && bh.rscDrv2 == 0x18920000);
+  CHECK(bh.gccUsb30MasterRcg == 0x39034 && bh.gccUsb30MockUtmiRcg == 0x3904c);
+  CHECK(bh.gccUsb3PhyAux == 0x39068 && bh.gccUsb3PhyComAux == 0x3906c && bh.gccUsb3PhyPipe == 0x39070);
+  CHECK(bh.gccCfgNocUsb3Axi == 0x39090 && bh.gccAggreUsb3Axi == 0x39094);
+  CHECK(bh.tcsrUsb2ClkRef == 0x01fd505c && bh.tcsrUsb3ClkRef == 0x01fd504c);
+  CHECK(railCount(true) == 5 && std::strcmp(railTable(true)[0].cmdDb, "L4F_E0") == 0);
+  CHECK(std::strcmp(railTable(true)[1].cmdDb, "L15B_E0") == 0 && std::strcmp(railTable(true)[2].cmdDb, "L5B_E0") == 0);
+  CHECK(std::strcmp(railTable(true)[3].cmdDb, "L1D_E0") == 0 && std::strcmp(railTable(true)[4].cmdDb, "L3D_E0") == 0);
+
+  struct BaldurModel {
+    std::map<uint32_t, uint32_t> gccWord, coreWord, qsWord;
+    std::map<uint32_t, uint8_t> m31Byte;
+    std::map<uint16_t, std::map<uint8_t, uint8_t>> pmic;
+    std::map<uint16_t, int> owner;
+    struct RailModel { uint16_t ppid; bool on; uint16_t mv; } rail[kBaldurRails] = {
+      {0x543, true, 880}, {0x14e, true, 1800}, {0x144, true, 3100}, {0x340, true, 1200}, {0x342, true, 880},
+    };
+    uint32_t clkref = 1, us = 0;
+    bool gpioCalled = false, forceRegWritten = false;
+    unsigned rptEnableWrites = 0, votes = 0;
+    int crumb = 0;
+
+    BaldurModel()
+    {
+      const BoardHw b = sm8750hw::hw(true);
+      gccWord[kGccUsb30Gdsc] = kGdscPwrOn;
+      for (unsigned i = 0; i < kBranchCount; ++i) gccWord[branchTable(true)[i]] = 0x08000001;
+      gccWord[b.gccUsb30MasterRcg + 4] = kRcgMasterCfg;
+      gccWord[b.gccUsb30MockUtmiRcg + 4] = 0x000u;   // TCXO/1 (0x000)
+      gccWord[kGccGpllVote] = kGpll0Vote;
+      gccWord[kGccGpll0Mode] = kPllLockDet;
+      coreWord[dwc3::GSNPSID] = 0x33323030;
+      coreWord[dwc3::GVERSION] = 0x3230302a;
+      coreWord[dwc3::GCTL] = dwc3::GCTL_PRTCAP_DEVICE;
+      coreWord[dwc3::GSTS] = dwc3::GSTS_CURMOD_DEVICE;
+      coreWord[dwc3::GEVNTADRLO] = 0x1000;
+      coreWord[dwc3::DEVTEN] = 1;
+      coreWord[dwc3::DSTS] = dwc3::DSTS_DEVCTRLHLT;
+      for (unsigned i = 0; i < kBaldurRails; ++i) {
+        const uint16_t ppid = rail[i].ppid;
+        owner[ppid] = 0;
+        pmic[ppid][kRegType] = kTypeLdo;
+        pmic[ppid][kRegStatus] = kRegOn;
+        pmic[ppid][kRegEnCtl] = kRegOn;
+        pmic[ppid][kRegVsetLb] = uint8_t(rail[i].mv);
+        pmic[ppid][kRegVsetUb] = uint8_t(rail[i].mv >> 8);
+      }
+      owner[kRepeaterPpid] = 0;
+      pmic[kRepeaterPpid][kRepeaterStatus] = kRptOk;
+      pmic[kRepeaterPpid][kRepeaterEnable] = kRptEnable;
+      pmic[kRepeaterPpid][kRptForceEn5] = 0;
+      pmic[kRepeaterPpid][kRptForceVal5] = 0;
+      m31Byte[kM31UtmiCtrl0] = 1; m31Byte[kM31Common0] = 0x6b; m31Byte[kM31HsCtrl2] = 7;
+    }
+    uint32_t gcc(uint32_t off) { return gccWord[off]; }
+    void gccWrite(uint32_t off, uint32_t v)
+    {
+      gccWord[off] = v;
+      if (off == kGccUsb30Gdsc && !(v & kGdscSwCollapse)) gccWord[off] |= kGdscPwrOn;
+      if ((v & kCbcrClkEnable) && (off == kGccUsb30Master || off == kGccUsb30Sleep || off == kGccUsb30MockUtmi ||
+          off == kBaldurGccCfgNocUsb3Axi || off == kBaldurGccAggreUsb3Axi)) gccWord[off] &= ~kCbcrClkOff;
+      if ((off == kBaldurGccUsb30MasterRcg || off == kBaldurGccUsb30MockUtmiRcg) && (v & kRcgUpdate)) gccWord[off] &= ~kRcgUpdate;
+    }
+    uint32_t tcsr() { return clkref; }
+    void tcsrWrite(uint32_t v) { clkref = v; }
+    uint32_t core(uint32_t off) { return coreWord[off]; }
+    void coreWrite(uint32_t off, uint32_t v) { coreWord[off] = v; }
+    uint32_t m31(uint32_t off) { return m31Byte[off]; }
+    void m31Write(uint32_t off, uint32_t v) { m31Byte[off] = uint8_t(v); }
+    uint32_t qs(uint32_t off) { return qsWord[off]; }
+    bool qsWrite(uint32_t off, uint32_t v) { qsWord[off] = v; return true; }
+    int spmiRead(uint16_t ppid, uint8_t reg, uint8_t *v) { *v = pmic[ppid][reg]; return 0; }
+    int spmiWrite(uint16_t ppid, uint8_t reg, uint8_t v)
+    {
+      if (ppid == kRepeaterPpid && (reg == kRptForceEn5 || reg == kRptForceVal5)) forceRegWritten = true;
+      if (ppid == kRepeaterPpid && reg == kRepeaterEnable) ++rptEnableWrites;
+      pmic[ppid][reg] = v;
+      if (ppid == kRepeaterPpid && reg == kRepeaterEnable) pmic[ppid][kRepeaterStatus] = (v & kRptEnable) ? kRptOk : 0;
+      return 0;
+    }
+    int spmiOwner(uint16_t ppid) { return owner.count(ppid) ? owner[ppid] : -1; }
+    int railVote(unsigned i, uint16_t mv, bool enable)
+    {
+      if (i >= kBaldurRails) return -22;
+      ++votes;
+      rail[i].on = enable;
+      if (enable) rail[i].mv = mv;
+      pmic[rail[i].ppid][kRegStatus] = enable ? kRegOn : 0;
+      pmic[rail[i].ppid][kRegEnCtl] = enable ? kRegOn : 0;
+      return 0;
+    }
+    bool voteLock(bool) { return true; }
+    bool gpio61(uint32_t *, uint32_t *) { gpioCalled = true; return true; }
+    TypeC typec() { return {}; }
+    void udelay(unsigned n) { us += n; }
+    void cold(int step) { crumb = step; }
+    void note(const char *, ...) {}
+  };
+
+  BaldurModel bm;
+  const Inherited inh = inspect(bm, true, false, true);
+  CHECK(!bm.gpioCalled && !inh.gpioRead);
+  CHECK(reasons(inh, true) == 0);   // 0x000 mock_utmi accepted on baldur; 5 rails ok
+  // Even with EN_CTL1 already on, stepRepeater on baldur must not rewrite 0x46 or 0xe8/0xed.
+  Result r = coldStart(bm, kStepsDefault, true);
+  CHECK(r.ok() && r.votes == kBaldurRails && r.rptInit && r.phyInit);
+  CHECK(!bm.forceRegWritten && bm.rptEnableWrites == 0);
+  CHECK((bm.m31Byte[kM31HsDiscEn] & kM31HsDiscEnTxBit) != 0);
+  // If EN_CTL1 was off, baldur enables bit 7 once without touching 0xe8/0xed.
+  bm.pmic[kRepeaterPpid][kRepeaterEnable] = 0;
+  bm.pmic[kRepeaterPpid][kRepeaterStatus] = 0;
+  r = coldStart(bm, kStepsDefault, true);
+  CHECK(r.ok() && r.rptInit && !bm.forceRegWritten && bm.rptEnableWrites == 1);
+  CHECK(bm.pmic[kRepeaterPpid][kRepeaterEnable] == kRptEnable);
+}
+
 int main(int argc, char **argv)
 {
   verbose = argc > 1 && argv[1][0] == 'v';
@@ -1014,6 +1135,7 @@ int main(int argc, char **argv)
   testSharedIdentityBoot();
   testWatch();
   testWhyText();
+  testBaldurSm8850();
   if (failures) {
     std::printf("usb_cold_host: %d FAILED\n", failures);
     return 1;

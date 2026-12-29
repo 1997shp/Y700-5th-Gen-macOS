@@ -373,13 +373,17 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
         c->wire = 2; c->poll_ms = now_ms + 200; return 1;
     }
     payload = (cci >> 8) & 255u;
-    /* This tablet has one connector. Never acknowledge an event for a
-     * connector whose status/source PDOs we did not query. */
-    if (((cci >> 1) & 127u) && ((cci >> 1) & 127u) != c->connector) {
-        sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
-    }
-    if (((cci >> 1) & 127u) && !c->connector_event) {
-        c->connector_event = 1; sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
+    /* Single-connector PPMs reject an event for another connector; multi-connector
+     * PPMs (e.g. baldur's 2 Type-C ports) may report changes on connector 1 or 2. */
+    {
+        const unsigned ev_conn = (cci >> 1) & 127u;
+        if (ev_conn && ev_conn != c->connector &&
+            (c->cap_connectors <= 1 || ev_conn > c->cap_connectors)) {
+            sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
+        }
+        if (ev_conn && !c->connector_event) {
+            c->connector_event = 1; sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
+        }
     }
     notify_resolved = c->notify_pending;
     c->notify_pending = 0;

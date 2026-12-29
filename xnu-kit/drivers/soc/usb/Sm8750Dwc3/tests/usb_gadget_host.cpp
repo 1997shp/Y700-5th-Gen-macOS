@@ -364,7 +364,7 @@ static void goldenDescriptors()
   CHECK(fnv(std::string(reinterpret_cast<const char *>(buf), n)) == 0x12889be8);
   n = qualifierDescriptor(buf, sizeof buf);
   CHECK(fnv(std::string(reinterpret_cast<const char *>(buf), n)) == 0x25c0b27a);
-  static const unsigned strings[7] = {0xa84732ed, 0xa9f877ff, 0x814500d5, 0x6f1e5514, 0xf949fa59, 0xe35ce14e, 0xa5c4af35};
+  static const unsigned strings[7] = {0xa84732ed, 0xa9f877ff, 0xdada4028, 0xffc1595d, 0x5f2a47b0, 0x5b1a9eab, 0xdd3b6b90};
   for (unsigned i = 0; i < 10; ++i) {
     const std::string acm = desc(stringDescriptor, i, kStringCountAcm), all = desc(stringDescriptor, i, kStringCount);
     if (i < 7) CHECK(fnv(acm) == strings[i] && acm == all);
@@ -769,7 +769,7 @@ static void scenario(unsigned P, bool net, bool quiet)
   std::string lang = controlIn(h, g, setupBytes(0x80, 6, 0x0300, 0, 255));
   CHECK(lang.size() == 4 && uint8_t(lang[2]) == 0x09 && uint8_t(lang[3]) == 0x04);
   std::string product = controlIn(h, g, setupBytes(0x80, 6, 0x0302, 0x0409, 255));
-  CHECK(product.size() == 2 + 2 * std::strlen("baldur macOS debug") && product[2] == 'e' && product[3] == 0);
+  CHECK(product.size() == 2 + 2 * std::strlen("baldur macOS debug") && product[2] == 'b' && product[3] == 0);
   std::string truncated = controlIn(h, g, setupBytes(0x80, 6, 0x0302, 0x0409, 2));
   CHECK(truncated.size() == 2);
   std::string qualifier = controlIn(h, g, setupBytes(0x80, 6, 0x0600, 0, 10));
@@ -780,7 +780,7 @@ static void scenario(unsigned P, bool net, bool quiet)
   if (!net) CHECK(stalls(h, g, setupBytes(0x80, 6, 0x0307, 0x0409, 255)));   // the ACM-only device has no string 7
   if (net) {   // the function's name and the Mac's MAC address (iMACAddress: 12 hex digits, UTF-16)
     const std::string name = controlIn(h, g, setupBytes(0x80, 6, 0x0307, 0x0409, 255));
-    CHECK(name.size() == 2 + 2 * std::strlen("baldur network") && name[2] == 'e');
+    CHECK(name.size() == 2 + 2 * std::strlen("baldur network") && name[2] == 'b');
     const std::string mac = controlIn(h, g, setupBytes(0x80, 6, 0x0308, 0x0409, 255));
     CHECK(mac.size() == 26 && uint8_t(mac[0]) == 26 && uint8_t(mac[1]) == 3);
     std::string hex;

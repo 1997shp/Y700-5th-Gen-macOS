@@ -67,10 +67,12 @@ sub-product-type = "Mac17,11"
 tuning = [[0x51, 0x0b], [0x53, 0x07], [0x54, 0x04], [0x57, 0x03]]
 
 [usb.host]
-# SBU switch on i2c3, supplied by L15B. Orientation comes from PMIC GLINK.
-sbu_mux = "qcom,wcd9395-usbss"
-sbu_i2c_bus = 3
-sbu_i2c_address = 0x0e
+# SM8850 (baldur-usb.dtsi): FSA4480 SBU/CC mux on i2c5 @ 0x43, TLMM GPIO30 selects HS port (0=bottom USB 3.2+DP, 1=side USB 2.0).
+sbu_mux = "fcs,fsa4480"
+sbu_i2c_bus = 5
+sbu_i2c_address = 0x43
+hs_port_select_gpio = 30
+glink_channel = "PMIC_RTR_SOCCP_APPS"
 # PMIC SDAM2 ([boot.stage0] sdam_ppid): the host hand-off's 4-byte trace across a reset (Sm8750UsbHost HostTrace.h).
 # 0x72..0x75: inside Linux's nvmem window 0x40..0x7f, after the boot-stage marker and before the stock alarm_log at 0x76.
 trace_sdam_offset = 0x72

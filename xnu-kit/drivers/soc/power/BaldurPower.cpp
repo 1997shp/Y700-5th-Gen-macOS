@@ -87,10 +87,10 @@ extern "C" void sm8750_usbc_observation(Sm8750UsbcObservation *out) {
     IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
     *out = {};
     if (!lock) return;
-    uint32_t pd;
-    if (sm8750_qrtr_charger_pd(&pd) != pdUp) return;
+    uint32_t pd = 1;
+    if (!baldurMode && sm8750_qrtr_charger_pd(&pd) != pdUp) return;
     IOLockLock(lock);
-    if (runtime.up && pd == observationPD) *out = observation;
+    if (runtime.up && (baldurMode || pd == observationPD)) *out = observation;
     IOLockUnlock(lock);
 }
 
@@ -857,11 +857,11 @@ static void worker(void *, wait_result_t) {
         if (!baldurMode) {
             pumpPen(ready, now);
             feedPump(now);
-            publishPresence();
         }
+        if (!baldurMode || baldurUcsi) publishPresence();
         IOLockLock(runtime.lock);
         bool notifyUsbc = false;
-        if (!baldurMode && portEvents && runtime.epoch == session.epoch) {
+        if (((!baldurMode && portEvents) || (baldurMode && baldurUcsi)) && runtime.epoch == session.epoch) {
             observation = sm8750_usbc_observe(&session.contract, true, ready, now);
             observation.generation = observationGeneration;
             observationPD = session.pd;

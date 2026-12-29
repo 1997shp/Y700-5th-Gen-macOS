@@ -223,14 +223,20 @@ slot_width = 32
 sample_rate = 48000
 codec = "wcd9395"
 
+[usb.repeater]
+# PMIH010x eUSB2 repeater @ 0x7fd on SPMI v8 bus 1 (retain UEFI tuning; never write 0xe8/0xed).
+tuning = [[0x51, 0x0b], [0x53, 0x07], [0x54, 0x04], [0x57, 0x03]]
+
 [usb.host]
-# baldur-power.dtsi & baldur-usb.dtsi: bottom port USB 3.2 + DP (connector 0), side port USB 2.0 (connector 1)
+# baldur-power.dtsi & baldur-usb.dtsi: bottom port USB 3.2 + DP (connector 1), side port USB 2.0 (connector 2)
 sbu_mux = "fcs,fsa4480"
 sbu_i2c_bus = 5
 sbu_i2c_address = 0x43
 hs_port_select_gpio = 30
 glink_channel = "PMIC_RTR_SOCCP_APPS"
-ucsi_connector = 0
+ucsi_connector = 1
+trace_sdam_offset = 0x72
+pon_log_ppids = [0x074, 0x075]
 
 [input]
 # baldur-keys.dtsi: Volume Up = TLMM GPIO 101 (active low), Volume Down = PMK8850 RESIN, Power = PMK8850 KPDPWR
