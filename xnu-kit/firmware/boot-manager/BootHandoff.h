@@ -290,6 +290,16 @@ static inline struct boot_menu_decision boot_apply_handoff_policy(
         entry_ids, entry_count, current_default, current_countdown_sec, handoff, 0);
 }
 
+/*
+ * Preserve an explicit `timeout = 0` from unixnu.toml even when the Stage 0
+ * policy would otherwise pause at the menu (`-1`), so Menu.c returns
+ * AutoIndex before drawing a frame (e.g. when an external picker driver runs).
+ */
+static inline int boot_resolve_countdown_sec(int explicit_zero_timeout, int decision_countdown_sec)
+{
+    return (explicit_zero_timeout && decision_countdown_sec < 0) ? 0 : decision_countdown_sec;
+}
+
 /* Inputs observed by UEFI after driver injection to compute the installed-OS bitmap. */
 struct boot_os_probe {
     int have_android;      /* Stage 0 STAGE0_HF_HAVE_ANDROID flag */

@@ -655,6 +655,7 @@ volatile uint32_t gGpuDcvsWant = 0u;
 volatile uint32_t gGpuDcvsOn   = 0u;
 int gGpuDcvsEvt = 0;
 volatile uint32_t gGpuBusyPct  = 0u;
+volatile uint64_t gGpuTotalBusyNs = 0ULL;
 opd2515_power::GpuDcvsState gDcvs = {};
 uint32_t gDcvsSaved[3] = {};
 uint64_t gDcvsLastBusyTicks = 0ULL;
@@ -1874,6 +1875,10 @@ void gpuDcvsTick() {
     if (nowAbs > gDcvsLastAbs) absolutetime_to_nanoseconds(nowAbs - gDcvsLastAbs, &spanNs);
     const uint64_t deltaTicks = (busyNow >= gDcvsLastBusyTicks) ? (busyNow - gDcvsLastBusyTicks) : 0ULL;
     const uint64_t busyNs = (deltaTicks * 625ULL) / 12ULL; // 19.2 MHz XO clock = 52.083 ns/tick
+    if (spanNs > 0ULL) {
+        const uint64_t clampedBusyNs = (busyNs > spanNs) ? spanNs : busyNs;
+        __atomic_fetch_add(&gGpuTotalBusyNs, clampedBusyNs, __ATOMIC_RELAXED);
+    }
     gDcvsLastBusyTicks = busyNow;
     gDcvsLastAbs       = nowAbs;
     if (spanNs == 0ULL) return;
@@ -4992,6 +4997,10 @@ void baldur_gpu_get_diag(BaldurGpuDiag *out) {
     out->acdArmed  = __atomic_load_n(&gGpuAcdArmed, __ATOMIC_ACQUIRE);
     out->llccOn    = __atomic_load_n(&gGpuLlccOn, __ATOMIC_ACQUIRE);
     out->gxOn      = gt.gxOn;
+}
+
+uint64_t baldur_gpu_total_busy_ns(void) {
+    return __atomic_load_n(&gGpuTotalBusyNs, __ATOMIC_ACQUIRE);
 }
 
 static volatile uint32_t gPendingGpuOpp = 0u;

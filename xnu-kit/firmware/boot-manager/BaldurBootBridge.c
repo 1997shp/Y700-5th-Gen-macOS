@@ -460,7 +460,8 @@ VOID BaldurApplyStage0Handoff(UNIXNU_CONFIG *Config)
     FreePool(Ids);
 
     Config->DefaultIndex = Decision.default_index;
-    Config->Timeout      = (INTN)Decision.menu_countdown_sec;
+    Config->Timeout      = (INTN)boot_resolve_countdown_sec(
+        mConfiguredTimeout == 0, Decision.menu_countdown_sec);
     if (Decision.notice != NULL) {
         AsciiStrCpyS(Config->Notice, sizeof(Config->Notice), Decision.notice);
     }

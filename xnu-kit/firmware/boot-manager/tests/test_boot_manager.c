@@ -193,6 +193,15 @@ static void test_handoff_menu_policy(void)
     assert(d.menu_countdown_sec == -1);
     at = boot_select_auto_target(triple_ids, 6, d.default_index, 0ULL, &h, 0, STAGE0_OS_ALL_MASK);
     assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 0U);
+
+    /* Explicit unixnu.toml timeout=0 is preserved (never overridden to -1) across
+     * policy -1 decisions (menu key, clear_err, pause), while non-zero configs
+     * still honor the -1 pause/menu override. */
+    assert(boot_resolve_countdown_sec(1, d.menu_countdown_sec) == 0);
+    assert(boot_resolve_countdown_sec(1, 0) == 0);
+    assert(boot_resolve_countdown_sec(0, d.menu_countdown_sec) == -1);
+    assert(boot_resolve_countdown_sec(0, 3) == 3);
+    assert(boot_resolve_countdown_sec(0, 0) == 0);
 }
 
 static int bm_sdam_read8(void *ctx, stage0_u8 reg, stage0_u8 *val)

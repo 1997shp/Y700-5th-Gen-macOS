@@ -87,6 +87,52 @@ cp -r "$ROOT/firmware/baldur/Platforms/Lenovo/baldurPkg" "$WORK/Mu-Silicium/Plat
 cp "$ROOT/firmware/baldur/Resources/Configs/baldur.toml" "$WORK/Mu-Silicium/Resources/Configs/baldur.toml"
 cp "$ROOT/firmware/baldur/Resources/DTBs/baldur.dtb" "$WORK/Mu-Silicium/Resources/DTBs/baldur.dtb"
 
+UNIXNU_MENU_C="$WORK/UniXNU/package/UniXNUPkg/Library/UniXNULib/Menu.c"
+if [[ -f "$UNIXNU_MENU_C" ]]; then
+  python3 - "$UNIXNU_MENU_C" <<'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+menu_path = Path(sys.argv[1])
+src = menu_path.read_text(encoding="utf-8")
+
+draw_pat = re.compile(r"^[ \t]*UniXNUUiDrawFrame\s*\(\s*Ui\s*,\s*Config\s*\)\s*;", re.MULTILINE)
+zero_pat = re.compile(
+    r"(^[ \t]*if\s*\(\s*RemainingMs\s*==\s*0\s*\)\s*\{[^}]*?return\s+Config->DefaultIndex\s*;\s*\}[ \t]*\r?\n)",
+    re.MULTILINE | re.DOTALL,
+)
+timeout0_pat = re.compile(r"Config->Timeout\s*==\s*0")
+
+draw_m = draw_pat.search(src)
+if not draw_m:
+    sys.exit(f"ERROR: UniXNUUiDrawFrame (Ui, Config); not found in {menu_path}")
+
+zero_m = zero_pat.search(src)
+timeout0_m = timeout0_pat.search(src)
+if zero_m and zero_m.start() < draw_m.start():
+    print(f"UniXNU Menu.c already patched (timeout=0 skips UniXNUUiDrawFrame): {menu_path}")
+elif timeout0_m and timeout0_m.start() < draw_m.start():
+    print(f"UniXNU Menu.c already handles Config->Timeout == 0 before UniXNUUiDrawFrame: {menu_path}")
+elif zero_m:
+    block = zero_m.group(1)
+    before = src[:zero_m.start()]
+    after = src[zero_m.end():]
+    if before.endswith("\n\n") and after.startswith("\n"):
+        after = after[1:]
+    without_zero = before + after
+    draw_m2 = draw_pat.search(without_zero)
+    assert draw_m2 is not None
+    patched = without_zero[:draw_m2.start()] + block + "\n" + without_zero[draw_m2.start():]
+    menu_path.write_text(patched, encoding="utf-8")
+    print(f"Patched UniXNU Menu.c (timeout=0 returns Config->DefaultIndex before UniXNUUiDrawFrame): {menu_path}")
+else:
+    sys.exit(f"ERROR: if (RemainingMs == 0) return Config->DefaultIndex block not found in {menu_path}")
+PYEOF
+else
+  echo "WARN: $UNIXNU_MENU_C not found; skipped UniXNU timeout=0 Menu.c patch"
+fi
+
 docker run --rm \
   "${PROXY_ENV[@]}" \
   -e "BALDUR_RAM_GB=${RAM_GB}" \
