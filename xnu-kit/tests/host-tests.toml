@@ -1649,6 +1649,28 @@ done
 
 # Without -Werror: the upstream Video headers it includes do not build warning-free with GCC.
 [[test]]
+name = "video-vt-programs"
+paths = [
+  "drivers/soc/video/",
+  "boards/baldur/board.toml",
+  "pins/vendor-firmware.lock.toml",
+]
+run = '''
+python3 drivers/soc/video/video-pin.py boards/baldur/board.toml pins/vendor-firmware.lock.toml "$OUT/BaldurVideoBoard.h"
+# The test brings its own few pieces of the kernel along.
+mkdir -p "$OUT/stubs/IOKit" "$OUT/stubs/libkern/c++" "$OUT/stubs/pexpert" "$OUT/stubs/sys" "$OUT/stubs/kern"
+for h in IOKit/IOService.h IOKit/IOUserClient.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOSharedDataQueue.h IOKit/IOLib.h \
+  libkern/c++/OSMetaClass.h pexpert/pexpert.h sys/sysctl.h sys/proc.h kern/task.h; do
+  : > "$OUT/stubs/$h"
+done
+c++ -std=c++17 -O1 -Wall -Wextra -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT/stubs" -I"$OUT" -Idrivers/soc/video -Idrivers/soc/video/vt -Idrivers/common/mdt -Idrivers/common/scm -Idrivers/common/include \
+  drivers/soc/video/tests/vt_user_client_host.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+# Without -Werror: the upstream Video headers it includes do not build warning-free with GCC.
+[[test]]
 name = "video-encode"
 paths = [
   "drivers/soc/video/",
