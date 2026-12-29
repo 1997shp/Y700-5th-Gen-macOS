@@ -2,6 +2,7 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro @ 2438556c77c90c22c7b76e57eb8b40c44b35f1af, package/NativeRamBlock/NativeRamBlock.cpp
 // leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
 #include <LogLine.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -74,6 +75,8 @@ int native_ufs_store_unmap(uint64_t, uint64_t);
 // failed store sync sends it (its suspend then leaves the link up).
 IOService *native_ufs_power_parent(void);
 void native_ufs_power_veto(const char *who);
+IONotifier *native_ufs_restart_notifier(IOService *disk);
+void native_ufs_restart_after_sync(bool synced);
 // Diagnostics. state: 0 off, 1 blank (read-only probe), 2 resumed, 3 fresh, 4 refused/failed, 5 degraded after an I/O error,
 // 6 resumed read-only (probe), 7 kept (another seed's store, untouched; Data volatile). header: persist::checkHeader result.
 // flags: the header's extension flags (1 self-contained); store_tag: the first 4 bytes of the store's seed digest;
@@ -204,6 +207,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
   bool storeAttached = false;
   // A system sleep (native-ufs-suspend=1): off syncs the store and holds new requests, on releases them (PowerHold.h).
   DataPowerHold power;
+  IONotifier *restartNotifier = nullptr;
   bool pmInitialized = false, powerJoined = false, powerSeenOn = false;   // powerSeenOn: the first on came (an off before it is no system sleep)
   uint64_t powerWaits = 0;
   // Direct mode (the store is open read-write): changed pages live in the store window only, never in RAM; reads of them go to the
@@ -1289,6 +1293,7 @@ BlockIOResult NativeRamBlock::transfer(IOMemoryDescriptor *buffer, UInt64 block,
 
 void NativeRamBlock::stop(IOService *provider)
 {
+  if (restartNotifier) { restartNotifier->remove(); restartNotifier = nullptr; }
   if (pmInitialized) { PMstop(); pmInitialized = false; powerJoined = false; }
   if (gate) {
     IOLockLock(gate);
@@ -1521,6 +1526,7 @@ void NativeRamBlock::joinPower()
     // systemWillShutdown() to flush write-back data and dirty bitmap blocks before halt/reboot.
     if (IOPlatformExpert *platform = IOService::getPlatform()) {
       platform->PMRegisterDevice(getProvider(), this);
+      restartNotifier = native_ufs_restart_notifier(this);
     }
     return;
   }
@@ -1534,6 +1540,7 @@ void NativeRamBlock::joinPower()
   }
   changePowerStateTo(sm8750power::kOn);
   powerJoined = true;
+  restartNotifier = native_ufs_restart_notifier(this);
   IOLog("NativeRamBlock: power: native-ufs-suspend=1: the Data disk is NativeUfs's power child (a sleep syncs its store and holds "
         "its requests before the link goes down, and releases them once the link is back)\n");
 }
@@ -1546,7 +1553,9 @@ void NativeRamBlock::systemWillShutdown(IOOptionBits specifier)
     needSync = online && direct && overlay.active && !overlay.readOnly && !power.held;
     IOLockUnlock(gate);
   }
-  if (needSync) doSynchronizeCache();
+  const bool synced = needSync && doSynchronizeCache() == kIOReturnSuccess;
+  if (restartNotifier && specifier == kIOMessageSystemWillRestart)
+    native_ufs_restart_after_sync(synced && !__atomic_load_n(&directFailed, __ATOMIC_ACQUIRE));
   IOBlockStorageDevice::systemWillShutdown(specifier);
 }
 

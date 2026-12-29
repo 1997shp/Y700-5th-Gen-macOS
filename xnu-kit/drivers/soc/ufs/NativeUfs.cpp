@@ -18,6 +18,9 @@
 #include <libkern/c++/OSIterator.h>
 #include <IOKit/IOBSD.h>
 #include <sys/sysctl.h>
+#include <sys/reboot.h>
+#include <sys/mount.h>
+#include <IOKit/IOMessage.h>
 #include <sys/errno.h>
 
 #include "../../common/block-io/DiskIdentity.h"
@@ -1869,30 +1872,8 @@ static IOReturn slotStatusToIOReturn (baldur_slot::Status st)
   return kIOReturnError;
 }
 
-IOReturn NativeUfs::setProperties (OSObject *properties)
+static baldur_slot::SlotIo slotIo (void)
 {
-  OSDictionary *dict = OSDynamicCast (OSDictionary, properties);
-  if (!dict) return IOService::setProperties (properties);
-  OSObject *reqObj = dict->getObject ("baldur-force-slot-a");
-  if (!reqObj) return IOService::setProperties (properties);
-
-  const bool isRoot = (callerPrivilege (current_task ()) == CallerPrivilege::Root);
-  OSNumber *reqNum = OSDynamicCast (OSNumber, reqObj);
-  const uint64_t reqVal = reqNum ? reqNum->unsigned64BitValue () : 0;
-  const baldur_slot::RequestAction act = baldur_slot::judgeSlotRequest (true, isRoot, reqNum != nullptr, reqVal);
-  if (act == baldur_slot::RequestAction::NotPrivileged) {
-    IOLog ("NativeUfs: force-slot-a refused: caller is not root\n");
-    return kIOReturnNotPrivileged;
-  }
-  if (act != baldur_slot::RequestAction::Execute && act != baldur_slot::RequestAction::DryRun) {
-    return kIOReturnBadArgument;
-  }
-  if (!gSlotSwitchLock || !gHost.ready || gHost.down || hostAsyncDown ()) {
-    setProperty ("baldur-slot-a-status", "err(not-ready) reason=host-not-ready");
-    return kIOReturnNotReady;
-  }
-
-  const bool dryRun = (act == baldur_slot::RequestAction::DryRun);
   baldur_slot::SlotIo io = {};
 #if NATIVE_UFS_DATA_WRITES
   io.writesEnabled = true;
@@ -1926,9 +1907,93 @@ IOReturn NativeUfs::setProperties (OSObject *properties)
   io.free4k = [] (void *, void *ptr, size_t bytes) {
     if (ptr) IOFreeAligned (ptr, bytes);
   };
+  return io;
+}
 
+static baldur_slot::MenuRestart gMenuRestart;
+
+static bool restartStorageReady (void)
+{
+  if (!gHost.ready || gHost.down || hostAsyncDown () || hostAsyncRecovering () ||
+      gPower.state != UfsPower::On || !gSlotLock || !IOLockTryLock (gSlotLock)) return false;
+  const bool idle = !gHostHeld && gSlotPool.isIdle () && !gSlotWaitHead && !hostOutstandingMask ();
+  IOLockUnlock (gSlotLock);
+  return idle;
+}
+
+static IOReturn menuPowerMessage (void *, void *, UInt32 type, IOService *, void *, vm_size_t)
+{
+  if (type == kIOMessageSystemPagingOff) {
+    gMenuRestart.pagingOff (thread_tid (current_thread ()));
+  } else if (type == kIOMessageSystemWillRestart) {
+    gMenuRestart.willRestart (thread_tid (current_thread ()), get_system_inshutdown (),
+                              vfs_shutdown_finished (), panic_active ());
+  }
+  return kIOReturnSuccess;
+}
+
+// Register only after IOBSD and the writable Data disk are ready. NativeUfs
+// itself can start before the PM root exists. The disk owns this notifier.
+extern "C" IONotifier *native_ufs_restart_notifier (IOService *disk)
+{
+  unsigned menu = 0;
+  if (!PE_parse_boot_argn ("baldur-menu", &menu, sizeof (menu)) || menu != 1 || storeMode () != 2) return nullptr;
+  IONotifier *notifier = nullptr;
+  if (IOService::getPMRootDomain ()) notifier = registerPrioritySleepWakeInterest (menuPowerMessage, disk);
+  disk->setProperty ("baldur-restart-menu", notifier ? "enabled" : "unavailable");
+  IOLog ("NativeUfs: restart menu %s\n", notifier ? "enabled" : "unavailable");
+  return notifier;
+}
+
+// The priority notification identifies a normal restart. Only the Data disk's
+// later shutdown callback can confirm the write-back bitmap reached the media.
+extern "C" void native_ufs_restart_after_sync (bool synced)
+{
+  if (panic_active () || !ml_get_interrupts_enabled () || !gSlotSwitchLock || !IOLockTryLock (gSlotSwitchLock)) return;
+  if (!gMenuRestart.takeAfterSync (synced)) {
+    IOLockUnlock (gSlotSwitchLock);
+    return;
+  }
+  if (restartStorageReady ()) {
+    auto io = slotIo ();
+    const auto result = baldur_slot::executeMenuOnce (io, false);
+    char status[256];
+    result.formatStatus (status, sizeof (status));
+    IOLog ("NativeUfs: restart menu: %s\n", status);
+  } else {
+    IOLog ("NativeUfs: restart menu skipped, storage busy\n");
+  }
+  IOLockUnlock (gSlotSwitchLock);
+}
+
+IOReturn NativeUfs::setProperties (OSObject *properties)
+{
+  OSDictionary *dict = OSDynamicCast (OSDictionary, properties);
+  if (!dict) return IOService::setProperties (properties);
+  OSObject *reqObj = dict->getObject ("baldur-force-slot-a");
+  if (!reqObj) return IOService::setProperties (properties);
+
+  const bool isRoot = (callerPrivilege (current_task ()) == CallerPrivilege::Root);
+  OSNumber *reqNum = OSDynamicCast (OSNumber, reqObj);
+  const uint64_t reqVal = reqNum ? reqNum->unsigned64BitValue () : 0;
+  const baldur_slot::RequestAction act = baldur_slot::judgeSlotRequest (true, isRoot, reqNum != nullptr, reqVal);
+  if (act == baldur_slot::RequestAction::NotPrivileged) {
+    IOLog ("NativeUfs: force-slot-a refused: caller is not root\n");
+    return kIOReturnNotPrivileged;
+  }
+  if (act != baldur_slot::RequestAction::Execute && act != baldur_slot::RequestAction::DryRun) {
+    return kIOReturnBadArgument;
+  }
+  if (!gSlotSwitchLock || !gHost.ready || gHost.down || hostAsyncDown ()) {
+    setProperty ("baldur-slot-a-status", "err(not-ready) reason=host-not-ready");
+    return kIOReturnNotReady;
+  }
+
+  const bool dryRun = (act == baldur_slot::RequestAction::DryRun);
+  auto io = slotIo ();
   IOLockLock (gSlotSwitchLock);
   const baldur_slot::Result res = baldur_slot::executeForceSlotA (io, dryRun);
+  if (!dryRun && res.succeeded ()) gMenuRestart.requestAndroid ();
   IOLockUnlock (gSlotSwitchLock);
 
   char statusBuf[256];

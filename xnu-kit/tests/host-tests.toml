@@ -1743,7 +1743,14 @@ run = '''
 # machdep.native_ufs_fault_test is registered at one place only, behind native-ufs-fault-test=1.
 test "$(grep -c 'registerFaultTest ();' drivers/soc/ufs/NativeUfs.cpp)" = 1
 grep -q 'if (started && PE_parse_boot_argn ("native-ufs-fault-test", &faultTest, sizeof (faultTest)) && faultTest == 1) registerFaultTest ();' drivers/soc/ufs/NativeUfs.cpp
-test "$(grep -c 'sysctl_register_oid' drivers/soc/ufs/NativeUfs.cpp)" = 1
+# Y700 also publishes baldur_diag. Require one registration per handler and no other write endpoint.
+source=drivers/soc/ufs/NativeUfs.cpp
+test "$(grep -c 'sysctl_register_oid' "$source")" = 2
+for handler in FaultTest BaldurDiag; do
+  block=$(sed -n "/^static void register$handler (void)/,/^}/p" "$source")
+  test "$(grep -Fc 'sysctl_register_oid (&oid);' <<< "$block")" = 1
+  test "$(grep -Fc "oid.oid_handler = sysctl$handler;" <<< "$block")" = 1
+done
 '''
 
 [[test]]

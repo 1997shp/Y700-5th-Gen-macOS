@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host ASan+UBSan unit tests for BaldurSlotSwitch.h (LUN 4 Force-Slot-A CRC32-verified GPT helper).
+// Host ASan+UBSan unit tests for BaldurSlotSwitch.h (LUN 4 CRC32-verified GPT helper).
 #include "../BaldurSlotSwitch.h"
 
 #include <cassert>
@@ -877,8 +877,212 @@ void testStaleBackupGptRepairFromValidPrimary ()
   }
 }
 
+// Reproduce the two extra A/B pairs whose active bits were changed by ABL.
+// All four entries and boot_b exist in both arrays before the ABL handoff.
+void seedMenuPairs (MockUfs &m, const Lun4Fixture &f, bool stale)
+{
+  const unsigned indices[] = {20, 41, 62, 82};
+  const char *names[] = {"qtvm_dtbo_a", "pvmfw_signed_a", "qtvm_dtbo_b", "pvmfw_signed_b"};
+  std::vector<uint8_t> entries = f.entries;
+  for (unsigned i = 0; i < 4; ++i) {
+    makeEntry (entries.data () + indices[i] * kEntryBytes, kPtnSwapGuid, indices[i],
+               200000 + i, 200000 + i, i < 2 ? 0u : 4u, 0u, names[i]);
+  }
+  for (uint64_t lba : {uint64_t (1), f.altLba}) {
+    auto *hdr = m.blocks[4][lba].data ();
+    wr32 (hdr + 88, crc32 (entries.data (), f.entryCount * kEntryBytes));
+    wr32 (hdr + 16, headerCrc32 (hdr, kMinHeaderBytes));
+  }
+  for (uint32_t i = 0; i < f.entryBlocks; ++i) {
+    m.putBlock (4, f.priEntLba + i, entries.data () + i * kSectorBytes);
+  }
+  if (stale) {
+    entries[f.idxB * kEntryBytes + kAttr6Offset] = 0x0fu;
+    for (unsigned idx : indices) entries[idx * kEntryBytes + kAttr6Offset] ^= 4u;
+  }
+  for (uint32_t i = 0; i < f.entryBlocks; ++i) {
+    m.putBlock (4, f.bakEntLba + i, entries.data () + i * kSectorBytes);
+  }
+}
+
+void testMenuOnce ()
+{
+  for (unsigned diff : {0u, 1u, 5u}) {
+    MockUfs m, expected;
+    populateSecondaryLuns (m, true);
+    populateSecondaryLuns (expected, true);
+    const auto f = buildLun4Fixture (m, 128, true, 0x7bu, 0x07u);
+    const auto armed = buildLun4Fixture (expected, 128, true, 0x7bu, 0x0fu);
+    if (diff == 1u) m.blocks[4][f.bakEntLba + 1][21 * kEntryBytes + kAttr6Offset] = 0x0fu;
+    if (diff == 5u) {
+      seedMenuPairs (m, f, true);
+      seedMenuPairs (expected, armed, false);
+    }
+    auto io = m.makeIo ();
+    const Result probe = executeMenuOnce (io, true);
+    assert (probe.status == Status::DryRunOk && probe.plan == SwitchPlan::MenuOnce);
+    assert (probe.bakDiffBytes == diff && probe.bakStale == (diff != 0u));
+    assert (probe.origA6 == 0x7bu && probe.newA6 == 0x7bu);
+    assert (probe.origB6 == 0x07u && probe.newB6 == 0x0fu);
+    assert (m.armCalls == 0 && m.writeCount == 0 && m.liveAllocs == 0);
+    const Result applied = executeMenuOnce (io, false);
+    assert (applied.status == Status::Ok && m.blocks == expected.blocks);
+    assert (m.writeCount == 10 && m.syncCount == 2 && !m.armed);
+    assert (m.writeLog.front ().lba == f.bakEntLba && m.writeLog[3].lba == f.priEntLba);
+    char status[256];
+    applied.formatStatus (status, sizeof (status));
+    assert (std::string (status).find ("ok plan=menu-once") == 0);
+    assert (executeMenuOnce (io, false).status == Status::AlreadyArmed);
+    assert (m.armCalls == 1 && m.writeCount == 10 && m.liveAllocs == 0);
+    assert (executeForceSlotA (io, false).newB6 == 0x07u);
+  }
+}
+
+void testMenuOnceRefusals ()
+{
+  MockUfs valid;
+  populateSecondaryLuns (valid, true);
+  const auto f = buildLun4Fixture (valid, 128, true, 0x7bu, 0x07u);
+  auto refused = [] (MockUfs &m) {
+    const auto unchanged = m.blocks;
+    auto io = m.makeIo ();
+    assert (executeMenuOnce (io, true).status == Status::InvalidGpt);
+    assert (executeMenuOnce (io, false).status == Status::InvalidGpt);
+    assert (m.armCalls == 0 && m.syncCount == 0 && m.writeCount == 0);
+    assert (m.blocks == unchanged && m.liveAllocs == 0);
+  };
+  MockUfs m = valid;
+  m.bootLunOk = false;
+  refused (m);
+  m = valid;
+  m.bootLun = 1;
+  refused (m);
+  for (unsigned lun : {0u, 1u, 2u}) {
+    m = valid;
+    m.blocks.erase (lun);
+    refused (m);
+    m = valid;
+    m.blocks[lun][2][16] ^= 1u; // Header CRC still matches, array CRC does not.
+    refused (m);
+
+    // A duplicate outside the first sector must also invalidate an otherwise valid GPT.
+    m = valid;
+    auto *header = m.blocks[lun][1].data ();
+    auto entries = m.blocks[lun][2];
+    entries.resize (2 * kSectorBytes);
+    auto publish = [&] {
+      wr32 (header + 80, 64);
+      wr32 (header + 88, crc32 (entries.data (), entries.size ()));
+      wr32 (header + 16, headerCrc32 (header, kMinHeaderBytes));
+      m.putBlock (lun, 3, entries.data () + kSectorBytes);
+    };
+    publish ();
+    auto probe = m.makeIo ();
+    assert (executeMenuOnce (probe, true).status == Status::DryRunOk);
+    memcpy (entries.data () + kSectorBytes, entries.data () + (lun == 0 ? 7u : 0u) * kEntryBytes, kEntryBytes);
+    publish ();
+    refused (m);
+  }
+  for (unsigned idx : {0u, 42u}) {
+    m = valid;
+    auto duplicate = f;
+    memcpy (duplicate.entries.data () + kEntryBytes, f.entries.data () + idx * kEntryBytes, kEntryBytes);
+    seedMenuPairs (m, duplicate, false);
+    refused (m);
+  }
+  m = valid;
+  // Index 82 looks like pvmfw_signed_b but is outside this table's CRC-covered entries.
+  const auto padded = buildLun4Fixture (m, 82, true, 0x7bu, 0x07u);
+  seedMenuPairs (m, padded, true);
+  refused (m);
+  m = valid;
+  populateSecondaryLuns (m, false);
+  refused (m);
+  m = valid;
+  buildLun4Fixture (m, 128, false, 0x7bu, 0x07u);
+  refused (m);
+  buildLun4Fixture (m, 128, true, 0x7bu, 0x07u, false);
+  refused (m);
+  for (uint8_t a : {0x7fu, 0x43u, 0x3bu, 0xfbu, 0x79u}) {
+    buildLun4Fixture (m, 128, true, a, 0x07u);
+    refused (m);
+  }
+  buildLun4Fixture (m, 128, true, 0x7bu, 0x3fu);
+  refused (m);
+  m = valid;
+  m.blocks[4][f.altLba][16] ^= 1u;
+  refused (m);
+  m = valid;
+  m.blocks[4][f.priEntLba][16] ^= 1u;
+  refused (m);
+  m = valid;
+  seedMenuPairs (m, f, true);
+  auto &backup = m.blocks[4][f.bakEntLba];
+  // Same number of differences as the tablet, but a partition start changed.
+  backup[20 * kEntryBytes + kAttr6Offset] = 0u;
+  backup[20 * kEntryBytes + 32] ^= 1u;
+  refused (m);
+  backup[20 * kEntryBytes + 32] ^= 1u;
+  backup[20 * kEntryBytes + kAttr6Offset] = 0x7fu;
+  refused (m);
+  m = valid;
+  m.writesEnabled = false;
+  auto io = m.makeIo ();
+  assert (executeMenuOnce (io, false).status == Status::NotWritable && m.armCalls == 0);
+  m = valid;
+  m.corruptReadbackBakEnt = true;
+  io = m.makeIo ();
+  assert (executeMenuOnce (io, false).status == Status::VerifyFailed && !m.armed && m.liveAllocs == 0);
+}
+
+void testMenuRestart ()
+{
+  MenuRestart state;
+  assert (!state.takeAfterSync (true)); // Shutdown without WillRestart.
+  auto attempt = [&] (uint64_t tid, bool shuttingDown, bool finished, bool panic, bool synced) {
+    state.willRestart (tid, shuttingDown, finished, panic);
+    return state.takeAfterSync (synced);
+  };
+  assert (!attempt (0, true, true, false, true));
+  assert (!attempt (10, true, true, false, true));
+  state.pagingOff (10);
+  assert (!attempt (10, false, true, false, true));
+  assert (!attempt (10, true, false, false, true));
+  assert (!attempt (10, true, true, true, true));
+  assert (!attempt (11, true, true, false, true));
+  assert (!attempt (10, true, true, false, false));
+  assert (!state.takeAfterSync (true));
+  assert (attempt (10, true, true, false, true));
+  assert (!state.takeAfterSync (true));
+  state.willRestart (10, true, true, false);
+  state.requestAndroid ();
+  assert (!state.takeAfterSync (true));
+  assert (!attempt (10, true, true, false, true));
+  for (uint8_t a : {0x72u, 0x73u, 0x7au, 0x7bu}) {
+    MockUfs m;
+    populateSecondaryLuns (m, true);
+    auto f = buildLun4Fixture (m, 128, true, a, 0x07u);
+    auto io = m.makeIo ();
+    for (int cycle = 0; cycle < 6; ++cycle) {
+      Result result = executeMenuOnce (io, false);
+      assert (result.status == Status::Ok && result.newA6 == a && result.newB6 == 0x0fu);
+      // ABL consumes B's only try in the primary table and leaves the backup intact.
+      f.entries[f.idxB * kEntryBytes + kAttr6Offset] = 0x07u;
+      for (unsigned i = 0; i < f.entryBlocks; ++i)
+        m.putBlock (4, f.priEntLba + i, f.entries.data () + i * kSectorBytes);
+      auto *h = m.blocks[4][1].data ();
+      wr32 (h + 88, crc32 (f.entries.data (), f.entries.size ()));
+      wr32 (h + 16, headerCrc32 (h, kMinHeaderBytes));
+    }
+    assert (m.syncCount == 12 && !m.armed && m.liveAllocs == 0);
+  }
+}
+
 int main ()
 {
+  testMenuRestart ();
+  testMenuOnce ();
+  testMenuOnceRefusals ();
   testSlotBWithoutTries1 ();
   testNormalBaldurSetTries1AlreadyArmed ();
   testUnhealthyBootAAndSelfHealMismatch ();
@@ -890,6 +1094,6 @@ int main ()
   testWriteGateBoundaries ();
   testReadbackVerificationFailures ();
   testPrivilegeAndRequestPolicy ();
-  std::printf ("slot_switch_host: ALL 11 TEST GROUPS PASSED\n");
+  std::printf ("slot_switch_host: ALL 14 TEST GROUPS PASSED\n");
   return 0;
 }

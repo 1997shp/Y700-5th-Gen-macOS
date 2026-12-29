@@ -476,9 +476,7 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
                         /sbin/reboot
                         ;;
                     force-slot-a-reboot)
-                        /opt/baldur/libexec/baldur-osk --force-slot-a >>/tmp/baldur-osk-0.log 2>&1 || :
-                        /bin/sync
-                        /sbin/reboot
+                        /opt/baldur/libexec/baldur-osk --reboot-android >>/tmp/baldur-osk-0.log 2>&1 || :
                         ;;
                     shutdown)
                         /bin/sync
