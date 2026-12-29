@@ -30,6 +30,9 @@ struct BaldurGpuDiag {
     uint32_t retired;
     uint32_t irqs;
     uint32_t cb0Fsr;
+    uint32_t smmuFaults;
+    uint32_t lastFaultFsr;
+    uint32_t stalls;
     uint32_t acdArmed;
     uint32_t llccOn;
     uint32_t gxOn;

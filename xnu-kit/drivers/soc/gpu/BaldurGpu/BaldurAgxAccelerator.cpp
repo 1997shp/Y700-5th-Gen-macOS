@@ -4959,6 +4959,9 @@ agx_attach_baldur_diag(OSDictionary * table)
 	agx_set_u32(table, "BaldurGpuFencesRetired", diag.retired);
 	agx_set_u32(table, "BaldurGpuIrqs", diag.irqs);
 	agx_set_u32(table, "BaldurGpuCb0Fsr", diag.cb0Fsr);
+	agx_set_u32(table, "BaldurGpuSmmuFaults", diag.smmuFaults);
+	agx_set_u32(table, "BaldurGpuLastFaultFsr", diag.lastFaultFsr);
+	agx_set_u32(table, "BaldurGpuStalls", diag.stalls);
 	agx_set_u32(table, "BaldurGpuAcd", diag.acdArmed);
 	agx_set_u32(table, "BaldurGpuLlcc", diag.llccOn);
 	agx_set_u32(table, "BaldurGpuGxOn", diag.gxOn);

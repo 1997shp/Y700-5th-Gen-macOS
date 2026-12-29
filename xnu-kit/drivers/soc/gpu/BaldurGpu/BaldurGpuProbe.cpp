@@ -2251,6 +2251,7 @@ constexpr uint32_t kCpNop                 = 0x10u;
 constexpr uint32_t kCpWaitMemWrites       = 0x12u;
 constexpr uint32_t kCpWaitTimestamp       = 0x14u;
 constexpr uint32_t kCpThreadControl       = 0x17u;
+constexpr uint32_t kCpResetContextState   = 0x1fu;
 constexpr uint32_t kCpWaitForIdle         = 0x26u;
 constexpr uint32_t kCpMemWrite            = 0x3du;
 constexpr uint32_t kCpIndirectBuffer      = 0x3fu;
@@ -2261,9 +2262,13 @@ constexpr uint32_t kCpSetMarker           = 0x65u;
 constexpr uint32_t kCpSetSecureMode       = 0x66u;
 constexpr uint32_t kCpMemcpy              = 0x75u;
 
+constexpr uint32_t kResetContextAll       = 0x0fu;  // CLEAR_ON_CHIP_TS | CLEAR_RESOURCE_TABLE | CLEAR_BV_BR_COUNTER | RESET_GLOBAL_LOCAL_TS
 constexpr uint32_t kEvCcuInvalidateDepth  = 0x18u;
 constexpr uint32_t kEvCcuInvalidateColor  = 0x19u;
+constexpr uint32_t kEvLrzCacheFlush       = 0x26u;
 constexpr uint32_t kEvCacheClean          = 0x31u;
+constexpr uint32_t kEvCacheFlush7         = 0x32u;
+constexpr uint32_t kEvCacheInvalidate7    = 0x33u;
 constexpr uint32_t kEv7WriteEnabled       = 1u << 27;
 constexpr uint32_t kEv7Irq                = 1u << 31;
 constexpr uint32_t kThreadSync            = 1u << 31;
@@ -2427,6 +2432,9 @@ volatile bool gApertureOk = false;
 uint32_t gCurSpace = kSpaceKernel;
 volatile uint32_t gRestartLost = 0;
 volatile uint32_t gRestartDone = 0;
+volatile uint32_t gSmmuFaultCount = 0;
+volatile uint32_t gLastFaultFsr = 0;
+volatile uint32_t gStallCount = 0;
 volatile SharedStatLine *gStatLine = nullptr;
 volatile BaldurFencePage *gFencePage = nullptr;
 volatile uint32_t gStatSeq = 0;
@@ -3486,6 +3494,12 @@ void ringTableSwitch(uint64_t ttbrPa, uint32_t asid) {
     ringPkt7(kCpWaitForIdle, 0);
     ringPkt7(kCpThreadControl, 1);
     ringPush(kThreadSync | kThreadBoth);
+    ringPkt7(kCpResetContextState, 1);
+    ringPush(kResetContextAll);
+    ringPkt7(kCpThreadControl, 1);
+    ringPush(kThreadSync | kThreadBoth);
+    ringPkt7(kCpEventWrite7, 1);
+    ringPush(kEvLrzCacheFlush);
     ringPkt7(kCpSmmuTableUpdate, 4);
     ringPush(static_cast<uint32_t>(ttbrPa));
     ringPush((static_cast<uint32_t>(ttbrPa >> 32) & 0xffffu) | (asid << 16));
@@ -4192,10 +4206,16 @@ void runGpuProbe(void *arg, wait_result_t) {
                         const uint32_t fsr = smmuReadable() ? rd32(gSmmu + smmuCb(0) + kCbFsr) : 0u;
                         if ((fsr & kFsrAll) && fsr != lastLoggedFsr) {
                             lastLoggedFsr = fsr;
+                            const uint32_t farHi = rd32(gSmmu + smmuCb(0) + kCbFar + 4);
+                            const uint32_t farLo = rd32(gSmmu + smmuCb(0) + kCbFar);
+                            const uint32_t fsynr0 = rd32(gSmmu + smmuCb(0) + kCbFsynr0);
+                            __atomic_add_fetch(&gSmmuFaultCount, 1u, __ATOMIC_RELAXED);
+                            __atomic_store_n(&gLastFaultFsr, fsr, __ATOMIC_RELEASE);
+                            IOLog("OPD2515-GPU: CORE SMMU FAULT (live): fsr=0x%x far=0x%x%08x fsynr0=0x%x curSpace=%u\n",
+                                  fsr, farHi, farLo, fsynr0, gCurSpace);
                             sm8845_usbcon_printf(
                                 "\r\n[gpu] CORE SMMU FAULT (live): fsr=0x%x far=0x%x%08x fsynr0=0x%x curSpace=%u\r\n",
-                                fsr, rd32(gSmmu + smmuCb(0) + kCbFar + 4),
-                                rd32(gSmmu + smmuCb(0) + kCbFar), rd32(gSmmu + smmuCb(0) + kCbFsynr0), gCurSpace);
+                                fsr, farHi, farLo, fsynr0, gCurSpace);
                             wr32(gSmmu + smmuCb(0) + kCbFsr, fsr);
                         }
                         const uint32_t issued = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
@@ -4203,12 +4223,16 @@ void runGpuProbe(void *arg, wait_result_t) {
                         if (issued != retired) {
                             if (retired == stallFence) {
                                 if (++stallTicks == 5u) {
+                                    __atomic_add_fetch(&gStallCount, 1u, __ATOMIC_RELAXED);
                                     const bool gxOnW = (gGpu && gmuReadable()) && ((rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) && gCoreOob;
                                     const uint32_t rptrW = gxOnW ? rdG(CP_RB_RPTR) : (gFenceView ? (gFenceView[0] & (kRingWords - 1u)) : 0u);
                                     const uint32_t wptrW = gxOnW ? rdG(CP_RB_WPTR) : gRingAt;
                                     const uint32_t rbbmW = gxOnW ? rdG(RBBM_STATUS) : 0u;
                                     const uint32_t int0W = gxOnW ? rdG(RBBM_INT_0_STATUS) : 0u;
                                     const uint32_t cpIntW = gxOnW ? rdG(CP_INTERRUPT_STATUS_GLOBAL) : 0u;
+                                    IOLog("OPD2515-GPU: WATCHDOG STALL >10s: issued=%u retired=%u irqs=%u gx=%u oob=%u rptr=%u wptr=%u rbbm=0x%x int0=0x%x cpInt=0x%x fsr=0x%x curSpace=%u\n",
+                                          issued, retired, gIrqCount, gxOnW ? 1u : 0u, gCoreOob ? 1u : 0u,
+                                          rptrW, wptrW, rbbmW, int0W, cpIntW, fsr, gCurSpace);
                                     sm8845_usbcon_printf(
                                         "\r\n[gpu] WATCHDOG STALL >10s: issued=%u retired=%u irqs=%u gx=%u oob=%u rptr=%u wptr=%u rbbm=0x%x int0=0x%x cpInt=0x%x fsr=0x%x curSpace=%u\r\n",
                                         issued, retired, gIrqCount, gxOnW ? 1u : 0u, gCoreOob ? 1u : 0u,
@@ -4380,7 +4404,9 @@ void opd2515_gpu_space_destroy(uint32_t space) {
 
     // Ensure the GPU is no longer pointing CB0 TTBR0 at this space before freeing its L1.
     IOLockLock(gSubmitLock);
-    if (opd2515_gpu_agx_up() && gCurSpace == space && ringRoom(28)) {
+    if (opd2515_gpu_agx_up() && gCurSpace == space && ringRoom(40u)) {
+        ringPkt7(kCpThreadControl, 1);
+        ringPush(kThreadSync | kThreadBr);
         ringPkt7(kCpSetMarker, 1);
         ringPush(0x101u);  // IFPC off
         ringTableSwitch(gTablePa[0], 0);
@@ -4390,6 +4416,8 @@ void opd2515_gpu_space_destroy(uint32_t space) {
         ringPush(kScratchIova + kFenceOff);
         ringPush(0);
         ringPush(f);
+        ringPkt7(kCpThreadControl, 1);
+        ringPush(kThreadBoth);
         ringPkt7(kCpSetMarker, 1);
         ringPush(0x100u);  // IFPC on
         gCurSpace = kSpaceKernel;
@@ -4560,7 +4588,7 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     IOLockUnlock(gSpaceLock);
     if (!ttbrPa) return -1;
 
-    const uint32_t need = 16u + 4u * n + 5u + 40u;
+    const uint32_t need = 64u + 4u * n;
     IOLockLock(gSubmitLock);
     if (!opd2515_gpu_agx_up()) {
         IOLockUnlock(gSubmitLock);
@@ -4588,14 +4616,20 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
         return -2;  // kIOReturnBusy: ring full, Turnip retries cleanly
     }
 
-    // Full A8XX Turnip submission form: BR/BV sync, per-process TTBR0 switch, IFPC markers,
-    // CCU depth/color invalidate, BV fence + BR wait_timestamp, main EV7_IRQ fence.
+    // Full A8XX submission form: BR/BV sync, per-process context reset + LRZ flush + TTBR0 switch,
+    // per-submission UCHE flush/invalidate + WFI, IFPC markers, CCU depth/color invalidate,
+    // BV fence + BR wait_timestamp, main EV7_IRQ fence.
     ringPkt7(kCpThreadControl, 1);
     ringPush(kThreadSync | kThreadBr);
     if (id != gCurSpace) {
         ringTableSwitch(ttbrPa, asid);
         gCurSpace = id;
     }
+    ringPkt7(kCpEventWrite7, 1);
+    ringPush(kEvCacheFlush7);
+    ringPkt7(kCpEventWrite7, 1);
+    ringPush(kEvCacheInvalidate7);
+    ringPkt7(kCpWaitForIdle, 0);
     ringPkt7(kCpThreadControl, 1);
     ringPush(kThreadBoth);
     ringPkt7(kCpSetMarker, 1);
@@ -4867,6 +4901,9 @@ void baldur_gpu_get_diag(BaldurGpuDiag *out) {
     out->retired   = (gt.up && gFenceView) ? gFenceView[kFenceOff / 4u] : 0u;
     out->irqs      = __atomic_load_n(&gIrqCount, __ATOMIC_ACQUIRE);
     out->cb0Fsr    = gt.cb0Fsr;
+    out->smmuFaults = __atomic_load_n(&gSmmuFaultCount, __ATOMIC_ACQUIRE);
+    out->lastFaultFsr = __atomic_load_n(&gLastFaultFsr, __ATOMIC_ACQUIRE);
+    out->stalls    = __atomic_load_n(&gStallCount, __ATOMIC_ACQUIRE);
     out->acdArmed  = __atomic_load_n(&gGpuAcdArmed, __ATOMIC_ACQUIRE);
     out->llccOn    = __atomic_load_n(&gGpuLlccOn, __ATOMIC_ACQUIRE);
     out->gxOn      = gt.gxOn;
