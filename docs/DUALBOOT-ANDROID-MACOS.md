@@ -13,7 +13,7 @@
        ├─ 默认（槽位 A，boot_a）──────→ 原厂 Android（ZUI / ColorOS + KernelSU）
        └─ 单次切换（槽位 B，tries=1）─→ SM8850 UEFI (baldurPkg) → UniXNU.efi
             ├─ macOS 27.3 ──→ 读取 macos_esp（kernel.macho / ADT / TrustCache / Project 叠加盘）→ XNU EL1
-            └─ 任意重启 / 异常 ──→ tries=1 耗尽，下次开机自动回退槽位 A（Android）
+            └─ 默认重启 / 异常 ──→ tries=1 耗尽，下次开机自动回退槽位 A（Android）
 ```
 
 > **说明（单槽 Stage 0 备选架构）**：实测 `TB-323FU_9008_ZUI_18.0.12.104(GLOBAL)` 原厂 `boot.img`（Android Boot Header v4，96.00 MiB）内含 38.10 MiB GKI 内核且 `ramdisk_size = 0`，剩余约 57.9 MiB 空间理论上支持将 Stage 0 与 UEFI 同装进 `boot_a`。但实机日常使用中，**A/B 双槽隔离方案**不会改动原厂 `boot_a`，回退链路更简单可靠，因此作为当前标准方案（详细操作见 [docs/FLASHING_AND_DUALBOOT.md](FLASHING_AND_DUALBOOT.md)）。
@@ -39,5 +39,5 @@
 
 ## 3. 安全回退保障
 
-1. **自动单次切槽回退**：通过 `IBootControl` 切槽 B 并运行 `baldur-set-tries1 /dev/block/sde` 后，只要设备重启（无论从 macOS 菜单栏点击「重启到安卓」、在 `UniXNU` 菜单选择 `Restart to Android`，还是长按电源键强制重启），高通 ABL 都会因 `boot_b` 的 `tries=1` 耗尽而自动切回槽位 A（Android）。
+1. **自动单次切槽回退**：ABL 启动槽位 B 时消耗唯一一次尝试，默认下次重启回到槽位 A（Android）。安装[图形启动菜单](DUALBOOT_BOOT_GUI.md)后可选择启用 `baldur-menu=1`，让 macOS 在正常重启且 Data 同步成功、槽位校验通过后再预置一次菜单。控制中心的「重启到安卓」仍直接返回 Android。
 2. **分区表备份**：`baldur-partition.sh` 写入前会自动备份原始 GPT（`sda-gpt-backup.bin`），请拉回电脑保存；还原单系统见 [docs/FLASHING_AND_DUALBOOT.md](FLASHING_AND_DUALBOOT.md)。

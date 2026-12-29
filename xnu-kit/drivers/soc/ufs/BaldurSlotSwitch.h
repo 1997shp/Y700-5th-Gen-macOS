@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// BaldurSlotSwitch.h — CRC32-verified LUN 4 (sde) Force-Slot-A helper for Lenovo Legion Tab Y700 5th Gen (TB-323FU / SM8850).
+// BaldurSlotSwitch.h — CRC32-verified LUN 4 boot selection for Lenovo Legion Tab Y700 5th Gen (TB-323FU / SM8850).
 //
 // Safety contract:
-//   - Reads and validates BOTH LUN 4 Primary GPT (LBA 1 + entry array) and Backup GPT (alternateLba + entry array).
-//   - Refuses (writes ZERO bytes) on any header/entry CRC mismatch, geometry mismatch, Primary/Backup divergence,
-//     missing/duplicate boot_a or boot_b, invalid partition bounds, or corrupted Qualcomm swap GUID pair.
-//   - Modifies ONLY byte 54 (attr[6]) of boot_a and boot_b entries and updates ONLY the Primary & Backup GPT CRC32 fields.
-//   - NEVER modifies any Type GUID, Unique GUID, LBA range, partition name, PMBR (LBA 0), or any non-GPT LBA.
-//   - On Qualcomm SM8850 A/B (where active/inactive Type GUIDs and UFS bBootLunEn are swapped across LUN 0/1/2/4):
+//   - The primary GPT must validate. ForceSlotA can rebuild a corrupt backup from the primary.
+//   - MenuOnce requires a valid backup header and checks any stale entries against known ABL changes.
+//     It requires B to own boot across all LUNs and only renews the single boot_b attempt.
+//   - Only boot_a/boot_b attr[6] and CRCs change in the primary. A stale backup mirrors the primary,
+//     including the two known ABL active-bit pairs (qtvm_dtbo and pvmfw_signed) for MenuOnce.
+//   - Never writes a PMBR (LBA 0), a partition payload or any other LUN.
+//   - ForceSlotA on Qualcomm SM8850 A/B (where active/inactive Type GUIDs and UFS bBootLunEn are swapped across LUN 0/1/2/4):
 //       * When LUN 4 Type GUIDs are currently on Slot B (boot_b holds PTN_BOOT_GUID and boot_a holds PTN_SWAP_GUID),
 //         arms ABL's native HandleActiveSlotUnbootable() fallback (boot_b=0x07 [prio=3 act=1 tries=0 succ=0 unboot=0],
 //         boot_a=0x7a [prio=2 act=0 tries=7 succ=1 unboot=0]) so Qualcomm ABL atomically swaps all LUN 0/1/2/4 Type GUIDs
@@ -42,6 +43,7 @@ static constexpr uint32_t kAttr6Offset = 54u; // byte 6 of 8-byte GPT Attributes
 static constexpr uint8_t kUfsAttrBootLunEn = 0x00u;
 
 // Target attr[6] values (bits [1:0]=prio, [2]=active, [5:3]=tries, [6]=successful, [7]=unbootable).
+static constexpr uint8_t kMenuBootBAttr6     = 0x0fu; // active, one attempt, not marked successful
 static constexpr uint8_t kFallbackBootBAttr6 = 0x07u; // prio=3, act=1, tries=0, succ=0, unboot=0 -> ABL HandleActiveSlotUnbootable()
 static constexpr uint8_t kFallbackBootAAttr6 = 0x7au; // prio=2, act=0, tries=7, succ=1, unboot=0 -> guaranteed healthy fallback
 static constexpr uint8_t kDirectBootAAttr6   = 0x7fu; // prio=3, act=1, tries=7, succ=1, unboot=0 -> Slot A active & successful
@@ -75,6 +77,30 @@ static inline RequestAction judgeSlotRequest (bool hasKey, bool isRoot, bool isN
   if (value == 2u) return RequestAction::DryRun;
   return RequestAction::BadArgument;
 }
+
+// Both priority messages are delivered synchronously by reboot_kernel. A second
+// thread forcing a quick reset never sent PagingOff. A quick or no-sync reboot
+// on the original thread skips the second VFS unmount pass.
+struct MenuRestart {
+  uint64_t pagingThread = 0;
+  bool androidRequested = false;
+  bool pending = false;
+
+  void requestAndroid () { __atomic_store_n (&androidRequested, true, __ATOMIC_RELEASE); }
+  void pagingOff (uint64_t tid) { __atomic_store_n (&pagingThread, tid, __ATOMIC_RELEASE); }
+  void willRestart (uint64_t tid, bool shuttingDown, bool vfsFinished, bool panicking)
+  {
+    const bool normal = shuttingDown && vfsFinished && !panicking && tid != 0 &&
+                        tid == __atomic_load_n (&pagingThread, __ATOMIC_ACQUIRE);
+    __atomic_store_n (&pending, normal, __ATOMIC_RELEASE);
+  }
+  // Called by the Data disk's shutdown worker once it has flushed the store.
+  bool takeAfterSync (bool synced)
+  {
+    return __atomic_exchange_n (&pending, false, __ATOMIC_ACQ_REL) && synced &&
+           !__atomic_load_n (&androidRequested, __ATOMIC_ACQUIRE);
+  }
+};
 
 struct Lun4WriteRanges {
   uint64_t priHdrLba = 0;   // must be 1
@@ -263,9 +289,17 @@ static inline bool isFallbackBootAHealthy (uint8_t a6)
   return (a6 & 0xc7u) == 0x42u && ((a6 >> 3) & 7u) >= 1u;
 }
 
+static inline bool isMenuFallbackHealthy (uint8_t a6)
+{
+  // The Android helper preserves priority 2 or 3. Require a successful, inactive,
+  // bootable A with at least one retry, and preserve its entire attribute byte.
+  return (a6 & 0xc6u) == 0x42u && (a6 & 0x38u) != 0u;
+}
+
 enum class SwitchPlan : uint8_t {
   AblFallback = 0, // Slot B active in GUIDs/BootLUN -> boot_b=0x07, boot_a=0x7a (ABL HandleActiveSlotUnbootable swaps all LUNs)
   DirectSlotA = 1, // Slot A already active in GUIDs -> boot_a=0x7f, boot_b=0x82
+  MenuOnce = 2,    // B already owns the boot path, renew boot_b tries only
 };
 
 enum class Status : uint8_t {
@@ -332,7 +366,9 @@ struct Result {
       case Status::VerifyFailed: tag = "err(verify)"; break;
       case Status::NoMemory:     tag = "err(nomem)"; break;
     }
-    const char *planStr = (plan == SwitchPlan::AblFallback) ? "abl-fallback" : "direct-slot-a";
+    const char *planStr = "abl-fallback";
+    if (plan == SwitchPlan::DirectSlotA) planStr = "direct-slot-a";
+    if (plan == SwitchPlan::MenuOnce) planStr = "menu-once";
     char bootLunStr[24];
     if (!bootLunOk) {
       snprintf (bootLunStr, sizeof (bootLunStr), "err");
@@ -446,59 +482,43 @@ static inline char pairActiveCode (int actA, int actB)
   return '0';
 }
 
-// Read-only diagnostic probe of LUN 0 (vbmeta_system_a/b), LUN 1 (xbl_a), LUN 2 (xbl_b).
-// Never writes, never fails the main LUN 4 operation.
-static inline void probeSecondaryLunsReadOnly (SlotIo &io, uint8_t *tmpHdr, uint8_t *tmpEnt, Result *res)
+// ForceSlotA uses the first sector of each secondary GPT for diagnostics only.
+// MenuOnce depends on these entries, so check the full array and require unique names.
+static inline void probeSecondaryLunsReadOnly (SlotIo &io, uint8_t *tmpHdr, BufGuard &entries, Result *res, bool strict)
 {
-  // LUN 0: check vbmeta_system_a / vbmeta_system_b active bit (first 32 entries fit in 1 4K block).
-  {
+  for (uint8_t lun = 0; lun < 3; ++lun) {
     GptHeader h = {};
     const char *why = "";
-    if (io.read4k (io.ctx, 0, 1, 1, tmpHdr) && parseAndVerifyHeader (tmpHdr, 1, &h, &why) &&
-        h.entriesLba >= 2u && h.entriesLba <= 0xFFFFFFFFULL && io.read4k (io.ctx, 0, h.entriesLba, 1, tmpEnt)) {
-      const uint32_t limit = h.entryCount < 32u ? h.entryCount : 32u;
-      int actA = -1, actB = -1;
-      for (uint32_t i = 0; i < limit; ++i) {
-        const uint8_t *e = tmpEnt + i * kEntryBytes;
-        if (isZero16 (e)) continue;
-        if (nameEqUtf16 (e, "vbmeta_system_a")) actA = (e[kAttr6Offset] & 0x04u) ? 1 : 0;
-        else if (nameEqUtf16 (e, "vbmeta_system_b")) actB = (e[kAttr6Offset] & 0x04u) ? 1 : 0;
-      }
-      res->lun0Slot = pairActiveCode (actA, actB);
-    }
-  }
-  // LUN 1: xbl_a active bit
-  {
-    GptHeader h = {};
-    const char *why = "";
-    if (io.read4k (io.ctx, 1, 1, 1, tmpHdr) && parseAndVerifyHeader (tmpHdr, 1, &h, &why) &&
-        h.entriesLba >= 2u && h.entriesLba <= 0xFFFFFFFFULL && io.read4k (io.ctx, 1, h.entriesLba, 1, tmpEnt)) {
-      const uint32_t limit = h.entryCount < 32u ? h.entryCount : 32u;
-      for (uint32_t i = 0; i < limit; ++i) {
-        const uint8_t *e = tmpEnt + i * kEntryBytes;
-        if (isZero16 (e)) continue;
-        if (nameEqUtf16 (e, "xbl_a")) {
-          res->lun1Active = (e[kAttr6Offset] & 0x04u) ? '1' : '0';
-          break;
-        }
+    if (!io.read4k (io.ctx, lun, 1, 1, tmpHdr) || !parseAndVerifyHeader (tmpHdr, 1, &h, &why) ||
+        h.entriesLba < 2u || h.entriesLba > 0xFFFFFFFFULL) continue;
+    const uint32_t blocks = strict ? h.entryBlocks : 1u;
+    if (strict && (h.entriesLba + blocks > h.firstUsable || h.lastUsable >= h.alternateLba)) continue;
+    if (blocks * kSectorBytes > entries.bytes || !io.read4k (io.ctx, lun, h.entriesLba, blocks, entries.ptr)) continue;
+    if (strict && crc32 (entries.ptr, h.entryCount * kEntryBytes) != h.entriesCrc) continue;
+
+    const uint32_t limit = (strict || h.entryCount < 32u) ? h.entryCount : 32u;
+    int actA = -1, actB = -1;
+    for (uint32_t i = 0; i < limit; ++i) {
+      const uint8_t *e = entries.ptr + i * kEntryBytes;
+      if (isZero16 (e)) continue;
+      const int active = (e[kAttr6Offset] & 0x04u) ? 1 : 0;
+      if (lun == 0 && nameEqUtf16 (e, "vbmeta_system_a")) {
+        if (strict && actA >= 0) return;
+        actA = active;
+      } else if (lun == 0 && nameEqUtf16 (e, "vbmeta_system_b")) {
+        if (strict && actB >= 0) return;
+        actB = active;
+      } else if ((lun == 1 && nameEqUtf16 (e, "xbl_a")) || (lun == 2 && nameEqUtf16 (e, "xbl_b"))) {
+        if (actA >= 0) return;
+        actA = active;
+        if (!strict) break;
       }
     }
-  }
-  // LUN 2: xbl_b active bit
-  {
-    GptHeader h = {};
-    const char *why = "";
-    if (io.read4k (io.ctx, 2, 1, 1, tmpHdr) && parseAndVerifyHeader (tmpHdr, 1, &h, &why) &&
-        h.entriesLba >= 2u && h.entriesLba <= 0xFFFFFFFFULL && io.read4k (io.ctx, 2, h.entriesLba, 1, tmpEnt)) {
-      const uint32_t limit = h.entryCount < 32u ? h.entryCount : 32u;
-      for (uint32_t i = 0; i < limit; ++i) {
-        const uint8_t *e = tmpEnt + i * kEntryBytes;
-        if (isZero16 (e)) continue;
-        if (nameEqUtf16 (e, "xbl_b")) {
-          res->lun2Active = (e[kAttr6Offset] & 0x04u) ? '1' : '0';
-          break;
-        }
-      }
+    if (lun == 0) {
+      if (!strict || (actA >= 0 && actB >= 0)) res->lun0Slot = pairActiveCode (actA, actB);
+    } else if (actA >= 0) {
+      if (lun == 1) res->lun1Active = actA ? '1' : '0';
+      else res->lun2Active = actA ? '1' : '0';
     }
   }
 }
@@ -547,9 +567,42 @@ static inline void buildBackupHeaderFromPrimary (const uint8_t *priHdrBuf, const
   bakOut->headerCrc = hcrc;
 }
 
-} // namespace detail
+// On TB323FU, ABL can consume boot_b and also finish switching the active bits of
+// qtvm_dtbo and pvmfw_signed after Android has prepared B. The backup may still
+// describe the pre-ABL state. Match the actual fields, never just a byte count.
+static inline bool menuBackupMatches (const Result &res, const uint8_t *pri, const uint8_t *bak,
+                                      size_t entryBytes, size_t bootBAttr)
+{
+  if (res.bakA6 != res.origA6) return false;
+  if (!res.bakStale && !res.priBakAttr6Diff) return true;
+  if (res.origB6 != kFallbackBootBAttr6 || res.bakB6 != kMenuBootBAttr6) return false;
+  if (!res.bakStale) return true; // Valid divergent tables already compared byte-for-byte.
+  if (res.bakDiffBytes != 1u && res.bakDiffBytes != 5u) return false;
 
-static inline Result executeForceSlotA (SlotIo &io, bool dryRun)
+  unsigned switched = 0;
+  for (size_t i = 0; i < entryBytes; ++i) {
+    if (i == bootBAttr || pri[i] == bak[i]) continue;
+    if (i % kEntryBytes != kAttr6Offset) return false;
+    const uint8_t *entry = pri + i - kAttr6Offset;
+    if (isZero16 (entry)) return false;
+    if (pri[i] == 0u && bak[i] == 4u) {
+      if (nameEqUtf16 (entry, "qtvm_dtbo_a")) switched |= 1u;
+      else if (nameEqUtf16 (entry, "pvmfw_signed_a")) switched |= 2u;
+      else return false;
+    } else if (pri[i] == 4u && bak[i] == 0u) {
+      if (nameEqUtf16 (entry, "qtvm_dtbo_b")) switched |= 4u;
+      else if (nameEqUtf16 (entry, "pvmfw_signed_b")) switched |= 8u;
+      else return false;
+    } else {
+      return false;
+    }
+  }
+  return res.bakDiffBytes == 1u || switched == 15u;
+}
+
+enum class BootTarget { Android, MenuOnce };
+
+static inline Result executeSlotRequest (SlotIo &io, bool dryRun, BootTarget target)
 {
   Result res = {};
   if (!io.read4k || !io.alloc4k || !io.free4k) {
@@ -567,9 +620,11 @@ static inline Result executeForceSlotA (SlotIo &io, bool dryRun)
     }
   }
 
+  const bool menu = target == BootTarget::MenuOnce;
+  const size_t probeBytes = menu ? kMaxEntryBlocks * kSectorBytes : kSectorBytes;
   detail::BufGuard priHdr, bakHdr, origPriHdr, origBakHdr, rbHdr;
   if (!priHdr.alloc (io, kSectorBytes) || !bakHdr.alloc (io, kSectorBytes) ||
-      !origPriHdr.alloc (io, kSectorBytes) || !origBakHdr.alloc (io, kSectorBytes) ||
+      !origPriHdr.alloc (io, kSectorBytes) || !origBakHdr.alloc (io, probeBytes) ||
       !rbHdr.alloc (io, kSectorBytes)) {
     res.status = Status::NoMemory;
     res.detail = "alloc-hdr";
@@ -577,7 +632,7 @@ static inline Result executeForceSlotA (SlotIo &io, bool dryRun)
   }
 
   // Read-only secondary LUN diagnostic probe (reusing origPriHdr/origBakHdr before snapshotting).
-  detail::probeSecondaryLunsReadOnly (io, origPriHdr.ptr, origBakHdr.ptr, &res);
+  detail::probeSecondaryLunsReadOnly (io, origPriHdr.ptr, origBakHdr, &res, menu);
   memset (origPriHdr.ptr, 0, kSectorBytes);
   memset (origBakHdr.ptr, 0, kSectorBytes);
 
@@ -640,6 +695,7 @@ static inline Result executeForceSlotA (SlotIo &io, bool dryRun)
   int idxA = -1, idxB = -1;
   int countA = 0, countB = 0;
   int uefiActA = -1, uefiActB = -1;
+  bool duplicateUefi = false;
   for (uint32_t i = 0; i < pri.entryCount; ++i) {
     const uint8_t *e = priEnt.ptr + static_cast<size_t> (i) * kEntryBytes;
     if (isZero16 (e)) continue;
@@ -650,8 +706,10 @@ static inline Result executeForceSlotA (SlotIo &io, bool dryRun)
       idxB = static_cast<int> (i);
       ++countB;
     } else if (nameEqUtf16 (e, "uefi_a")) {
+      if (uefiActA >= 0) duplicateUefi = true;
       uefiActA = (e[kAttr6Offset] & 0x04u) ? 1 : 0;
     } else if (nameEqUtf16 (e, "uefi_b")) {
+      if (uefiActB >= 0) duplicateUefi = true;
       uefiActB = (e[kAttr6Offset] & 0x04u) ? 1 : 0;
     }
   }
@@ -693,9 +751,8 @@ static inline Result executeForceSlotA (SlotIo &io, bool dryRun)
   //    - If Backup header is CRC-valid but disagrees on structural geometry/diskGuid -> REFUSE (real conflict!).
   //    - If Backup header + entries are BOTH CRC-valid: every byte outside boot_a/boot_b attr[6] MUST match Primary,
   //      else REFUSE (conflicting valid partition tables!).
-  //    - If Backup header OR Backup entries fail their OWN CRC while Primary GPT is 100% CRC-valid (e.g. ABL/9008
-  //      left a stale Backup GPT after updating Primary): mark bakStale=true and rebuild Backup cleanly from Primary
-  //      per UEFI GPT spec 5.3.2 on execute!
+  //    - ForceSlotA may reconstruct either stale component. MenuOnce requires a valid header and
+  //      checks every difference in the stale array against known ABL changes before writing.
   if (!io.read4k (io.ctx, 4, pri.alternateLba, 1, bakHdr.ptr)) {
     res.status = Status::IoError;
     res.detail = "read-bak-hdr";
@@ -707,6 +764,11 @@ static inline Result executeForceSlotA (SlotIo &io, bool dryRun)
   const size_t allowOffB = offEntryB + kAttr6Offset;
 
   if (!parseAndVerifyHeader (bakHdr.ptr, pri.alternateLba, &bak, &why)) {
+    if (menu) {
+      res.status = Status::InvalidGpt;
+      res.detail = "menu-backup-header";
+      return res;
+    }
     res.bakStale = true;
     res.bakStaleReason = why;
     bakHdrRebuilt = true;
@@ -794,7 +856,25 @@ static inline Result executeForceSlotA (SlotIo &io, bool dryRun)
   }
 
   bool alreadyArmed = false;
-  if (res.plan == SwitchPlan::AblFallback) {
+  if (menu) {
+    res.plan = SwitchPlan::MenuOnce;
+    if (!res.bootLunOk || res.bootLun != 2u || res.guidOwner != 'B' ||
+        res.lun0Slot != 'B' || res.lun1Active != '0' || res.lun2Active != '1' ||
+        duplicateUefi || uefiActA != 0 || uefiActB != 1 || !isMenuFallbackHealthy (res.origA6) ||
+        (res.origB6 != kFallbackBootBAttr6 && res.origB6 != kMenuBootBAttr6)) {
+      res.status = Status::InvalidGpt;
+      res.detail = "menu-slot-state";
+      return res;
+    }
+    if (!menuBackupMatches (res, priEnt.ptr, bakEnt.ptr, entryBytes, allowOffB)) {
+      res.status = Status::InvalidGpt;
+      res.detail = "menu-backup-entries";
+      return res;
+    }
+    res.newA6 = res.origA6;
+    res.newB6 = kMenuBootBAttr6;
+    alreadyArmed = res.origB6 == kMenuBootBAttr6;
+  } else if (res.plan == SwitchPlan::AblFallback) {
     const bool priArmed = (res.origB6 == kFallbackBootBAttr6) && isFallbackBootAHealthy (res.origA6);
     alreadyArmed = priArmed && !res.priBakAttr6Diff && !res.bakStale;
     res.newA6 = priArmed ? res.origA6 : kFallbackBootAAttr6;
@@ -938,6 +1018,18 @@ static inline Result executeForceSlotA (SlotIo &io, bool dryRun)
   res.entriesCrc = newEntCrc;
   res.status = Status::Ok;
   return res;
+}
+
+} // namespace detail
+
+static inline Result executeForceSlotA (SlotIo &io, bool dryRun)
+{
+  return detail::executeSlotRequest (io, dryRun, detail::BootTarget::Android);
+}
+
+static inline Result executeMenuOnce (SlotIo &io, bool dryRun)
+{
+  return detail::executeSlotRequest (io, dryRun, detail::BootTarget::MenuOnce);
 }
 
 } // namespace baldur_slot

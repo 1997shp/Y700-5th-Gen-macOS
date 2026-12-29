@@ -4,7 +4,7 @@
 
 适用设备：**联想拯救者 Y700 五代（`TB323FU` / `baldur`，高通 SM8850）**，已按 `MiaM1ku/Y700-5th-Gen-macOS` 配置好双系统与 `/data/adb/baldur-set-tries1`。
 
-实现效果：**每次关机开机或重启时，自动弹出横屏图形双系统选择界面（Android / macOS / 关机）**，无需进安卓手动执行脚本即可通过重启自由切换双系统，同时 100% 保留 `tries=1` 硬件防砖回退机制。
+在 Android 开机完成后，KernelSU 模块为下一次开机预置一次菜单。要从 macOS 正常重启也能回到菜单，请在安装菜单后按下文启用 `baldur-menu=1`。
 
 ![BaldurBootGui 界面预览](../assets/screenshots/baldur-boot-gui-preview.png)
 
@@ -22,11 +22,11 @@
    - **内置 SM8850 USB30 OTG 冷启动修复**：选中 macOS 后自动通过 `EFI_DXE_SERVICES` / `EFI_CPU_ARCH_PROTOCOL` 安全映射 `0x00139000` 并校验 `AT S1E1R` / `PAR_EL1`，解除 `GCC_USB30_PRIM_GDSC` 折叠并开启 5 路 USB30 时钟，解决冷启动进 macOS 外接键鼠无响应的问题。
 2. **KernelSU 自动预置模块（`dualboot_bootmenu`）**：
    - 每次进入安卓（ColorOS / ZUXOS）且 `sys.boot_completed=1` 稳定 8 秒后，自动以 `--dry` 安全门控检查 GPT 属性，并将 Slot B（`boot_b`）预置为 `tries=1, succ=0`；
-   - **绝对安全防砖**：
-     - 仅在 `ro.boot.slot_suffix == _a` 时动作，绝不修改 `boot_a`、`efisp` 或任何安卓分区；
+   - **单次尝试与回退**：
+     - 仅在 `ro.boot.slot_suffix == _a` 时预置。切槽会更新 GPT 属性，`boot_a` 分区内容保持原样；
      - 预置前必跑 `/data/adb/baldur-set-tries1 /dev/block/sde --dry`，校验失败立刻回滚活跃槽位到 Slot A；
      - 支持随时熔断关闭：在安卓端创建 `/data/adb/dualboot_bootmenu_disable` 即可停用自动预置；
-     - 哪怕 macOS 或 UEFI 发生任何意外卡死，长按 **电源键 + 音量减 15 秒** 即可自动回退安卓（`tries=1` 已被消耗）。
+     - B 槽的单次机会耗尽后，若尚未重新预置，下一次启动由固件回退到 Android。
 
 ---
 
@@ -60,13 +60,25 @@ chmod +x tools/baldur-boot-gui/deploy_dualboot_gui.sh
 ```
 安装完成后直接重启平板，即可看到双系统图形启动菜单！
 
+### 可选：macOS 正常重启时再次显示菜单
+
+使用包含此功能的配套内核和 Project（含 `baldur-osk` 及重启助手），先确认从 Android 重启能看到菜单。默认安装只启用 Android 端的自动预置。
+
+1. 在 `macos_esp` 的 `EFI/UniXNU/unixnu.toml` 中找到 `id = "macos"` 的 `[[entry]]`。确认 `args` 包含 `data-persist=2`，在原字符串结束引号前追加一个空格和 `baldur-menu=1`，保留其余参数。按本项目打包器的限制，整串参数应短于 250 字节。
+2. 从菜单进入 macOS。在终端运行 `ioreg -r -c NativeRamBlock -l | grep baldur-restart-menu`，显示 `enabled` 表示已注册重启通知。
+3. 从苹果菜单选择「重新启动」，可以再次选择 Android 或 macOS。要直接进入 Android，使用控制中心的「重启到安卓」。
+
+正常重启时，驱动等待 Data 同步成功，确认 B 槽仍在使用且 A 槽可回退，然后把 LUN 4 主、备 GPT 中 `boot_b` 的剩余尝试次数恢复为 1，核对写入结果。关机、强制重启、同步失败或写入前槽位检查失败时跳过续期。若在续期写入期间断电，下一次启动取决于固件读到的分区表状态。
+
+要恢复 macOS 默认重启行为，从上述 `args` 中移除 `baldur-menu=1`，下次进入 macOS 生效。卸载菜单前也请移除此参数。下文的 Android 停用文件只控制 KernelSU 模块。
+
 ### 2. 查看 KernelSU 模块自动预置日志（可选）
 ```bash
 adb shell "su -c 'cat /data/adb/dualboot_bootmenu.log'"
 ```
 正常输出末尾为：`ARMED_OK: Next reboot/power-on will launch BaldurBootGui.efi (Android / macOS).`
 
-### 3. 临时停用开机菜单（不卸载）
+### 3. 临时停用 Android 端自动预置（不卸载）
 在安卓端执行：
 ```bash
 adb shell "su -c 'touch /data/adb/dualboot_bootmenu_disable'"

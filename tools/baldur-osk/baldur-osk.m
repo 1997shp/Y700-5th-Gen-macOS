@@ -2038,6 +2038,16 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     });
 }
 
+static BOOL baldurRestartMenuEnabled(void) {
+    io_service_t disk = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NativeRamBlock"));
+    if (!disk) return NO;
+    CFTypeRef state = IORegistryEntryCreateCFProperty(disk, CFSTR("baldur-restart-menu"), kCFAllocatorDefault, 0);
+    IOObjectRelease(disk);
+    BOOL enabled = state && CFEqual(state, CFSTR("enabled"));
+    if (state) CFRelease(state);
+    return enabled;
+}
+
 - (void)ccRequestRestartToAndroid {
     [_controlCenter hide];
     // Defer modal alert to next main-queue turn so touch/mouse event handling & popover teardown finish cleanly.
@@ -2048,7 +2058,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         [NSApp activateIgnoringOtherApps:YES];
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = @"重启到安卓系统？";
-        alert.informativeText = @"将立即重启 macOS，并由启动槽位 tries=1 自动切回 Android（Slot A）。请确认已保存当前工作。";
+        alert.informativeText = @"将立即重启并进入安卓系统（槽位 A）。请先保存当前工作。";
         [alert addButtonWithTitle:@"立即重启"];
         [alert addButtonWithTitle:@"取消"];
         alert.alertStyle = NSAlertStyleWarning;
@@ -2056,9 +2066,13 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         alert.window.level = NSPopUpMenuWindowLevel + 4;
         if ([alert runModal] == NSAlertFirstButtonReturn) {
             [s showRotationHud:@"正在重启到安卓…"
-                      subtitle:@"即将直接重启并通过 tries=1 自动回到 Android"
+                      subtitle:@"正在切换到安卓系统（槽位 A）"
                         symbol:@"arrow.triangle.2.circlepath.circle"];
-            [s triggerGuaranteedDirectReboot];
+            if (baldurRestartMenuEnabled()) {
+                [s requestRootPowerAction:@"force-slot-a-reboot"];
+            } else {
+                [s triggerGuaranteedDirectReboot];
+            }
         }
     });
 }
@@ -2895,9 +2909,10 @@ int main(int argc, const char *argv[]) {
         }
         if (strcmp(argv[1], "--reboot-android") == 0) {
             int rc = baldurRunNativeUfsSlotA(1, "--reboot-android");
+            if (rc) return rc;
             sync();
             execl("/sbin/reboot", "reboot", (char *)NULL);
-            return rc ? rc : 1;
+            return 1;
         }
     }
     @autoreleasepool {
