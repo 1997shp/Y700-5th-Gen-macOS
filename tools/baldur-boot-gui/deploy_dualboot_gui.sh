@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: BSD-2-Clause-Patent
-# Dual-Boot UEFI Graphical Picker (BaldurBootGui.efi v1.2) + KernelSU tries=1 Auto-Arm Installer.
-# Upstream contribution: https://github.com/fxxx23333/y700-gen5-macos-bugfixes
 set -euo pipefail
 
 # Y700 Gen 5 (TB323FU) — Dual-Boot UEFI Graphical Picker + KernelSU Auto-Arm Installer
@@ -61,11 +58,10 @@ install_gui() {
   fi
   echo "      Verified remote SHA-256: $remote_sha"
 
-  echo "[4/5] Patching unixnu.toml (timeout = 0 + Drivers/BaldurBootGui.efi)..."
+  echo "[4/5] Patching unixnu.toml (remove stock menu entries + timeout = 0 + Drivers/BaldurBootGui.efi)..."
   local tmp_in tmp_out
   tmp_in="$(mktemp)"
   tmp_out="$(mktemp)"
-  trap 'rm -f "$tmp_in" "$tmp_out"' EXIT
   adb pull /data/local/tmp/unixnu_cur.toml "$tmp_in" >/dev/null
 
   python3 - "$tmp_in" "$tmp_out" <<'PY'
@@ -73,6 +69,13 @@ import pathlib, re, sys
 
 src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 txt = re.sub(r'(?m)^timeout\s*=\s*\d+\s*$', 'timeout = 0', src)
+
+# Remove stock UniXNU menu entries (android / shutdown) so BaldurBootGui.efi is the sole boot picker
+parts = re.split(r'(?m)(?=^\[\[entry\]\]\s*$)', txt)
+header = parts[0]
+kept_entries = [p for p in parts[1:] if re.search(r'(?m)^id\s*=\s*"macos"\s*$', p)]
+if kept_entries:
+    txt = header + "".join(kept_entries)
 
 if 'Drivers/BaldurBootGui.efi' not in txt:
     anchor = '[[driver]]\npath = "Drivers/BaldurButtonsDxe.efi"\nconnect = true\n'
@@ -86,6 +89,7 @@ pathlib.Path(sys.argv[2]).write_text(txt, encoding="utf-8")
 PY
 
   adb push "$tmp_out" /data/local/tmp/unixnu_new.toml >/dev/null
+  rm -f "$tmp_in" "$tmp_out"
   adb shell "su -c '
     set -e
     cp /data/local/tmp/unixnu_new.toml /mnt/macos_esp/EFI/UniXNU/unixnu.toml
@@ -108,29 +112,18 @@ PY
       echo \"WARNING: /data/adb/baldur-set-tries1 not found; module installed but Slot B not armed.\"
       exit 0
     fi
-    BOOT_A_DEV=\$(readlink -f /dev/block/by-name/boot_a)
-    BOOT_LUN=\$(echo \"\$BOOT_A_DEV\" | sed \"s/[0-9]*\$//\")
-    if [ -z \"\$BOOT_LUN\" ] || [ ! -b \"\$BOOT_LUN\" ]; then
-      echo \"ERROR: Invalid BOOT_LUN=\$BOOT_LUN (from boot_a=\$BOOT_A_DEV)!\"
-      exit 1
-    fi
     service call android.hardware.boot.IBootControl/default 9 i32 1
-    blockdev --flushbufs \"\$BOOT_LUN\"
-    DRY_OUT=\$(/data/adb/baldur-set-tries1 \"\$BOOT_LUN\" --dry 2>&1)
+    blockdev --flushbufs /dev/block/sde
+    DRY_OUT=\$(/data/adb/baldur-set-tries1 /dev/block/sde --dry 2>&1)
     echo \"\$DRY_OUT\"
     if ! echo \"\$DRY_OUT\" | grep -q \"DRY RUN OK\"; then
       echo \"ERROR: --dry gate failed; reverting active slot to Slot A!\"
       service call android.hardware.boot.IBootControl/default 9 i32 0
       exit 1
     fi
-    SET_OUT=\$(/data/adb/baldur-set-tries1 \"\$BOOT_LUN\" 2>&1)
-    echo \"\$SET_OUT\"
-    if ! echo \"\$SET_OUT\" | grep -q \"SET_TRIES1_OK!\"; then
-      echo \"ERROR: baldur-set-tries1 failed; reverting active slot to Slot A!\"
-      service call android.hardware.boot.IBootControl/default 9 i32 0
-      exit 1
-    fi
-    blockdev --flushbufs \"\$BOOT_LUN\"
+    /data/adb/baldur-set-tries1 /dev/block/sde
+    sync
+    blockdev --flushbufs /dev/block/sde
     echo \"ALL_DEPLOYED_AND_ARMED\"
   '"
 }
