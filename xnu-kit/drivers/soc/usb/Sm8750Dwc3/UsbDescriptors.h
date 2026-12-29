@@ -47,15 +47,31 @@ struct DescWriter {
   void w(uint16_t v) { b(uint8_t(v)); b(uint8_t(v >> 8)); }
 };
 
-inline unsigned deviceDescriptor(uint8_t *out, unsigned cap, uint16_t product)
+inline unsigned deviceDescriptor(uint8_t *out, unsigned cap, uint16_t product, bool superSpeed = false)
 {
   DescWriter d{out, cap, 0};
-  d.b(18); d.b(1); d.w(0x0200);
+  d.b(18); d.b(1); d.w(superSpeed ? 0x0300 : 0x0200);
   d.b(0xef); d.b(0x02); d.b(0x01);           // miscellaneous / common class / interface association
-  d.b(64);
+  d.b(superSpeed ? 9 : 64);                  // USB 3.0 encodes EP0 MPS as 2^9 = 512
   d.w(kVendor); d.w(product); d.w(kRelease);
   d.b(1); d.b(2); d.b(3); d.b(1);
   return d.len;
+}
+
+// USB 3.0 Binary Device Object Store (BOS) descriptor: USB 2.0 Extension + SuperSpeed USB Device Capability (22 bytes).
+inline unsigned bosDescriptor(uint8_t *out, unsigned cap)
+{
+  DescWriter d{out, cap, 0};
+  d.b(5); d.b(0x0f); d.w(22); d.b(2);                                      // BOS header, 2 capabilities
+  d.b(7); d.b(0x10); d.b(0x02); d.b(0x02); d.b(0x00); d.b(0x00); d.b(0x00); // USB 2.0 Extension (LPM)
+  d.b(10); d.b(0x10); d.b(0x03); d.b(0x00); d.w(0x000e); d.b(1);           // SuperSpeed Cap (FS|HS|SS, func=FS)
+  d.b(10); d.w(1024);                                                      // bU1DevExitLat=10us, wU2DevExitLat=1024us
+  return d.len;
+}
+
+inline void ssEpCompanion(DescWriter &d, uint8_t maxBurst, uint16_t bytesPerInterval = 0)
+{
+  d.b(6); d.b(0x30); d.b(maxBurst); d.b(0); d.w(bytesPerInterval);
 }
 
 inline unsigned qualifierDescriptor(uint8_t *out, unsigned cap)
@@ -65,15 +81,17 @@ inline unsigned qualifierDescriptor(uint8_t *out, unsigned cap)
   return d.len;
 }
 
-// type 2 (configuration) or 7 (other speed configuration); highSpeed selects the packet sizes of the bulk endpoints;
+// type 2 (configuration) or 7 (other speed configuration); highSpeed/superSpeed select bulk packet sizes and SS companion descriptors;
 // ports (1..kPorts) the number of ACM functions (1 when the core has too few IN endpoints, see Sm8750Dwc3.cpp); net adds the
 // CDC-NCM function after them (without it the descriptor is byte for byte the ACM-only one).
-inline unsigned configDescriptor(uint8_t *out, unsigned cap, uint8_t type, bool highSpeed, unsigned ports = kPorts, bool net = false)
+inline unsigned configDescriptor(uint8_t *out, unsigned cap, uint8_t type, bool highSpeed, unsigned ports = kPorts,
+                                 bool net = false, bool superSpeed = false)
 {
-  const uint16_t mps = highSpeed ? 512 : 64;
+  const uint16_t mps = superSpeed ? 1024 : (highSpeed ? 512 : 64);
+  const uint8_t notifyInt = (highSpeed || superSpeed) ? kNotifyIntervalHs : kNotifyIntervalFs;
   DescWriter d{out, cap, 0};
   d.b(9); d.b(type); d.w(0);                 // total length patched below
-  d.b(uint8_t(2 * ports + (net ? 2 : 0))); d.b(1); d.b(0); d.b(0xc0); d.b(50);   // self powered, 100 mA
+  d.b(uint8_t(2 * ports + (net ? 2 : 0))); d.b(1); d.b(0); d.b(0xc0); d.b(superSpeed ? 12 : 50); // self powered
   for (unsigned p = 0; p < ports; ++p) {
     const uint8_t comm = uint8_t(2 * p), data = uint8_t(2 * p + 1), name = uint8_t(4 + p);
     d.b(8); d.b(0x0b); d.b(comm); d.b(2); d.b(0x02); d.b(0x02); d.b(0x01); d.b(name);          // IAD
@@ -83,11 +101,14 @@ inline unsigned configDescriptor(uint8_t *out, unsigned cap, uint8_t type, bool 
     d.b(4); d.b(0x24); d.b(0x02); d.b(0x02);                                                   // ACM: line coding + serial state
     d.b(5); d.b(0x24); d.b(0x06); d.b(comm); d.b(data);                                        // union
     d.b(7); d.b(5); d.b(uint8_t(0x80 | notifyEp(p))); d.b(0x03); d.w(kNotifyMps);
-    d.b(highSpeed ? kNotifyIntervalHs : kNotifyIntervalFs);
+    d.b(notifyInt);
+    if (superSpeed) ssEpCompanion(d, 0, kNotifyMps);
     d.b(9); d.b(4); d.b(data); d.b(0); d.b(2); d.b(0x0a); d.b(0x00); d.b(0x00); d.b(name);     // data interface (named too: the
                                                                                                // Mac's serial node hangs below it)
     d.b(7); d.b(5); d.b(bulkEp(p)); d.b(0x02); d.w(mps); d.b(0);                               // bulk OUT
+    if (superSpeed) ssEpCompanion(d, 3, 0);
     d.b(7); d.b(5); d.b(uint8_t(0x80 | bulkEp(p))); d.b(0x02); d.w(mps); d.b(0);               // bulk IN
+    if (superSpeed) ssEpCompanion(d, 3, 0);
   }
   if (net) {   // CDC-NCM 1.0: a communications interface (notifications) and a data interface whose alternate 1 has the bulk pair
     const uint8_t comm = uint8_t(2 * ports), data = uint8_t(2 * ports + 1);
@@ -99,11 +120,14 @@ inline unsigned configDescriptor(uint8_t *out, unsigned cap, uint8_t type, bool 
     d.w(0); d.w(0); d.w(kNetMaxSegment); d.w(0); d.b(0);                                           //   no statistics, 1514, no filters
     d.b(6); d.b(0x24); d.b(0x1a); d.w(0x0100); d.b(0x01);                                          // NCM 1.0: SetEthernetPacketFilter
     d.b(7); d.b(5); d.b(uint8_t(0x80 | kNetNotifyEp)); d.b(0x03); d.w(kNotifyMps);
-    d.b(highSpeed ? kNotifyIntervalHs : kNotifyIntervalFs);
+    d.b(notifyInt);
+    if (superSpeed) ssEpCompanion(d, 0, kNotifyMps);
     d.b(9); d.b(4); d.b(data); d.b(0); d.b(0); d.b(0x0a); d.b(0x00); d.b(0x01); d.b(kStrNet);      // data, alternate 0: no endpoints
     d.b(9); d.b(4); d.b(data); d.b(1); d.b(2); d.b(0x0a); d.b(0x00); d.b(0x01); d.b(kStrNet);      // data, alternate 1 (NTB protocol)
     d.b(7); d.b(5); d.b(kNetBulkEp); d.b(0x02); d.w(mps); d.b(0);                                  // bulk OUT
+    if (superSpeed) ssEpCompanion(d, 15, 0);
     d.b(7); d.b(5); d.b(uint8_t(0x80 | kNetBulkEp)); d.b(0x02); d.w(mps); d.b(0);                  // bulk IN
+    if (superSpeed) ssEpCompanion(d, 15, 0);
   }
   if (cap >= 4) { out[2] = uint8_t(d.len); out[3] = uint8_t(d.len >> 8); }
   return d.len;

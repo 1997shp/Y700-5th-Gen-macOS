@@ -33,7 +33,6 @@
 // soft reset; the block reset when that is not shown done); the gadget refuses outside the device role; coreRd/coreWr refuse too.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
-#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -75,6 +74,7 @@
 #include "SmmuIdentity.h"
 #include "UsbHandoff.h"       // the controller hand-off to Sm8750UsbHost (sm8750-usb-handoff=1)
 #include "UsbCold.h"          // the cold start (sm8750-usb-cold)
+#include "QmpUsb3Phy.h"       // QMP USB3/DP Combo PHY v8 bring-up (sm8750-usb-ss=1)
 #include "LogCursor.h"        // the console's reader of the kernel log ring
 #include "BtRpmh.h"           // package/Sm8750Bluetooth: one VRM transaction on apps DRV-2 (and BaldurKeyboard's CmdDb.h lookup)
 #include "ChargerPmic.h"      // package/Sm8750Power: the PMIC's Type-C block, found read only (only where no other kext reads it)
@@ -112,6 +112,7 @@ struct Args {
   uint32_t phy;       // sm8750-usb-phy=1: rerun the M31 eUSB2 PHY init before the core reset
   uint32_t smmu;      // sm8750-usb-smmu: 1 (default) stream 0x40 through a VA64 bypass bank, 0 leave the SMMU alone
   uint32_t utmi;      // sm8750-usb-utmi: 1 (default) the UTMI clock as PIPE clock (high-speed-only operation)
+  uint32_t ss;        // sm8750-usb-ss=1: bring up QMP USB3 Combo PHY v8 for USB 3.0 SuperSpeed (5 Gbps); safe HS fallback on failure
   uint32_t delay;     // sm8750-usb-delay=<s> before the takeover
   uint32_t shell;     // sm8750-usb-shell=1: /dev/sm8750usb on port 1
   uint32_t poke;      // sm8750-usb-poke=1: the monitor may write physical addresses
@@ -136,8 +137,6 @@ struct Args {
   uint32_t coldWait;  // sm8750-usb-cold-wait=S: no bus reset this long after RUN_STOP: a cold start (default 15, 0: no link watch)
   uint32_t wedgeSim;  // sm8750-usb-wedge-sim=N: the test hook of the controller recovery: 5 s after wake N the gadget is marked wedged
                       // as a timed-out endpoint command would mark it (USB-WEDGE.md; default 0, never in the daily arguments)
-  bool baldur;        // SM8850 (baldur): baldur-usb / baldur-usbhost / baldur-battery or DT compatible lenovo,baldur / qcom,kaanapali
-  int32_t usbPort;    // baldur-usb-port: 0=bottom USB3.2+DP, 1=side USB2.0, -1=auto (leave mux as found / host-managed)
 };
 Args gArgs;
 
@@ -148,41 +147,14 @@ uint32_t bootArg(const char *name, uint32_t fallback)
   return v;
 }
 
-bool dtCompatibleHas(IORegistryEntry *entry, const char *needle)
+void readArgs()
 {
-  if (!entry) return false;
-  OSData *compat = OSDynamicCast(OSData, entry->getProperty("compatible"));
-  if (!compat) return false;
-  const char *p = static_cast<const char *>(compat->getBytesNoCopy());
-  const unsigned len = compat->getLength();
-  if (!p || !len) return false;
-  for (unsigned i = 0; i < len;) {
-    const unsigned n = unsigned(strnlen(p + i, len - i));
-    if (strcmp(p + i, needle) == 0) return true;
-    i += n + 1;
-  }
-  return false;
-}
-
-bool detectBaldur(IOService *provider = nullptr)
-{
-  if (bootArg("baldur-usb", 0) || bootArg("baldur-usbhost", 0) || bootArg("baldur-battery", 0)) return true;
-  if (dtCompatibleHas(provider, "lenovo,baldur") || dtCompatibleHas(provider, "qcom,kaanapali")) return true;
-  IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
-  const bool hit = dtCompatibleHas(root, "lenovo,baldur") || dtCompatibleHas(root, "qcom,kaanapali");
-  if (root) root->release();
-  return hit;
-}
-
-void readArgs(IOService *provider = nullptr)
-{
-  gArgs.baldur = detectBaldur(provider);
   gArgs.level = bootArg("sm8750-usb", 0);
-  if (!gArgs.level && bootArg("baldur-usb", 0)) gArgs.level = 2;
   gArgs.phy = bootArg("sm8750-usb-phy", 0);
   gArgs.smmu = bootArg("sm8750-usb-smmu",
       bootArg("sm8750-usb-handoff", 0) && bootArg("sm8750-usbhost-handoff", 0) == 6 ? 2 : 1);
   gArgs.utmi = bootArg("sm8750-usb-utmi", 1);
+  gArgs.ss = bootArg("sm8750-usb-ss", 0);
   gArgs.delay = bootArg("sm8750-usb-delay", 0);
   gArgs.shell = bootArg("sm8750-usb-shell", 0);
   gArgs.poke = bootArg("sm8750-usb-poke", 0);
@@ -196,7 +168,7 @@ void readArgs(IOService *provider = nullptr)
   gArgs.net = bootArg("sm8750-usb-net", 0);
   gArgs.netTxFlow = bootArg("sm8750-usb-net-txflow", 0);
   gArgs.netFifo = bootArg("sm8750-usb-net-fifo", 1);
-  gArgs.irq = bootArg("sm8750-usb-irq", 0);
+  gArgs.irq = bootArg("sm8750-usb-irq", gArgs.ss ? 1 : 0);
   gArgs.idle = bootArg("sm8750-usb-idle", 1);
   gArgs.handoff = bootArg("sm8750-usb-handoff", 0);
   if (!gArgs.idle) gArgs.irq = 0;   // the old loop is the old loop
@@ -208,12 +180,6 @@ void readArgs(IOService *provider = nullptr)
   gArgs.coldWait = bootArg("sm8750-usb-cold-wait", cold::kWatchDefaultS);
   if (gArgs.coldWait > 3600) gArgs.coldWait = 3600;
   gArgs.wedgeSim = bootArg("sm8750-usb-wedge-sim", 0);
-  char portText[16] = {};
-  gArgs.usbPort = -1;
-  if (PE_parse_boot_arg_str("baldur-usb-port", portText, sizeof portText)) {
-    if (portText[0] == '0' && !portText[1]) gArgs.usbPort = 0;
-    else if (portText[0] == '1' && !portText[1]) gArgs.usbPort = 1;
-  }
 }
 
 // -------------------------------------------------------------------------------------------------------------------- MMIO
@@ -266,8 +232,7 @@ uint64_t nowNs()
 }
 
 // ------------------------------------------------------------------------------------------------------------------- state
-Region gGccUsb, gGccQusb, gGccPhy, gGccPll, gGccVote, gTcsrUsb2, gTcsrUsb3, gDwc, gQs, gM31, gSmmu, gSpmiCore, gSpmiCnfg, gSpmiObs,
-       gSpmiV8Map, gSpmiV8Bus0, gSpmiV8Bus1, gTlmm61, gTlmm30;
+Region gGccUsb, gGccQusb, gGccPhy, gGccPll, gGccVote, gTcsrUsb2, gTcsrUsb3, gDwc, gQs, gM31, gSmmu, gSpmiCore, gSpmiCnfg, gSpmiObs, gTlmm61, gQmp, gQmpTcsr3;
 bool gCoreClocked;
 uint32_t gSnpsId;
 IOBufferMemoryDescriptor *gDma;
@@ -642,46 +607,22 @@ void peek(uint64_t pa, uint64_t count)
 // for one reset on request, so an installed system (no baldur-reset-to) can be sent to ABL fastboot from the Mac.
 int setRestartReason(uint8_t reason)
 {
-  using namespace sm8750hw;
+  constexpr uint64_t kCore = 0x0C400000, kCnfg = 0x0C42D000, kObsv = 0x0C440000, kChnl = 0x0C500000;
   constexpr uint32_t kPpid = 0x071, kOffset = 0x48;
-  Region core = {}, cnfg = {}, v8Map = {}, v8Bus1 = {}, obsv = {}, chnl = {};
+  Region core = {}, cnfg = {}, obsv = {}, chnl = {};
   int err = 0;
   uint32_t apid = 0, count = 0;
-  bool isV8 = false;
-  if (!mapRegion(core, kSpmiCore, 0x3000)) {
+  if (!mapRegion(core, kCore, 0x3000) || !mapRegion(cnfg, kCnfg, 0x1000)) {
     err = -1;
+  } else if (count = rd32(core.va + 4) & 0x7ff, (rd32(core.va) >> 28) != 7 || !count || count > 1024) {
+    err = -2;
   } else {
-    const uint32_t ver = rd32(core.va);
-    if (ver >= kSpmiV8VersionMin) {
-      isV8 = true;
-      const uint32_t b0 = rd32(core.va + 4) & 0x1fffu, b1 = rd32(core.va + 8) & 0x1fffu;
-      count = b0 + b1;
-      if (!b0 || count > 8192 || !mapRegion(v8Map, kSpmiV8ChnlMap, 0x8000) ||
-          !mapRegion(cnfg, kSpmiV8Bus0Owner, 0x8000) || !mapRegion(v8Bus1, kSpmiV8Bus1Owner, 0x8000)) {
-        err = -2;
-      } else {
-        for (apid = 0; apid < count; apid++) {
-          const uint32_t entry = rd32(v8Map.va + 4 * apid);
-          const uint32_t own = (apid < b0 ? rd32(cnfg.va + 4 * apid) : rd32(v8Bus1.va + 4 * (apid - b0))) & 7u;
-          if (entry && (entry & 0x1fffu) == kPpid && own == 0) break;
-        }
-        if (apid == count) err = -3;
-        else if (!mapRegion(obsv, kSpmiV8Obs + 0x20ull * apid, 0x20) ||
-                 !mapRegion(chnl, kSpmiV8Chnl + uint64_t(kSpmiV8ChnlStride) * apid, 0x20)) err = -4;
-      }
-    } else if (!mapRegion(cnfg, kSpmiCnfg, 0x1000)) {
-      err = -1;
-    } else if (count = rd32(core.va + 4) & 0x7ffu, (ver >> 28) != 7 || !count || count > 1024) {
-      err = -2;
-    } else {
-      for (apid = 0; apid < count; apid++) {
-        const uint32_t map = rd32(core.va + 0x2000 + 4 * apid);
-        if (map && ((map >> 8) & 0xfffu) == kPpid && (rd32(cnfg.va + 4 * apid) & 7u) == 0) break;
-      }
-      if (apid == count) err = -3;
-      else if (!mapRegion(obsv, kSpmiObs + 0x20ull * apid, 0x20) ||
-               !mapRegion(chnl, kSpmiChnl + uint64_t(kSpmiChnlStride) * apid, 0x20)) err = -4;
+    for (apid = 0; apid < count; apid++) {
+      const uint32_t map = rd32(core.va + 0x2000 + 4 * apid);
+      if (map && ((map >> 8) & 0xfff) == kPpid && (rd32(cnfg.va + 4 * apid) & 7) == 0) break;
     }
+    if (apid == count) err = -3;
+    else if (!mapRegion(obsv, kObsv + 0x20ull * apid, 0x20) || !mapRegion(chnl, kChnl + 0x1000ull * apid, 0x20)) err = -4;
   }
   // The three transactions (read, write, read back) are Sm8750Spmi.h's, each under the SPMI lock every kext shares.
   const uintptr_t o = obsv.va, c = chnl.va;
@@ -693,13 +634,6 @@ int setRestartReason(uint8_t reason)
     if (off == sm8750spmi::kCmd) dsb();
   };
   auto spin = [](unsigned us) { IODelay(us); };
-  if (!err && isV8) {
-    uint8_t oType[2] = {}, cType[2] = {};
-    if (sm8750spmi::read(obsRd, obsWr, spin, 0x04, oType, 2) != sm8750spmi::Result::ok ||
-        sm8750spmi::read(chnRd, chnWr, spin, 0x04, cType, 2) != sm8750spmi::Result::ok ||
-        oType[0] != cType[0] || oType[1] != cType[1])
-      err = -7;
-  }
   uint8_t old = 0;
   if (!err && sm8750spmi::read(obsRd, obsWr, spin, uint8_t(kOffset), &old, 1) != sm8750spmi::Result::ok) err = -5;
   if (!err) {
@@ -709,7 +643,7 @@ int setRestartReason(uint8_t reason)
     (void)sm8750spmi::read(obsRd, obsWr, spin, uint8_t(kOffset), &now, 1);
     cprintf("SDAM restart reason %#04x -> %#04x (APID %u)\n", old, now, apid);
   }
-  Region *all[] = {&core, &cnfg, &v8Map, &v8Bus1, &obsv, &chnl};
+  Region *all[] = {&core, &cnfg, &obsv, &chnl};
   for (Region *r : all)
     if (r->map) r->map->release();
   return err;
@@ -1156,8 +1090,7 @@ bool clocksOn(uint32_t gdsc, uint32_t master, uint32_t cfgNoc, uint32_t aggre)
 bool glueClocked()
 {
   using namespace sm8750hw;
-  const BoardHw bh = sm8750hw::hw(gArgs.baldur);
-  return clocksOn(gcc(kGccUsb30Gdsc), gcc(kGccUsb30Master), gcc(bh.gccCfgNocUsb3Axi), gcc(bh.gccAggreUsb3Axi));
+  return clocksOn(gcc(kGccUsb30Gdsc), gcc(kGccUsb30Master), gcc(kGccCfgNocUsb3Axi), gcc(kGccAggreUsb3Axi));
 }
 
 // Every QSCRATCH write: to the glue only while awake with its clocks on (UsbSleep.h), else recorded (the last value per register)
@@ -1181,21 +1114,19 @@ bool qsWrite(uint32_t offset, uint32_t value)
 bool probeClocks()
 {
   using namespace sm8750hw;
-  const BoardHw bh = sm8750hw::hw(gArgs.baldur);
   if (!mapRegion(gGccUsb, kGcc + 0x39000, 0x1000) || !mapRegion(gGccPhy, kGcc + 0x50000, 0x1000) ||
       !mapRegion(gGccQusb, kGcc + 0x12000, 0x1000) || !mapRegion(gGccPll, kGcc, 0x1000) || !mapRegion(gGccVote, kGcc + 0x52000, 0x1000) ||
-      !mapRegion(gTcsrUsb2, bh.tcsrUsb2ClkRef, 4) || !mapRegion(gTcsrUsb3, bh.tcsrUsb3ClkRef, 4)) {
+      !mapRegion(gTcsrUsb2, kTcsrUsb2ClkRef, 4) || !mapRegion(gTcsrUsb3, kTcsrUsb3ClkRef, 4)) {
     note("cannot map GCC/TCSR");
     return false;
   }
-  const uint32_t gdsc = gcc(kGccUsb30Gdsc), master = gcc(kGccUsb30Master),
-                 cfgNoc = gcc(bh.gccCfgNocUsb3Axi), aggre = gcc(bh.gccAggreUsb3Axi);
+  const uint32_t gdsc = gcc(kGccUsb30Gdsc), master = gcc(kGccUsb30Master), cfgNoc = gcc(kGccCfgNocUsb3Axi), aggre = gcc(kGccAggreUsb3Axi);
   note("GCC usb30 gdsc %08x bcr %08x master %08x (rcg %08x %08x) sleep %08x mock_utmi %08x (rcg %08x %08x) cfg_noc_axi %08x aggre_axi %08x",
-       gdsc, gcc(kGccUsb30Bcr), master, gcc(bh.gccUsb30MasterRcg), gcc(bh.gccUsb30MasterRcg + 4), gcc(kGccUsb30Sleep),
-       gcc(kGccUsb30MockUtmi), gcc(bh.gccUsb30MockUtmiRcg), gcc(bh.gccUsb30MockUtmiRcg + 4), cfgNoc, aggre);
+       gdsc, gcc(kGccUsb30Bcr), master, gcc(kGccUsb30MasterRcg), gcc(kGccUsb30MasterRcg + 4), gcc(kGccUsb30Sleep), gcc(kGccUsb30MockUtmi),
+       gcc(kGccUsb30MockUtmiRcg), gcc(kGccUsb30MockUtmiRcg + 4), cfgNoc, aggre);
   note("GCC usb3 phy gdsc %08x aux %08x com_aux %08x pipe %08x qusb2phy bcr %08x; TCSR clkref usb2 %08x usb3 %08x",
-       gcc(kGccUsb3PhyGdsc), gcc(bh.gccUsb3PhyAux), gcc(bh.gccUsb3PhyComAux), gcc(bh.gccUsb3PhyPipe), gcc(kGccQusb2PhyBcr),
-       rd32(gTcsrUsb2.va), rd32(gTcsrUsb3.va));
+       gcc(kGccUsb3PhyGdsc), gcc(kGccUsb3PhyAux), gcc(kGccUsb3PhyComAux), gcc(kGccUsb3PhyPipe), gcc(kGccQusb2PhyBcr), rd32(gTcsrUsb2.va),
+       rd32(gTcsrUsb3.va));
   gCoreClocked = clocksOn(gdsc, master, cfgNoc, aggre);
   note("USB core %s", gCoreClocked ? "powered and clocked: registers readable" : "NOT powered/clocked: its registers are not touched");
   return true;
@@ -1228,63 +1159,15 @@ void probePhy()
 {
   using namespace sm8750hw;
   if (!mapRegion(gM31, kM31, 0x1000)) return;
-  note("M31 eUSB2 PHY [3c] %08x [50 por] %08x [54 common0] %08x [64 hs_ctrl2] %08x [94 override] %08x [1bc] %08x",
-       rd32(gM31.va + kM31UtmiCtrl0), rd32(gM31.va + kM31Por), rd32(gM31.va + kM31Common0), rd32(gM31.va + kM31HsCtrl2),
-       rd32(gM31.va + kM31Override), rd32(gM31.va + kM31HsDiscEn));
-}
-
-bool gSpmiV8;
-uint32_t gSpmiBus0Cnt, gSpmiTotalApids;
-
-bool spmiMap()
-{
-  using namespace sm8750hw;
-  if (!mapRegion(gSpmiCore, kSpmiCore, 0x3000)) return false;
-  const uint32_t version = rd32(gSpmiCore.va);
-  if (version >= kSpmiV8VersionMin) {
-    gSpmiV8 = true;
-    const uint32_t b0 = rd32(gSpmiCore.va + 4) & 0x1fffu, b1 = rd32(gSpmiCore.va + 8) & 0x1fffu;
-    gSpmiBus0Cnt = b0;
-    gSpmiTotalApids = b0 + b1;
-    return gSpmiTotalApids > 0 && gSpmiTotalApids <= 8192 && mapRegion(gSpmiV8Map, kSpmiV8ChnlMap, 0x8000) &&
-           mapRegion(gSpmiV8Bus0, kSpmiV8Bus0Owner, 0x8000) && mapRegion(gSpmiV8Bus1, kSpmiV8Bus1Owner, 0x8000) &&
-           mapRegion(gSpmiObs, kSpmiV8Obs, 0x40000);
-  }
-  gSpmiV8 = false;
-  gSpmiBus0Cnt = 0;
-  gSpmiTotalApids = rd32(gSpmiCore.va + 4) & 0x7ffu;
-  return mapRegion(gSpmiCnfg, kSpmiCnfg, 0x1000) && mapRegion(gSpmiObs, kSpmiObs, 0x8000);
-}
-
-int spmiOwnerOf(int apid)
-{
-  if (apid < 0 || uint32_t(apid) >= gSpmiTotalApids) return -1;
-  if (gSpmiV8) {
-    const uint32_t a = uint32_t(apid);
-    if (a < gSpmiBus0Cnt) return int(rd32(gSpmiV8Bus0.va + 4 * a) & 7u);
-    return int(rd32(gSpmiV8Bus1.va + 4 * (a - gSpmiBus0Cnt)) & 7u);
-  }
-  return int(rd32(gSpmiCnfg.va + 4 * uint32_t(apid)) & 7u);
+  note("M31 eUSB2 PHY [3c] %08x [50 por] %08x [54 common0] %08x [64 hs_ctrl2] %08x [94 override] %08x", rd32(gM31.va + kM31UtmiCtrl0),
+       rd32(gM31.va + kM31Por), rd32(gM31.va + kM31Common0), rd32(gM31.va + kM31HsCtrl2), rd32(gM31.va + kM31Override));
 }
 
 int spmiApid(uint32_t ppid)
 {
-  const uint32_t version = rd32(gSpmiCore.va);
-  if (gSpmiV8) {
-    if (!gSpmiTotalApids || gSpmiTotalApids > 8192) {
-      note("SPMI arbiter v8 %08x, %u peripherals: invalid count", version, gSpmiTotalApids);
-      return -1;
-    }
-    int found = -1;
-    for (uint32_t i = 0; i < gSpmiTotalApids; ++i) {
-      const uint32_t entry = rd32(gSpmiV8Map.va + 4 * i);
-      if (entry && (entry & 0x1fffu) == ppid && (found < 0 || spmiOwnerOf(int(i)) == 0)) found = int(i);
-    }
-    return found;
-  }
-  const uint32_t count = rd32(gSpmiCore.va + 4) & 0x7ffu;
+  const uint32_t version = rd32(gSpmiCore.va), count = rd32(gSpmiCore.va + 4) & 0x7ffu;
   if (version < 0x70000000u || version >= 0x80000000u || !count || count > 1024) {
-    note("SPMI arbiter version %08x, %u peripherals: not the v7/v8 layout, not read", version, count);
+    note("SPMI arbiter version %08x, %u peripherals: not the v7 layout, not read", version, count);
     return -1;
   }
   int found = -1;
@@ -1297,27 +1180,25 @@ int spmiApid(uint32_t ppid)
 
 // One byte over EE 0's observer channel of `apid` (extended read): Sm8750Spmi.h's transaction under the SPMI lock every kext shares,
 // tried again after a failure as SpmiObserver.h's spmiRead.
-bool spmiReadBytes(int apid, uint8_t offset, uint8_t *value, unsigned n)
+bool spmiRead(int apid, uint8_t offset, uint8_t *value)
 {
-  const uint32_t limit = gSpmiV8 ? 8192u : 1024u;
-  if (apid < 0 || uint32_t(apid) >= limit || !gSpmiObs.va) return false;
-  const uintptr_t ch = gSpmiObs.va + (gSpmiV8 ? uintptr_t(sm8750hw::kSpmiV8ObsStride) : 0x20u) * uint32_t(apid);
+  if (apid < 0 || apid >= 1024) return false;
+  const uintptr_t ch = gSpmiObs.va + 0x20u * uint32_t(apid);
   return sm8750spmi::read([ch](uint32_t off) { return rd32(ch + off); }, [ch](uint32_t off, uint32_t v) { wr32(ch + off, v); },
-                          [](unsigned us) { IODelay(us); }, offset, value, n) == sm8750spmi::Result::ok;
+                         [](unsigned us) { IODelay(us); }, offset, value, 1) == sm8750spmi::Result::ok;
 }
-bool spmiRead(int apid, uint8_t offset, uint8_t *value) { return spmiReadBytes(apid, offset, value, 1); }
 
 void probeRepeater()
 {
   using namespace sm8750hw;
-  if (!spmiMap()) return;
+  if (!mapRegion(gSpmiCore, kSpmiCore, 0x3000) || !mapRegion(gSpmiCnfg, kSpmiCnfg, 0x1000) || !mapRegion(gSpmiObs, kSpmiObs, 0x8000)) return;
   const int apid = spmiApid(kRepeaterPpid);
   uint8_t status = 0, enable = 0;
   if (apid < 0 || !spmiRead(apid, kRepeaterStatus, &status) || !spmiRead(apid, kRepeaterEnable, &enable)) {
     note("eUSB2 repeater (SID 7, 0xfd00): not read (APID %d)", apid);
     return;
   }
-  note("eUSB2 repeater (SID 7 APID %d, %s): status [fd08] %02x enable [fd46] %02x (%s)", apid, gSpmiV8 ? "v8" : "v7", status, enable,
+  note("eUSB2 repeater (SID 7 APID %d): status [fd08] %02x enable [fd46] %02x (%s)", apid, status, enable,
        (status & 0x80) && (enable & 0x80) ? "ready and enabled" : "NOT ready/enabled");
 }
 
@@ -1326,10 +1207,9 @@ uint32_t smmuRead(uint32_t off) { return rd32(gSmmu.va + off); }
 SmmuPlan probeSmmu()
 {
   using namespace sm8750hw;
-  const uint64_t smmuBytes = hw(gArgs.baldur).smmuBytes;
   SmmuPlan p;
-  if (!mapRegion(gSmmu, kSmmu, smmuBytes)) { p.error = "cannot map the SMMU"; return p; }
-  p = planSmmuStream(kUsbStream, smmuBytes, smmuRead);
+  if (!mapRegion(gSmmu, kSmmu, kSmmuBytes)) { p.error = "cannot map the SMMU"; return p; }
+  p = planSmmuStream(kUsbStream, kSmmuBytes, smmuRead);
   note("SMMU stream %#x: groups %u banks %u pages %u; %s slot %u (smr %08x s2cr %08x; bank sctlr %08x cbar %08x cba2r %08x) -> %s bank %u%s%s",
        kUsbStream, p.groups, p.banks, p.pages, p.reuse ? "existing entry" : "free", p.slot, p.smr, p.s2cr, p.sctlr, p.cbar, p.cba2r,
        p.keep ? "keep" : "bypass", p.bank, p.error ? ": " : "", p.error ? p.error : "");
@@ -1366,8 +1246,7 @@ bool identitySetup()
   if (!gDomain.begin()) return gDomain.borrow();
   const auto fail = [] { gDomain.finish(false, gIdentityTx.held); return false; };
   // CPU MMIO and TLB maintenance need the same powered bus window as takeover.
-  const uint64_t smmuBytes = sm8750hw::hw(gArgs.baldur).smmuBytes;
-  if (!gCoreClocked || !gDwc.va || !glueClocked() || !mapRegion(gSmmu, sm8750hw::kSmmu, smmuBytes)) return fail();
+  if (!gCoreClocked || !gDwc.va || !glueClocked() || !mapRegion(gSmmu, sm8750hw::kSmmu, sm8750hw::kSmmuBytes)) return fail();
   if (((rd32(gDwc.va + dwc3::GCTL) >> 12) & 3) != 2) return fail();
   wr32(gDwc.va + dwc3::DCTL, rd32(gDwc.va + dwc3::DCTL) & ~(dwc3::DCTL_RUN_STOP | dwc3::DCTL_ULSTCHNGREQ_MASK));
   dsb();
@@ -1398,7 +1277,7 @@ bool identitySetup()
     if (!smmuGuard.held) {
       lockTimedOut = true;
     } else {
-      gIdentity = planSmmuIdentity(sm8750hw::kUsbStream, sm8750hw::hw(gArgs.baldur).smmuBytes, smmuRead);
+      gIdentity = planSmmuIdentity(sm8750hw::kUsbStream, sm8750hw::kSmmuBytes, smmuRead);
       if (!gIdentity.error) {
         start = nowNs();
         failure = applySmmuIdentity(gIdentity, sm8750hw::kUsbStream, gIdentityPa, smmuRead, wr,
@@ -1438,8 +1317,7 @@ bool identitySetup()
 
 bool smmuSetup()
 {
-  const uint64_t smmuBytes = sm8750hw::hw(gArgs.baldur).smmuBytes;
-  if (!mapRegion(gSmmu, sm8750hw::kSmmu, smmuBytes)) return false;
+  if (!mapRegion(gSmmu, sm8750hw::kSmmu, sm8750hw::kSmmuBytes)) return false;
   SmmuPlan p;
   const char *failure = nullptr;
   uint32_t smr = 0, s2cr = 0;
@@ -1447,7 +1325,7 @@ bool smmuSetup()
     Sm8750AppsSmmuGuard smmuGuard(0x55534230u);
     if (!smmuGuard.held) { p.error = "apps SMMU lock timeout"; }
     else {
-      p = planSmmuStream(sm8750hw::kUsbStream, smmuBytes, smmuRead);
+      p = planSmmuStream(sm8750hw::kUsbStream, sm8750hw::kSmmuBytes, smmuRead);
       if (!p.error) {
         const uint64_t deadline = nowNs() + 100000000ull;
         failure = applySmmuStream(p, sm8750hw::kUsbStream, smmuRead,
@@ -1481,13 +1359,12 @@ bool waitGcc(uint32_t off, uint32_t mask, uint32_t want, unsigned us)
 bool enableClocks()
 {
   using namespace sm8750hw;
-  const BoardHw bh = sm8750hw::hw(gArgs.baldur);
   uint32_t v = gcc(kGccUsb30Gdsc);
   if (!(v & kGdscPwrOn)) {
     gccWrite(kGccUsb30Gdsc, (v & ~kGdscSwCollapse) | 1u << 11);   // SW_COLLAPSE off, RETAIN_FF on
     if (!waitGcc(kGccUsb30Gdsc, kGdscPwrOn, kGdscPwrOn, 100000)) { note("usb30 GDSC does not power on (%08x)", gcc(kGccUsb30Gdsc)); return false; }
   }
-  const uint32_t branches[] = {bh.gccCfgNocUsb3Axi, bh.gccAggreUsb3Axi, kGccUsb30Master, kGccUsb30Sleep, kGccUsb30MockUtmi};
+  static const uint32_t branches[] = {kGccCfgNocUsb3Axi, kGccAggreUsb3Axi, kGccUsb30Master, kGccUsb30Sleep, kGccUsb30MockUtmi};
   for (uint32_t b : branches) {
     v = gcc(b);
     if (!(v & kCbcrClkOff)) continue;
@@ -1496,8 +1373,8 @@ bool enableClocks()
   }
   if (!(rd32(gTcsrUsb2.va) & 1u)) { wr32(gTcsrUsb2.va, rd32(gTcsrUsb2.va) | 1u); dsb(); }
   note("clocks: GDSC %08x master %08x cfg_noc %08x aggre %08x tcsr usb2 %08x", gcc(kGccUsb30Gdsc), gcc(kGccUsb30Master),
-       gcc(bh.gccCfgNocUsb3Axi), gcc(bh.gccAggreUsb3Axi), rd32(gTcsrUsb2.va));
-  return clocksOn(gcc(kGccUsb30Gdsc), gcc(kGccUsb30Master), gcc(bh.gccCfgNocUsb3Axi), gcc(bh.gccAggreUsb3Axi));
+       gcc(kGccCfgNocUsb3Axi), gcc(kGccAggreUsb3Axi), rd32(gTcsrUsb2.va));
+  return clocksOn(gcc(kGccUsb30Gdsc), gcc(kGccUsb30Master), gcc(kGccCfgNocUsb3Axi), gcc(kGccAggreUsb3Axi));
 }
 
 // sm8750-usb-phy=1: the eUSB2 PHY reset and Project-SunUEFI's piano init sequence (the controller is halted).
@@ -1514,10 +1391,6 @@ void phyInit()
     wr32(gM31.va + w.offset, w.value);
     dsb();
   }
-  if (gArgs.baldur) {
-    wr32(gM31.va + kM31HsDiscEn, rd32(gM31.va + kM31HsDiscEn) | kM31HsDiscEnTxBit);
-    dsb();
-  }
   probePhy();
 }
 
@@ -1532,6 +1405,40 @@ void selectUtmi()
   IODelay(100);
   qsWrite(kQsGeneralCfg, rd32(cfg) & ~kQsPipeUtmiClkDis);
   note("QSCRATCH general %08x: UTMI clock as PIPE clock", rd32(cfg));
+}
+
+bool startSuperSpeedPhy()
+{
+  const bool isSm8850 = bootArg("baldur-usb", 0) != 0;
+  const qmp::BoardClocks &clk = isSm8850 ? qmp::kSm8850Clocks : qmp::kSm8750Clocks;
+  if (!mapRegion(gQmp, qmp::kQmpBase, qmp::kQmpBytes) || !mapRegion(gQmpTcsr3, clk.tcsrUsb3, 4)) {
+    note("QMP USB3 PHY: MMIO map failed; falling back to USB 2.0 High-Speed");
+    return false;
+  }
+  bool reverse = false;
+  if (mapRegion(gTlmm61, sm8750hw::kTlmmGpio61, 8)) {
+    reverse = (rd32(gTlmm61.va + 4) & 1u) != 0u;
+  }
+  struct QmpHal {
+    uint32_t rdGcc(uint32_t off) { return gcc(off); }
+    void wrGcc(uint32_t off, uint32_t v) { gccWrite(off, v); }
+    uint32_t rdTcsr3() { return rd32(gQmpTcsr3.va); }
+    void wrTcsr3(uint32_t v) { wr32(gQmpTcsr3.va, v); dsb(); }
+    uint32_t rdQmp(uint32_t off) { return rd32(gQmp.va + off); }
+    void wrQmp(uint32_t off, uint32_t v) { wr32(gQmp.va + off, v); dsb(); }
+    uint32_t rdQs(uint32_t off) { return rd32(gQs.va + off); }
+    void wrQs(uint32_t off, uint32_t v) { qsWrite(off, v); }
+    void udelay(uint32_t us) { IODelay(us); }
+  } qh;
+  const qmp::InitResult r = qmp::powerOnUsb3(qh, clk, reverse);
+  if (r.ok) {
+    note("QMP USB3 PHY v8 (%s) locked in %u us (dp=%u orient=%s gdsc=%08x pcs=%08x): SuperSpeed enabled",
+         isSm8850 ? "SM8850" : "SM8750", r.pollUs, r.dpActive ? 1u : 0u, reverse ? "CC2" : "CC1", r.gdsc, r.pcsStatus);
+    return true;
+  }
+  note("QMP USB3 PHY v8 failed at %s (gdsc=%08x pcs=%08x): falling back to USB 2.0 High-Speed",
+       r.failStage ? r.failStage : "unknown", r.gdsc, r.pcsStatus);
+  return false;
 }
 
 // The Qualcomm glue's VBUS/session override: without it the core sees no attach (Project-SunUEFI test 65 on piano). Set by the
@@ -1601,7 +1508,7 @@ void lockGive(volatile uint32_t *word)
 // The rails' RPMh addresses (cmd-db, read once) and apps DRV-2 (mapped once); one VRM transaction a vote through Sm8750Bluetooth's
 // vrmSend (BtRpmh.h: an idle ACTIVE TCS 2, 1, 0; completion polled for at most 100 ms; a TCS that does not complete is never used
 // again), with the DRV-2 lock word held around it.
-uint32_t gRailAddr[cold::kMaxRails];
+uint32_t gRailAddr[cold::kRails];
 bool gCmdDbTried, gCmdDbOk;
 
 bool coldCmdDb()
@@ -1622,16 +1529,14 @@ bool coldCmdDb()
   }
   db.map->release();
   gCmdDbOk = true;
-  char line[256];
+  char line[200];
   size_t n = 0;
-  const unsigned nRails = cold::railCount(gArgs.baldur);
-  const cold::Rail *table = cold::railTable(gArgs.baldur);
-  for (unsigned i = 0; i < nRails && n < sizeof line; ++i) {
-    const int rc = sm8750_rpmh::cmdDbFind(copy, kCmdDbBytes, table[i].cmdDb, &gRailAddr[i]);
+  for (unsigned i = 0; i < cold::kRails && n < sizeof line; ++i) {
+    const int rc = sm8750_rpmh::cmdDbFind(copy, kCmdDbBytes, cold::kRailTable[i].cmdDb, &gRailAddr[i]);
     if (rc) gRailAddr[i] = 0;
     gCmdDbOk = gCmdDbOk && !rc;
-    n += size_t(rc ? snprintf(line + n, sizeof line - n, "%s%s none (%d)", i ? ", " : "", table[i].cmdDb, rc)
-                   : snprintf(line + n, sizeof line - n, "%s%s %#x", i ? ", " : "", table[i].cmdDb, gRailAddr[i]));
+    n += size_t(rc ? snprintf(line + n, sizeof line - n, "%s%s none (%d)", i ? ", " : "", cold::kRailTable[i].cmdDb, rc)
+                   : snprintf(line + n, sizeof line - n, "%s%s %#x", i ? ", " : "", cold::kRailTable[i].cmdDb, gRailAddr[i]));
   }
   IOFreeData(copy, kCmdDbBytes);
   note("cold: cmd-db: %s", line);
@@ -1644,9 +1549,7 @@ extern "C" int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_
 
 int coldRailVote(unsigned i, uint16_t mv, bool enable)
 {
-  const unsigned nRails = cold::railCount(gArgs.baldur);
-  const cold::Rail *table = cold::railTable(gArgs.baldur);
-  if (i >= nRails) return -22;
+  if (i >= cold::kRails) return -22;
   if (!coldCmdDb() && !gRailAddr[i]) return -19;
   if (!gRailAddr[i]) return -19;
   const Sm8750WcnVrmCmd on[3] = {{Sm8750WcnVrmMode, Sm8750WcnVrmModeNpm}, {Sm8750WcnVrmVoltage, mv}, {Sm8750WcnVrmEnable, 1}};
@@ -1657,7 +1560,7 @@ int coldRailVote(unsigned i, uint16_t mv, bool enable)
   for (unsigned k = 0; k < cnt; ++k) batch[k] = {gRailAddr[i] + src[k].reg, src[k].value, 1u};
   const int kr = sm8750_rpmh_write_batch(0u, batch, cnt);
   const int rc = kr == 0 ? 0 : kr == 6 ? -16 : kr == 49 ? -60 : -5;
-  note("cold: rsc: %s (%#x) %s via sm8750_rpmh_write_batch: %s (kr %d)", table[i].cmdDb,
+  note("cold: rsc: %s (%#x) %s via sm8750_rpmh_write_batch: %s (kr %d)", cold::kRailTable[i].cmdDb,
        gRailAddr[i], enable ? "mode 7, set point, enable 1" : "enable 0",
        rc == 0 ? "completed" : rc == -16 ? "NOT sent (busy)" : "NOT completed", kr);
   return rc;
@@ -1671,13 +1574,23 @@ unsigned gApidCount;
 Region gChnl;
 int gChnlApid = -1;
 
-bool coldSpmiMapped() { return spmiMap(); }
+bool coldSpmiMapped()
+{
+  using namespace sm8750hw;
+  return mapRegion(gSpmiCore, kSpmiCore, 0x3000) && mapRegion(gSpmiCnfg, kSpmiCnfg, 0x1000) && mapRegion(gSpmiObs, kSpmiObs, 0x8000);
+}
 int coldApid(uint16_t ppid)
 {
   for (unsigned i = 0; i < gApidCount; ++i)
     if (gApids[i].ppid == ppid) return gApids[i].apid;
   if (!coldSpmiMapped()) return -19;
-  const int found = spmiApid(ppid);
+  const uint32_t version = rd32(gSpmiCore.va), count = rd32(gSpmiCore.va + 4) & 0x7ffu;
+  int found = -1;
+  if (version >= 0x70000000u && version < 0x80000000u && count && count <= 1024)
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t map = rd32(gSpmiCore.va + 0x2000 + 4 * i);
+      if (map && ((map >> 8) & 0xfffu) == ppid && (found < 0 || (rd32(gSpmiCnfg.va + 4 * i) & 7u) == 0)) found = int(i);
+    }
   if (gApidCount < sizeof gApids / sizeof gApids[0]) gApids[gApidCount++] = {ppid, found};
   return found;
 }
@@ -1692,7 +1605,7 @@ int coldSpmiOwner(uint16_t ppid)
 {
   if (!gArgs.spmi) return -2;
   const int apid = coldApid(ppid);
-  return apid < 0 ? -1 : spmiOwnerOf(apid);
+  return apid < 0 ? -1 : int(rd32(gSpmiCnfg.va + 4 * uint32_t(apid)) & 7u);
 }
 int coldSpmiWrite(uint16_t ppid, uint8_t reg, uint8_t v)
 {
@@ -1705,23 +1618,7 @@ int coldSpmiWrite(uint16_t ppid, uint8_t reg, uint8_t v)
     if (gChnl.map) gChnl.map->release();
     gChnl = {};
     gChnlApid = -1;
-    const uint64_t chBase = gSpmiV8 ? kSpmiV8Chnl : kSpmiChnl;
-    const uint64_t chStride = gSpmiV8 ? kSpmiV8ChnlStride : kSpmiChnlStride;
-    if (!mapRegion(gChnl, chBase + chStride * uint32_t(apid), 0x20)) return -12;
-    if (gSpmiV8) {
-      uint8_t oType[2] = {}, cType[2] = {};
-      const uintptr_t c = gChnl.va;
-      const bool ok = spmiReadBytes(apid, 0x04, oType, 2) &&
-                      sm8750spmi::read([c](uint32_t off) { return rd32(c + off); },
-                                       [c](uint32_t off, uint32_t val) { wr32(c + off, val); },
-                                       [](unsigned us) { IODelay(us); }, 0x04, cType, 2) == sm8750spmi::Result::ok &&
-                      oType[0] == cType[0] && oType[1] == cType[1];
-      if (!ok) {
-        gChnl.map->release();
-        gChnl = {};
-        return -5;
-      }
-    }
+    if (!mapRegion(gChnl, kSpmiChnl + uint64_t(kSpmiChnlStride) * uint32_t(apid), 0x20)) return -12;
     gChnlApid = apid;
   }
   // One byte (opcode 0, extended write): Sm8750Spmi.h's transaction under the SPMI lock every kext shares.
@@ -1750,8 +1647,7 @@ void coldIoDelay(void *, unsigned us) { IODelay(us); }
 cold::TypeC coldTypec()
 {
   cold::TypeC t;
-  if (gArgs.baldur || !gArgs.spmi || bootArg("sm8750-power", 0) || bootArg("sm8750-usbhost", 0) || !coldSpmiMapped() || gSpmiV8)
-    return t;
+  if (!gArgs.spmi || bootArg("sm8750-power", 0) || bootArg("sm8750-usbhost", 0) || !coldSpmiMapped()) return t;
   const sm8750power::Io io = {nullptr, coldIoRd, coldIoWr, coldIoDelay};
   const sm8750power::Arbiter a = sm8750power::spmiArbiter(io);
   if (!a.v7) return t;
@@ -1810,7 +1706,7 @@ struct ColdHal {
   }
   bool gpio61(uint32_t *cfg, uint32_t *io)
   {
-    if (gArgs.baldur || !mapRegion(gTlmm61, sm8750hw::kTlmmGpio61, 8)) return false;
+    if (!mapRegion(gTlmm61, sm8750hw::kTlmmGpio61, 8)) return false;
     *cfg = rd32(gTlmm61.va);
     *io = rd32(gTlmm61.va + 4);
     return true;
@@ -1844,22 +1740,6 @@ cold::Result gColdLast;
 uint32_t gColdReasons;
 bool gColdRan;
 
-// SM8850 (baldur) dual-port USB2 mux (TLMM GPIO30): 0 = bottom USB 3.2+DP, 1 = side USB 2.0.
-// Only driven when explicitly requested (baldur-usb-port=0|1); when -1 (auto), keeps firmware/host selection.
-void baldurSelectUsbPort(int32_t port)
-{
-  using namespace sm8750hw;
-  if (!gArgs.baldur || (port != 0 && port != 1)) return;
-  if (!mapRegion(gTlmm30, kTlmmGpio30, 8)) return;
-  const uint32_t cfg = rd32(gTlmm30.va);
-  if (cfg != 0xffffffffu) {
-    wr32(gTlmm30.va, (cfg & ~0x3fu) | (1u << 9));
-    wr32(gTlmm30.va + 4, port ? 2u : 0u);
-    dsb();
-    note("baldur usb-port: TLMM gpio30 -> %d (%s port)", port, port ? "side" : "bottom");
-  }
-}
-
 // The test hook (if any), the inherited state read and reported, the decision: true = the cold start.
 bool coldDecide(uint32_t sim)
 {
@@ -1868,9 +1748,9 @@ bool coldDecide(uint32_t sim)
     note("cold: cannot map the USB blocks: the inherited state is taken as it is");
     return false;
   }
-  if (sim) cold::simulate(h, sim, gArgs.baldur);
-  const cold::Inherited s = cold::inspect(h, gArgs.spmi != 0, (sim & cold::kSimRails) != 0, gArgs.baldur);
-  gColdReasons = cold::report(h, s, gArgs.cold, gArgs.spmi != 0, gArgs.baldur);
+  if (sim) cold::simulate(h, sim);
+  const cold::Inherited s = cold::inspect(h, gArgs.spmi != 0, (sim & cold::kSimRails) != 0);
+  gColdReasons = cold::report(h, s, gArgs.cold, gArgs.spmi != 0);
   return gArgs.cold == cold::Mode::always || (gArgs.cold == cold::Mode::automatic && gColdReasons);
 }
 
@@ -1896,8 +1776,8 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
     ColdHal h;
     gColdRan = true;
     ++gWatch.colds;
-    if (prepared) cold::finishColdStart(h, gArgs.coldSteps, gColdLast, gArgs.baldur);
-    else gColdLast = coldMap() ? cold::coldStart(h, gArgs.coldSteps, gArgs.baldur) : cold::Result{};
+    if (prepared) cold::finishColdStart(h, gArgs.coldSteps, gColdLast);
+    else gColdLast = coldMap() ? cold::coldStart(h, gArgs.coldSteps) : cold::Result{};
     if (!gColdLast.ok() || !coldMap()) { stage(-11, "takeover: the cold start (its 'cold cN FAILED' line names the step)"); return false; }
     gCoreClocked = true;
     gSnpsId = 0;   // read again below
@@ -1940,9 +1820,15 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
     stage(14, "takeover: M31 eUSB2 PHY init");
     phyInit();
   }
-  if (gArgs.utmi) {
+  bool ssActive = false;
+  if (gArgs.ss) {
+    stage(15, "takeover: QMP USB3 SuperSpeed PHY v8");
+    ssActive = startSuperSpeedPhy();
+    gGadget.setSuperSpeed(ssActive);
+  } else if (gArgs.utmi) {
     stage(15, "takeover: UTMI clock select");
     selectUtmi();
+    gGadget.setSuperSpeed(false);
   }
   stage(16, "takeover: core soft reset");
   uint32_t waited = 0;
@@ -1968,7 +1854,7 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
       packets[bulkEp(p)] = 4;
     }
     packets[kNetNotifyEp] = 1;
-    packets[kNetBulkEp] = 12;
+    packets[kNetBulkEp] = ssActive ? 16 : 12;
     const uint32_t fifo0 = gHal.rd(GTXFIFOSIZ0);
     const TxFifoPlan plan = planTxFifos(packets, TxFifoPlan::kMax, fifo0,
                                         txFifoRamWords(gHal.rd(GHWPARAMS1), gHal.rd(GHWPARAMS6), gHal.rd(GHWPARAMS7)),
@@ -1992,7 +1878,6 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
          gHal.rd(GTXFIFOSIZ0 + 12), gHal.rd(GTXFIFOSIZ0 + 16), gHal.rd(GTXFIFOSIZ0 + 20), gHal.rd(GTXFIFOSIZ0 + 24), gHal.rd(GTXFIFOSIZ0 + 28),
          gHal.rd(GTXFIFOSIZ0 + 32));
   stage(18, "takeover: VBUS/session override");
-  baldurSelectUsbPort(gArgs.usbPort);
   if (!sessionValid(true)) note("QSCRATCH readback differs (continuing)");
   stage(19, "takeover: run");
   // From here on the host may be enumerating: notes only through the note thread.
@@ -2175,7 +2060,7 @@ bool sleepStep()
       SleepPowerResult down;
       if (halted) {
         SleepPowerHal ph;
-        down = sleepPowerDown(ph, gArgs.baldur);
+        down = sleepPowerDown(ph);
       } else {
         gHal.note("sleep %u: halt timed out (DSTS %08x DCTL %08x GEVNTCOUNT %08x): clocks left on",
                   n, gHal.rd(DSTS), gHal.rd(DCTL), gHal.rd(GEVNTCOUNT));
@@ -2191,10 +2076,10 @@ bool sleepStep()
     // The host-loan path has gRunning=false and is handled by setPowerState itself.
     IOLockUnlock(gSleepLock);
     SleepPowerHal ph;
-    const SleepWakeResult wake = sleepPowerUp(ph, gArgs.baldur);
+    const SleepWakeResult wake = sleepPowerUp(ph);
     ColdHal h;
     const uint32_t steps = cold::kStepsDefault | (wake.usb30WasCollapsed ? cold::kStepBcr : 0u);
-    const cold::Result restored = (wake.ok() && coldMap()) ? cold::coldStart(h, steps, gArgs.baldur) : cold::Result{};
+    const cold::Result restored = (wake.ok() && coldMap()) ? cold::coldStart(h, steps) : cold::Result{};
     const bool powered = glueClocked();
     IOLockLock(gSleepLock);
     const SleepOn o = gSleep.on(powered);
@@ -2306,17 +2191,6 @@ bool repeaterTuning(bool host)
 bool repeaterMode(bool host)
 {
   using namespace sm8750hw;
-  if (gArgs.baldur) {
-    uint8_t en = 0xff, st = 0xff;
-    const bool read = !coldSpmiRead(kRepeaterPpid, kRepeaterEnable, &en) && !coldSpmiRead(kRepeaterPpid, kRepeaterStatus, &st);
-    int r = 0;
-    if (!read || !(en & kRptEnable)) r = coldSpmiWrite(kRepeaterPpid, kRepeaterEnable, kRptEnable);
-    (void)coldSpmiRead(kRepeaterPpid, kRepeaterEnable, &en);
-    (void)coldSpmiRead(kRepeaterPpid, kRepeaterStatus, &st);
-    note("hand-off: SM8850 repeater %s mode: EN_CTL1 %02x status %02x (0xe8/0xed untouched, write %d)",
-         host ? "host" : "device", en, st, r);
-    return !r && (en & kRptEnable) != 0;
-  }
   const bool tuned = repeaterTuning(host);
   const uint8_t value = host ? kRptClk19p2 : 0;
   int r = coldSpmiWrite(kRepeaterPpid, kRptForceEn5, value);
@@ -2958,7 +2832,7 @@ IOReturn Sm8750Dwc3::callPlatformFunction(const OSSymbol *functionName, bool wai
 
 IOService *Sm8750Dwc3::probe(IOService *provider, SInt32 *score)
 {
-  readArgs(provider);
+  readArgs();
   if (!gArgs.level || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
@@ -2966,8 +2840,7 @@ IOService *Sm8750Dwc3::probe(IOService *provider, SInt32 *score)
 bool Sm8750Dwc3::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-  note("start: board=%s usb-port=%d sm8750-usb=%u phy=%u smmu=%u utmi=%u delay=%u shell=%u hid=%u net=%u irq=%u idle=%u (DWC3 %#llx, SMMU stream %#x, %s)",
-       gArgs.baldur ? "baldur(SM8850)" : "piano(SM8750)", gArgs.usbPort,
+  note("start: sm8750-usb=%u phy=%u smmu=%u utmi=%u delay=%u shell=%u hid=%u net=%u irq=%u idle=%u (DWC3 %#llx, SMMU stream %#x, %s)",
        gArgs.level, gArgs.phy, gArgs.smmu, gArgs.utmi, gArgs.delay, gArgs.shell, gArgs.hid, gArgs.net, gArgs.irq, gArgs.idle,
        sm8750hw::kDwc3, sm8750hw::kUsbStream, gArgs.irq ? "interrupt, else polled" : gArgs.idle ? "polled, adaptive" : "polled every 1 ms");
   note("start: controller recovery (USB-WEDGE.md): EP0 left with SET STALL; a command that does not complete -> RUN_STOP off, DCTL.CSFTRST, "
@@ -3011,7 +2884,7 @@ bool Sm8750Dwc3::start(IOService *provider)
     // What the cold start would find (read only; at level 2 the USB thread reads it again before its decision).
     if (coldMap()) {
       ColdHal h;
-      cold::report(h, cold::inspect(h, gArgs.spmi != 0, false, gArgs.baldur), gArgs.cold, gArgs.spmi != 0, gArgs.baldur);
+      cold::report(h, cold::inspect(h, gArgs.spmi != 0), gArgs.cold, gArgs.spmi != 0);
     }
     stage(9, "probe done (sm8750-usb=1: nothing written)");
     setProperty("sm8750-usb-stage", uint64_t(uint32_t(sm8750_dwc3_stage)), 32);
@@ -3022,7 +2895,7 @@ bool Sm8750Dwc3::start(IOService *provider)
   const bool prepare = cold::prepareIdentityAtBoot(gCoreClocked, gArgs.smmu, gArgs.cold);
   if (prepare) {
     ColdHal h;
-    if (!coldMap() || !cold::prepareColdStart(h, gArgs.coldSteps, gColdLast, gArgs.baldur) || !glueClocked()) {
+    if (!coldMap() || !cold::prepareColdStart(h, gArgs.coldSteps, gColdLast) || !glueClocked()) {
       stage(-6, "shared domain: could not prepare a clocked and stopped USB device");
       return true;
     }

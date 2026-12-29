@@ -114,6 +114,9 @@ public:
   unsigned interfaces() const { return 2 * portCount + (netOn ? 2 : 0); }
   // TX FIFO sizes written by initDevice() (the network function's; planTxFifos), before the core runs.
   void setTxFifoPlan(const TxFifoPlan &plan) { fifoPlan = plan; }
+  // Enable USB 3.0 SuperSpeed device mode (requires QMP USB3 PHY PIPE clock active).
+  void setSuperSpeed(bool on) { superSpeedWanted = on; }
+  bool isSuperSpeed() const { return superSpeed; }
 
   // GCTL reads the device role. Every method that touches a device register (DCTL, DSTS, DCFG, the endpoint commands) asks first
   // and touches nothing when it does not: the role switch is the caller's (UsbCold.h's toDevice: the xHCI halted, PRTCAPDIR, then
@@ -178,7 +181,8 @@ public:
       return false;
     }
     h->wr(GCTL, gctl | GCTL_DSBLCLKGTNG);
-    h->wr(DCFG, (h->rd(DCFG) & ~(DCFG_DEVSPD_MASK | DCFG_DEVADDR_MASK | DCFG_NUMP_MASK | DCFG_LPM_CAP)) | DCFG_SPEED_HS | dcfgNump(16));
+    const uint32_t devSpd = superSpeedWanted ? DCFG_SPEED_SS : DCFG_SPEED_HS;
+    h->wr(DCFG, (h->rd(DCFG) & ~(DCFG_DEVSPD_MASK | DCFG_DEVADDR_MASK | DCFG_NUMP_MASK | DCFG_LPM_CAP)) | devSpd | dcfgNump(16));
     for (unsigned i = 0; i < kPhys; ++i) ep[i] = EpState{};
     netAlt = netAltNew = 0;
     netNotifyPending = 0;
@@ -522,7 +526,7 @@ private:
   EpState ep[kPhys];
   uint32_t inEnded[kPorts] = {};   // takeInUnconfirmed(): bulk IN bytes ended unfinished
   Phase phase;
-  bool threeStage, highSpeed;
+  bool threeStage, highSpeed, superSpeed = false, superSpeedWanted = false;
   uint8_t statusPhys, dataPhys;
   uint16_t ep0Mps;
   uint32_t setupNotes;
@@ -586,10 +590,10 @@ private:
     return false;
   }
 
-  bool configureEp(unsigned phys, unsigned type, unsigned mps, uint32_t action, unsigned intervalM1)
+  bool configureEp(unsigned phys, unsigned type, unsigned mps, uint32_t action, unsigned intervalM1, unsigned burst = 0)
   {
     using namespace dwc3;
-    uint32_t p0 = depcfgType(type) | depcfgMps(mps) | action;
+    uint32_t p0 = depcfgType(type) | depcfgMps(mps) | depcfgBurst(burst) | action;
     if ((phys & 1) && type != EP_CONTROL) p0 |= depcfgFifo(phys >> 1);   // IN endpoint n uses TX FIFO n
     uint32_t p1 = DEPCFG_XFER_COMPLETE_EN | depcfgEpNumber(phys);
     if (type == EP_CONTROL) p1 |= DEPCFG_XFER_NOT_READY_EN;
@@ -764,8 +768,9 @@ private:
       ++stats.connects;
       const uint32_t speed = h->rd(DSTS) & DSTS_CONNECTSPD_MASK;
       stats.speed = uint8_t(speed);
+      superSpeed = speed == SPEED_SS;
       highSpeed = speed == SPEED_HS;
-      ep0Mps = speed == SPEED_SS ? 512 : 64;
+      ep0Mps = superSpeed ? 512 : 64;
       h->note("connected: %s", speed == SPEED_HS ? "high speed" : speed == SPEED_SS ? "super speed" : "full speed");
       configureEp(0, EP_CONTROL, ep0Mps, DEPCFG_ACTION_MODIFY, 0);
       configureEp(1, EP_CONTROL, ep0Mps, DEPCFG_ACTION_MODIFY, 0);
@@ -1018,12 +1023,13 @@ private:
         const uint8_t kind = uint8_t(value >> 8), which = uint8_t(value);
         unsigned n = 0;
         switch (kind) {
-        case 1: n = which ? 0 : deviceDescriptor(data, cap, productId); break;
-        case 2: n = which ? 0 : configDescriptor(data, cap, 2, highSpeed, portCount, netOn); break;
+        case 1: n = which ? 0 : deviceDescriptor(data, cap, productId, superSpeed); break;
+        case 2: n = which ? 0 : configDescriptor(data, cap, 2, highSpeed, portCount, netOn, superSpeed); break;
         case 3: n = stringDescriptor(data, cap, which, netOn ? kStringCount : kStringCountAcm); break;
-        case 6: n = which ? 0 : qualifierDescriptor(data, cap); break;
-        case 7: n = which ? 0 : configDescriptor(data, cap, 7, !highSpeed, portCount, netOn); break;
-        default: n = 0; break;   // BOS (USB 2.0 device) and the rest: stall
+        case 6: n = (which || superSpeed) ? 0 : qualifierDescriptor(data, cap); break;
+        case 7: n = (which || superSpeed) ? 0 : configDescriptor(data, cap, 7, !highSpeed, portCount, netOn, false); break;
+        case 15: n = (which || (!superSpeed && !superSpeedWanted)) ? 0 : bosDescriptor(data, cap); break;
+        default: n = 0; break;
         }
         if (!n || n > cap) return stall;
         return {kIn, uint16_t(n)};
@@ -1052,6 +1058,14 @@ private:
           return none;
         }
         return value ? stall : none;
+      case 0x30:   // SET_SEL (USB 3.0 U1/U2 exit latencies: 6-byte OUT data stage)
+        if (in || recipient || length != 6) return stall;
+        outPort = -1;
+        outRequest = 0x30;
+        return {kOut, 6};
+      case 0x31:   // SET_ISOCH_DELAY (USB 3.0)
+        if (in || recipient || length) return stall;
+        return none;
       default:
         return stall;
       }
@@ -1119,7 +1133,7 @@ private:
   // ------------------------------------------------------------------------------------------------ the network function
   unsigned netComm() const { return 2 * portCount; }
   unsigned netData() const { return 2 * portCount + 1; }
-  uint32_t netBitrate() const { return highSpeed ? 480000000u : 12000000u; }
+  uint32_t netBitrate() const { return superSpeed ? 4000000000u : (highSpeed ? 480000000u : 12000000u); }
 
   // The NCM requests (6.2) to the communications interface. NTB16 only, no CRC; the optional ones the host may still send are
   // taken and ignored rather than stalled.
@@ -1185,8 +1199,10 @@ private:
     uint32_t enable = h->rd(DALEPENA) & ~(1u << kNetOutPhys | 1u << kNetInPhys);
     bool ok = true;
     if (alt == 1) {
-      const unsigned mps = highSpeed ? 512 : 64;
-      ok = configureEp(kNetOutPhys, EP_BULK, mps, DEPCFG_ACTION_INIT, 0) && configureEp(kNetInPhys, EP_BULK, mps, DEPCFG_ACTION_INIT, 0);
+      const unsigned mps = superSpeed ? 1024 : (highSpeed ? 512 : 64);
+      const unsigned burst = superSpeed ? 15 : 0;
+      ok = configureEp(kNetOutPhys, EP_BULK, mps, DEPCFG_ACTION_INIT, 0, burst) &&
+           configureEp(kNetInPhys, EP_BULK, mps, DEPCFG_ACTION_INIT, 0, burst);
       if (ok) {
         ep[kNetOutPhys].configured = ep[kNetInPhys].configured = true;
         enable |= 1u << kNetOutPhys | 1u << kNetInPhys;
@@ -1309,19 +1325,22 @@ private:
   bool configure()
   {
     using namespace dwc3;
-    const unsigned mps = highSpeed ? 512 : 64;
+    const unsigned mps = superSpeed ? 1024 : (highSpeed ? 512 : 64);
+    const unsigned acmBurst = superSpeed ? 3 : 0;
+    const unsigned notifyInt = (highSpeed || superSpeed) ? kNotifyIntervalHs - 1 : 0;
     uint32_t enable = 3;
     for (unsigned p = 0; p < portCount; ++p) {
       const unsigned notify = physOf(notifyEp(p), true), out = physOf(bulkEp(p), false), in = physOf(bulkEp(p), true);
-      if (!configureEp(notify, EP_INTERRUPT, kNotifyMps, DEPCFG_ACTION_INIT, highSpeed ? kNotifyIntervalHs - 1 : 0) ||
-          !configureEp(out, EP_BULK, mps, DEPCFG_ACTION_INIT, 0) || !configureEp(in, EP_BULK, mps, DEPCFG_ACTION_INIT, 0))
+      if (!configureEp(notify, EP_INTERRUPT, kNotifyMps, DEPCFG_ACTION_INIT, notifyInt) ||
+          !configureEp(out, EP_BULK, mps, DEPCFG_ACTION_INIT, 0, acmBurst) ||
+          !configureEp(in, EP_BULK, mps, DEPCFG_ACTION_INIT, 0, acmBurst))
         return false;
       ep[notify].configured = ep[out].configured = ep[in].configured = true;
       enable |= 1u << notify | 1u << out | 1u << in;
     }
     // The network function: its notification endpoint; the data interface starts at alternate 0 (no bulk endpoints).
     if (netOn) {
-      if (!configureEp(kNetNotifyPhys, EP_INTERRUPT, kNotifyMps, DEPCFG_ACTION_INIT, highSpeed ? kNotifyIntervalHs - 1 : 0)) return false;
+      if (!configureEp(kNetNotifyPhys, EP_INTERRUPT, kNotifyMps, DEPCFG_ACTION_INIT, notifyInt)) return false;
       ep[kNetNotifyPhys].configured = true;
       enable |= 1u << kNetNotifyPhys;
     }

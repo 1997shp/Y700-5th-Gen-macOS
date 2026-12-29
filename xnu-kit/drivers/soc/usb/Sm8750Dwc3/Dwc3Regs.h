@@ -36,8 +36,8 @@ constexpr uint32_t GUSB2PHYCFG_SUSPHY = 1u << 6, GUSB2PHYCFG_ENBLSLPM = 1u << 8,
 // GEVNTSIZ
 constexpr uint32_t GEVNTSIZ_INTMASK = 1u << 31;
 // DCFG
-constexpr uint32_t DCFG_DEVSPD_MASK = 7u, DCFG_SPEED_HS = 0u, DCFG_DEVADDR_MASK = 0x7fu << 3, DCFG_NUMP_MASK = 0x1fu << 17,
-                   DCFG_LPM_CAP = 1u << 22;
+constexpr uint32_t DCFG_DEVSPD_MASK = 7u, DCFG_SPEED_HS = 0u, DCFG_SPEED_SS = 4u, DCFG_DEVADDR_MASK = 0x7fu << 3,
+                   DCFG_NUMP_MASK = 0x1fu << 17, DCFG_LPM_CAP = 1u << 22;
 constexpr uint32_t dcfgAddress(unsigned a) { return (a & 0x7fu) << 3; }
 constexpr uint32_t dcfgNump(unsigned n) { return (n & 0x1fu) << 17; }
 // DCTL
@@ -65,6 +65,7 @@ enum : uint32_t {
 constexpr uint32_t depcfgType(unsigned t) { return (t & 3u) << 1; }
 constexpr uint32_t depcfgMps(unsigned m) { return (m & 0x7ffu) << 3; }
 constexpr uint32_t depcfgFifo(unsigned f) { return (f & 0x1fu) << 17; }
+constexpr uint32_t depcfgBurst(unsigned b) { return (b & 0xfu) << 22; }
 constexpr uint32_t DEPCFG_ACTION_INIT = 0, DEPCFG_ACTION_MODIFY = 2u << 30;
 constexpr uint32_t DEPCFG_XFER_COMPLETE_EN = 1u << 8, DEPCFG_XFER_NOT_READY_EN = 1u << 10;
 constexpr uint32_t depcfgInterval(unsigned m1) { return (m1 & 0xffu) << 16; }
