@@ -164,6 +164,7 @@ static volatile uint32_t agx_glbundle_on, agx_last_refused_type, agx_last_refuse
 static char agx_last_refused_proc[20];
 static bool agx_set(OSDictionary * dictionary, const char * key, const char * value);
 static void agx_set_u32(OSDictionary * table, const char * key, uint32_t value);
+static OSDictionary * agx_create_perf_stats(const BaldurGpuDiag * diag);
 
 bool
 AGXAccelerator::start(IOService * provider)
@@ -4829,6 +4830,12 @@ agx_note_read(const char * key)
 	if (key == NULL) {
 		return NULL;
 	}
+	if (strcmp(key, "PerformanceStatistics") == 0) {
+		BaldurGpuDiag diag = {};
+
+		baldur_gpu_get_diag(&diag);
+		return agx_create_perf_stats(&diag);
+	}
 	if (strcmp(key, "IOGLBundleName") == 0 || strcmp(key, "IOGLESBundleName") == 0) {
 		if (OSIncrementAtomic(&agx_gl_reads) < 24) {
 			proc_selfname(name, sizeof(name));
@@ -4904,12 +4911,35 @@ agx_set_i32(OSDictionary * table, const char * key, int32_t value)
 	}
 }
 
+static OSDictionary *
+agx_create_perf_stats(const BaldurGpuDiag * diag)
+{
+	OSDictionary * stats = OSDictionary::withCapacity(4);
+	uint32_t busy;
+
+	if (stats == NULL) {
+		return NULL;
+	}
+	busy = diag->busyPct > 100u ? 100u : diag->busyPct;
+	agx_set_u32(stats, "Device Utilization %", busy);
+	agx_set_u32(stats, "Renderer Utilization %", busy);
+	agx_set_u32(stats, "Tiler Utilization %", busy);
+	agx_set_u32(stats, "GPU Activity(%)", busy);
+	return stats;
+}
+
 static void
 agx_attach_baldur_diag(OSDictionary * table)
 {
 	BaldurGpuDiag diag = {};
+	OSDictionary * perf;
 
 	baldur_gpu_get_diag(&diag);
+	perf = agx_create_perf_stats(&diag);
+	if (perf != NULL) {
+		table->setObject("PerformanceStatistics", perf);
+		perf->release();
+	}
 	agx_set_u32(table, "BaldurGpuUp", diag.up);
 	agx_set_u32(table, "BaldurGpuChipId", diag.chipId);
 	agx_set_u32(table, "BaldurGpuSpeedBin", diag.speedBin);
