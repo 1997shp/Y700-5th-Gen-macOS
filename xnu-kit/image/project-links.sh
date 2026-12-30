@@ -50,3 +50,11 @@ airdrop=/Library/Preferences/com.apple.Sharing
 /usr/bin/defaults read "$airdrop" PINPairingAirDrop >/dev/null 2>&1 ||
     { /usr/bin/defaults write "$airdrop" PINPairingAirDrop -bool false &&
         printf 'project-links: %s PINPairingAirDrop=false\n' "$airdrop"; }
+# Apple Music's default HLS streaming uses FairPlay Streaming (lskdd requests SDCRT hardware
+# attestation from mobileactivationd and fails with -42765 without a Secure Enclave). Setting
+# noHLS=true makes Music.app fall back to progressive 256 kbps AAC (.m4p) via FigCPEFP/fairplayd,
+# preserving FairPlay DRM and subscription checks. Lossless and Dolby Atmos remain HLS-only.
+music=/Library/Preferences/com.apple.Music
+/usr/bin/defaults read "$music" noHLS >/dev/null 2>&1 ||
+    { /usr/bin/defaults write "$music" noHLS -bool true &&
+        printf 'project-links: %s noHLS=true\n' "$music"; }
