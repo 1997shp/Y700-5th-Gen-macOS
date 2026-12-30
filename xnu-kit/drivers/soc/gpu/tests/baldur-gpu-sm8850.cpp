@@ -12,6 +12,7 @@
 #include "BaldurMemoryRequest.h"
 #include "BaldurPowerProto.h"
 #include "BaldurGpuDiag.h"
+#include "BaldurGpuIdlePolicy.h"
 #include "BaldurGlSurface.h"
 #include "Sm8750Gpu/adreno830/NativeAdrenoABI.h"
 
@@ -290,6 +291,70 @@ void testMemoryRequest() {
     assert(kBoot.cache == rpmhBcmVoteWord(806000u * 16u, 4800000u, 64u, 16u, false) + 1u);     // cmd-db's SH0, 16 bytes a tick, rounded up
 }
 
+static void testGpuIdleBackoffAndUchePolicy() {
+    using namespace baldur_gpu_idle;
+
+    // 1. Both DCVS and IFPC off -> 2000 ms watchdog tick
+    WorkerSleepInput in{};
+    in.dcvsOn = false;
+    in.ifpcOn = false;
+    in.ifpcWant = false;
+    in.backoffEnabled = true;
+    assert(computeWorkerSleepMs(in) == kWatchdogTickMs);
+
+    // 2. Backoff disabled -> fixed 16 ms tick
+    in.dcvsOn = true;
+    in.backoffEnabled = false;
+    in.curOpp = 1u;
+    in.idleMs = 5000ULL;
+    assert(computeWorkerSleepMs(in) == kActiveTickMs);
+
+    // 3. Active rendering / pending fence / UI activity / above floor OPP / unsettled MINBW or IFPC -> 16 ms
+    in.backoffEnabled = true;
+    in.hasPendingFence = true;
+    assert(computeWorkerSleepMs(in) == kActiveTickMs);
+    in.hasPendingFence = false;
+    in.uiActive = true;
+    assert(computeWorkerSleepMs(in) == kActiveTickMs);
+    in.uiActive = false;
+    in.curOpp = 5u;
+    assert(computeWorkerSleepMs(in) == kActiveTickMs);
+    in.curOpp = 1u;
+    in.minbwWant = true;
+    in.minbwActive = false;
+    assert(computeWorkerSleepMs(in) == kActiveTickMs);
+    in.minbwActive = true;
+    in.ifpcOn = true;
+    in.ifpcWant = true;
+    in.ifpcSettled = false;
+    assert(computeWorkerSleepMs(in) == kActiveTickMs);
+
+    // 4. Mode transition pending -> stays at 16 ms so toggle takes effect immediately
+    in.ifpcSettled = true;
+    in.dcvsTransitionPending = true;
+    assert(computeWorkerSleepMs(in) == kActiveTickMs);
+    in.dcvsTransitionPending = false;
+    in.ifpcWant = false;
+    assert(computeWorkerSleepMs(in) == kActiveTickMs);
+    in.ifpcWant = true;
+
+    // 5. Settled idle tiers: <250 ms -> 16 ms; 250..999 ms -> 100 ms; >=1000 ms -> 250 ms
+    in.idleMs = 249ULL;
+    assert(computeWorkerSleepMs(in) == kActiveTickMs);
+    in.idleMs = 250ULL;
+    assert(computeWorkerSleepMs(in) == kLightIdleTickMs);
+    in.idleMs = 999ULL;
+    assert(computeWorkerSleepMs(in) == kLightIdleTickMs);
+    in.idleMs = 1000ULL;
+    assert(computeWorkerSleepMs(in) == kDeepIdleTickMs);
+
+    // 6. UCHE flush policy: default (mode=1) always flushes; opt-in (mode=0) flushes only on space switch
+    assert(submitNeedsUcheFlush(1u, false));
+    assert(submitNeedsUcheFlush(1u, true));
+    assert(!submitNeedsUcheFlush(0u, false));
+    assert(submitNeedsUcheFlush(0u, true));
+}
+
 int main() {
     testSpeedBinAndOppTables();
     testBusTableAndAcdPacking();
@@ -298,6 +363,7 @@ int main() {
     testAbiParityAndRegs();
     testGlSurfaceWireAndLayout();
     testMemoryRequest();
-    std::puts("PASS: baldur-gpu-sm8850 (QFPROM bins 16/18/19 OPPs, 20.8GB/s bus, ACD, TSENS5, DCVS/BW-DCVS, FNC1 ABI v2, GL surface 0x20)");
+    testGpuIdleBackoffAndUchePolicy();
+    std::puts("PASS: baldur-gpu-sm8850 (QFPROM bins 16/18/19 OPPs, 20.8GB/s bus, ACD, TSENS5, DCVS/BW-DCVS, FNC1 ABI v2, GL surface 0x20, idle backoff & UCHE policy)");
     return 0;
 }
