@@ -19,6 +19,67 @@ static inline WaitFenceTailOutcome waitFenceTailOutcome(bool closed, bool stoppe
     return (closed || stopped) ? WaitFenceTailOutcome::ConnectionInactive : WaitFenceTailOutcome::Retired;
 }
 
+static inline bool shouldDeferSpaceFree(bool wasCurrentSpace, bool switchRetired) {
+    return wasCurrentSpace && !switchRetired;
+}
+
+struct SubmitTraceEntry {
+    uint32_t fence;
+    uint32_t space;
+    uint32_t asid;
+    uint32_t nIbs;
+    uint64_t firstIb;
+    uint32_t firstDwords;
+    uint16_t ringStart;
+    uint16_t ringEnd;
+    uint8_t  switchedSpace;
+    uint8_t  valid;
+    uint16_t reserved;
+};
+
+struct SubmitTraceRing {
+    static constexpr size_t kCapacity = 16u;
+
+    SubmitTraceEntry entries[kCapacity] = {};
+    uint32_t head = 0u;
+    uint32_t count = 0u;
+
+    void clear() {
+        head = 0u;
+        count = 0u;
+        for (size_t i = 0; i < kCapacity; ++i) {
+            entries[i].valid = 0u;
+        }
+    }
+
+    void record(const SubmitTraceEntry &entry) {
+        SubmitTraceEntry copy = entry;
+        copy.valid = 1u;
+        entries[head] = copy;
+        head = static_cast<uint32_t>((head + 1u) % kCapacity);
+        if (count < kCapacity) {
+            ++count;
+        }
+    }
+
+    // Collects recorded submissions with fence > retiredFence (signed 32-bit wrap-safe)
+    // in chronological order so out[0] is the earliest unretired submission on a hang.
+    size_t collectUnretired(uint32_t retiredFence, SubmitTraceEntry *out, size_t maxOut) const {
+        if (!out || maxOut == 0u || count == 0u) return 0u;
+        const size_t n = (count < kCapacity) ? count : kCapacity;
+        const size_t oldest = (head + kCapacity - n) % kCapacity;
+        size_t written = 0u;
+        for (size_t i = 0; i < n && written < maxOut; ++i) {
+            const SubmitTraceEntry &e = entries[(oldest + i) % kCapacity];
+            if (!e.valid) continue;
+            if (static_cast<int32_t>(e.fence - retiredFence) > 0) {
+                out[written++] = e;
+            }
+        }
+        return written;
+    }
+};
+
 struct RecoveryGuard {
     static constexpr uint32_t kGateClosed = 1u << 31;
     static constexpr uint32_t kWaiterMask = kGateClosed - 1u;

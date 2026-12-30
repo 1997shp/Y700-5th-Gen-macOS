@@ -451,6 +451,38 @@ static void testHangRecoveryGuard() {
     assert(staleVoteViolations.load() == 0u);
     assert(waiterTeardownViolations.load() == 0u);
     assert(g.waiters() == 0u);
+
+    // 7. Space-destroy deferral guard: prevent SMMU page-table UAF if CB0 switch did not retire.
+    assert(!shouldDeferSpaceFree(false, false));
+    assert(!shouldDeferSpaceFree(false, true));
+    assert(!shouldDeferSpaceFree(true, true));
+    assert(shouldDeferSpaceFree(true, false));
+
+    // 8. Hang submission trace ring: chronological unretired extraction across capacity & 32-bit fence wrap.
+    SubmitTraceRing ring = {};
+    SubmitTraceEntry out[8] = {};
+    assert(ring.collectUnretired(0u, out, 8u) == 0u);
+
+    for (uint32_t i = 0; i < 20u; ++i) {
+        const uint32_t f = 0xfffffff8u + i; // crosses 0xffffffff -> 0x00000000 wraparound!
+        const SubmitTraceEntry e = {
+            f, i % 4u, 2u + (i % 4u), 1u + (i % 3u),
+            0x100000000ULL + i * 0x1000ULL, 64u + i,
+            static_cast<uint16_t>(i * 10u), static_cast<uint16_t>(i * 10u + 8u),
+            static_cast<uint8_t>(i & 1u), 1u, 0u
+        };
+        ring.record(e);
+    }
+    // Last 16 recorded fences are 0xfffffffc..0x0000000b; retired = 0x00000008 -> expect 9, 10, 11 in order.
+    const size_t n = ring.collectUnretired(0x00000008u, out, 8u);
+    assert(n == 3u);
+    assert(out[0].fence == 0x00000009u && out[0].firstIb == 0x100011000ULL);
+    assert(out[1].fence == 0x0000000au && out[1].firstIb == 0x100012000ULL);
+    assert(out[2].fence == 0x0000000bu && out[2].firstIb == 0x100013000ULL);
+    // Respect maxOut cap and clear().
+    assert(ring.collectUnretired(0x00000008u, out, 2u) == 2u);
+    ring.clear();
+    assert(ring.collectUnretired(0x00000008u, out, 8u) == 0u);
 }
 
 int main() {

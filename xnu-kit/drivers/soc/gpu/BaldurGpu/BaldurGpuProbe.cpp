@@ -2432,6 +2432,7 @@ static_assert(sizeof(SharedStatLine) == 64, "NativeAdrenoSharedStatus parity");
 
 struct GpuSpace {
     bool used;
+    bool zombie;
     uint32_t asid;
     IOBufferMemoryDescriptor *l1l2Desc;   // 5 contiguous pages: L1 + 4x L2 (4..8 GiB)
     uint64_t *l1;
@@ -2446,6 +2447,7 @@ struct GpuSpace {
 IOLock *gSubmitLock = nullptr;
 IOLock *gSpaceLock = nullptr;
 GpuSpace *gSpaces = nullptr;
+baldur_gpu_recovery::SubmitTraceRing gSubmitTrace = {};
 volatile bool gApertureOk = false;
 uint32_t gCurSpace = kSpaceKernel;
 volatile uint32_t gRestartLost = 0;
@@ -2752,6 +2754,22 @@ void coreDumpState(const char *what) {
     aperture(kPipeNone);
     gWlogQuiet = prevQuiet;
     (void)coreFaulted(what);
+    const uint32_t retired = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
+    baldur_gpu_recovery::SubmitTraceEntry inflight[8] = {};
+    const size_t nInflight = gSubmitTrace.collectUnretired(retired, inflight, 8u);
+    for (size_t i = 0; i < nInflight; ++i) {
+        const auto &e = inflight[i];
+        IOLog("OPD2515-GPU: core[%s] inflight[%zu]: fence=%u space=%u asid=%u switched=%u n=%u ib0=0x%llx dw0=%u ring=[%u..%u]\n",
+              what, i, e.fence, e.space, e.asid, static_cast<unsigned>(e.switchedSpace),
+              e.nIbs, static_cast<unsigned long long>(e.firstIb), e.firstDwords,
+              static_cast<unsigned>(e.ringStart), static_cast<unsigned>(e.ringEnd));
+        if (i == 0u) {
+            sm8845_usbcon_printf("\r\n[gpu] hang suspect: fence=%u space=%u asid=%u sw=%u n=%u ib0=0x%llx dw0=%u ring=[%u..%u]\r\n",
+                                 e.fence, e.space, e.asid, static_cast<unsigned>(e.switchedSpace),
+                                 e.nIbs, static_cast<unsigned long long>(e.firstIb), e.firstDwords,
+                                 static_cast<unsigned>(e.ringStart), static_cast<unsigned>(e.ringEnd));
+        }
+    }
 }
 
 bool ringRun(const char *what) {
@@ -3880,6 +3898,9 @@ void coreDown(bool keepViews = false) {
     }
 }
 
+void spaceFreeResources(GpuSpace &s);
+void reapZombieSpacesLocked();
+
 // Recover a hung Adreno 840v2 core/GMU from the watchdog thread:
 // 1. Suppress IFPC (preserving gGpuIfpcWant), mark gApiUp=0, advance hfiGen, and take gHfiLock
 //    after gSubmitLock (strict lock order) so no concurrent HFI vote can race with GMU reset.
@@ -3926,6 +3947,10 @@ bool gpuRecoverHang() {
 
     coreDown(/*keepViews=*/true);
     coreSmmuOff();
+    // Safe to release any spaces whose destroy timed out earlier: core & CB0 SMMU are now off.
+    IOLockLock(gSpaceLock);
+    reapZombieSpacesLocked();
+    IOLockUnlock(gSpaceLock);
     gmuForceOff();
     gxCheck();
     IOSleep(20);
@@ -3952,6 +3977,7 @@ bool gpuRecoverHang() {
         gFenceView[kFenceOff / 4u] = savedLastFence;
         gFenceView[kBvFenceOff / 4u] = savedLastFence;
         settle();
+        gSubmitTrace.clear();
         __atomic_store_n(&gLastFence, savedLastFence, __ATOMIC_RELEASE);
         const uint32_t done = __atomic_add_fetch(&gRestartDone, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&gApiUp, true, __ATOMIC_RELEASE);
@@ -4436,7 +4462,7 @@ cleanup_maps:
 
 // ---- Stage 4.4 Per-Process Space Pool & AGX Backend Helpers ----
 GpuSpace *spaceGetLocked(uint32_t id) {
-    if (!gSpaces || id >= kMaxSpaces || !gSpaces[id].used) return nullptr;
+    if (!gSpaces || id >= kMaxSpaces || !gSpaces[id].used || gSpaces[id].zombie) return nullptr;
     return &gSpaces[id];
 }
 
@@ -4459,7 +4485,18 @@ void spaceFreeResources(GpuSpace &s) {
     s.l1Pa = 0;
     for (unsigned k = 0; k < 4; ++k) { s.l2[k] = nullptr; s.l2Pa[k] = 0; }
     s.used = false;
+    s.zombie = false;
     s.asid = 0;
+}
+
+void reapZombieSpacesLocked() {
+    if (!gSpaces) return;
+    for (uint32_t i = 0; i < kMaxSpaces; ++i) {
+        if (gSpaces[i].used && gSpaces[i].zombie) {
+            IOLog("OPD2515-GPU: reaping deferred zombie space %u (ASID %u)\n", i, gSpaces[i].asid);
+            spaceFreeResources(gSpaces[i]);
+        }
+    }
 }
 
 }  // namespace
@@ -4533,28 +4570,50 @@ void opd2515_gpu_space_destroy(uint32_t space) {
     if (!gSpaceLock || !gSubmitLock || !gSpaces || space >= kMaxSpaces) return;
 
     // Ensure the GPU is no longer pointing CB0 TTBR0 at this space before freeing its L1.
+    bool wasCurrent = false;
+    bool switchRetired = true;
     IOLockLock(gSubmitLock);
-    if (opd2515_gpu_agx_up() && gCurSpace == space && ringRoom(40u)) {
-        ringPkt7(kCpThreadControl, 1);
-        ringPush(kThreadSync | kThreadBr);
-        ringPkt7(kCpSetMarker, 1);
-        ringPush(0x101u);  // IFPC off
-        ringTableSwitch(gTablePa[0], 0);
-        const uint32_t f = __atomic_add_fetch(&gLastFence, 1u, __ATOMIC_ACQ_REL);
-        ringPkt7(kCpEventWrite7, 4);
-        ringPush(kEvCacheClean | kEv7WriteEnabled | kEv7Irq);
-        ringPush(kScratchIova + kFenceOff);
-        ringPush(0);
-        ringPush(f);
-        ringPkt7(kCpThreadControl, 1);
-        ringPush(kThreadBoth);
-        ringPkt7(kCpSetMarker, 1);
-        ringPush(0x100u);  // IFPC on
-        gCurSpace = kSpaceKernel;
-        ringKick();
-        statPublish();
-        IOLockUnlock(gSubmitLock);
-        (void)opd2515_gpu_wait(f, 500);
+    if (gCurSpace == space) {
+        wasCurrent = true;
+        switchRetired = false;
+        const bool fastIfpc = (__atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u &&
+                               __atomic_load_n(&gGpuIfpcFast, __ATOMIC_ACQUIRE) != 0u);
+        bool ready = opd2515_gpu_agx_up();
+        if (ready && !fastIfpc) {
+            ready = coreEnsureOobLocked();
+        } else if (ready && __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u) {
+            uint32_t opp = __atomic_load_n(&gIfpcSavedOpp, __ATOMIC_ACQUIRE);
+            if (opp < 1u) opp = 1u;
+            if (opp >= gNumGpu) opp = gFixedGpuOpp;
+            if (gpuVoteOpp(opp, true, false)) {
+                gDcvs.curOpp = opp;
+            }
+        }
+        if (ready && ringRoom(44u)) {
+            // Balance IFPC markers across BOTH BR and BV threads (matching opd2515_gpu_agx_submit).
+            ringPkt7(kCpThreadControl, 1);
+            ringPush(kThreadSync | kThreadBoth);
+            ringPkt7(kCpSetMarker, 1);
+            ringPush(0x101u);  // IFPC off
+            ringTableSwitch(gTablePa[0], 0);
+            const uint32_t f = __atomic_add_fetch(&gLastFence, 1u, __ATOMIC_ACQ_REL);
+            ringPkt7(kCpEventWrite7, 4);
+            ringPush(kEvCacheClean | kEv7WriteEnabled | kEv7Irq);
+            ringPush(kScratchIova + kFenceOff);
+            ringPush(0);
+            ringPush(f);
+            ringPkt7(kCpThreadControl, 1);
+            ringPush(kThreadBoth);
+            ringPkt7(kCpSetMarker, 1);
+            ringPush(0x100u);  // IFPC on
+            gCurSpace = kSpaceKernel;
+            ringKick();
+            statPublish();
+            IOLockUnlock(gSubmitLock);
+            switchRetired = (opd2515_gpu_wait(f, 500) == 0);
+        } else {
+            IOLockUnlock(gSubmitLock);
+        }
     } else {
         IOLockUnlock(gSubmitLock);
     }
@@ -4562,11 +4621,18 @@ void opd2515_gpu_space_destroy(uint32_t space) {
     IOLockLock(gSpaceLock);
     GpuSpace *s = spaceGetLocked(space);
     if (s) {
-        const uint32_t asid = s->asid;
-        if (opd2515_gpu_agx_up() && smmuReadable()) {
-            (void)cb0TlbInvAsid(asid);
+        if (baldur_gpu_recovery::shouldDeferSpaceFree(wasCurrent, switchRetired)) {
+            // CB0 TTBR0 may still reference s->l1Pa while hung/busy; defer free until hang recovery.
+            s->zombie = true;
+            IOLog("OPD2515-GPU: space %u (ASID %u) deferred as zombie (CB0 switch did not retire)\n",
+                  space, s->asid);
+        } else {
+            const uint32_t asid = s->asid;
+            if (opd2515_gpu_agx_up() && smmuReadable()) {
+                (void)cb0TlbInvAsid(asid);
+            }
+            spaceFreeResources(*s);
         }
-        spaceFreeResources(*s);
     }
     IOLockUnlock(gSpaceLock);
 }
@@ -4749,9 +4815,11 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     // Full A8XX submission form: BR/BV sync, per-process context reset + LRZ flush + TTBR0 switch,
     // per-submission UCHE flush/invalidate + WFI, IFPC markers, CCU depth/color invalidate,
     // BV fence + BR wait_timestamp, main EV7_IRQ fence.
+    const uint16_t ringStart = static_cast<uint16_t>(gRingAt);
+    const bool switchedSpace = (id != gCurSpace);
     ringPkt7(kCpThreadControl, 1);
     ringPush(kThreadSync | kThreadBr);
-    if (id != gCurSpace) {
+    if (switchedSpace) {
         ringTableSwitch(ttbrPa, asid);
         gCurSpace = id;
     }
@@ -4803,6 +4871,11 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     ringPkt7(kCpSetMarker, 1);
     ringPush(0x100u);  // IFPC on
 
+    const baldur_gpu_recovery::SubmitTraceEntry trace = {
+        f, id, asid, n, ib[0], dwords[0], ringStart, static_cast<uint16_t>(gRingAt),
+        switchedSpace ? uint8_t(1u) : uint8_t(0u), uint8_t(1u), uint16_t(0u)
+    };
+    gSubmitTrace.record(trace);
     ringKick();
     statPublish();
     IOLockUnlock(gSubmitLock);
