@@ -162,6 +162,19 @@ adb push baldur-macos-esp-16gb.img.gz /data/local/tmp/baldur-macos-esp.img.gz &&
 adb shell "su -c 'dd if=/dev/block/by-name/macos_nvram of=/data/local/tmp/macos_nvram.img bs=1M && chmod 644 /data/local/tmp/macos_nvram.img'" && adb pull /data/local/tmp/macos_nvram.img macos_nvram.img
 ```
 
+### 4. 修复 Apple 账户编辑个人信息时的头像错误 16632（可选）
+
+在 Y700 的 macOS 27.3 上，打开「系统设置 → Apple 账户 → 个人信息」编辑头像时可能出现错误 `16632`。遇到此问题时，按 ⌘Q 退出「系统设置」，在平板的 macOS 终端中从仓库根目录运行以下命令。
+
+```bash
+sudo bash tools/baldur-avatar-fix.sh install
+bash tools/baldur-avatar-fix.sh status
+```
+
+脚本先核对 `/Library/User Pictures` 和本机系统模板。两者一致时，使用系统自带的 `sips` 把内置 HEIC 头像转换为 PNG，校验后原子交换目录。实测系统包含 6 类共 43 张头像。重新打开「系统设置」，点击头像即可验证。
+
+原始头像和两套 SHA-256 清单保存在 `/Library/.Y700-AvatarFix`。若目录含自定义图片或校验失败，脚本会停止。要切回原始 HEIC 头像，退出「系统设置」后运行 `sudo bash tools/baldur-avatar-fix.sh restore`。再次运行 `install` 可复用已校验的 PNG。
+
 ---
 
 ## 从源码编译
