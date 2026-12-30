@@ -83,10 +83,11 @@ sudo ./install_power_policy.sh
 ```
 
 ### 2. 自定义档位参数（无需重装）
-编辑 `/etc/baldur_power_policy.conf`（支持自定义 `AC_HZ`、`BAT_QUIET_HZ`、`LPM_HZ`、`LPM_CAP0_KHZ`、`LPM_CAP1_KHZ`），推荐对齐 SM8850 真实硬件 OPP 频点：
+编辑 `/etc/baldur_power_policy.conf`（支持自定义 `AC_HZ`、`BAT_QUIET_HZ`、`LPM_HZ`、`LPM_CAP0_KHZ`、`LPM_CAP1_KHZ`、`BAT_POLL_INTERVAL`、`WIFI_FIX_INTERVAL`、`ASLEEP_POLL_SEC`），推荐对齐 SM8850 真实硬件 OPP 频点：
 - **极限省电（默认低电量档）**：`LPM_CAP0_KHZ=1113600`（1.11 GHz）/ `LPM_CAP1_KHZ=1382400`（1.38 GHz）
 - **激进省电**：`LPM_CAP0_KHZ=1440000`（1.44 GHz）/ `LPM_CAP1_KHZ=1747200`（1.75 GHz）
 - **均衡省电**：`LPM_CAP0_KHZ=1900800`（1.90 GHz）/ `LPM_CAP1_KHZ=2438400`（2.44 GHz）
+- **可选亮屏静置自适应降帧（默认关闭）**：设置 `IDLE_HZ_ENABLE=1`（搭配 `IDLE_HZ=60`、`IDLE_HZ_TIMEOUT_SEC=5`、`IDLE_HZ_ON_AC=0`、`IDLE_WAKE_POLL_MS=250`）可在离电无触控/键鼠输入超过阈值后自动降至 60 Hz，触控或移动指针时自动切回高刷；`baldur-set-hz --daemon` 采用原生 IOKit/CoreGraphics 零 fork 轮询，息屏时自动暂停切换并退避至 `ASLEEP_POLL_SEC=10` 秒，且配置文件保存后自动热重载。
 
 修改后重启服务生效：
 ```bash

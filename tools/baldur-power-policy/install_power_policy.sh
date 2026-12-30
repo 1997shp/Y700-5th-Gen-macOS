@@ -18,9 +18,9 @@ fi
 CONSOLE_UID="$(id -u "$CONSOLE_USER")"
 CONSOLE_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory | awk '{print $2}')"
 
-echo "==> [1/6] 编译并安装 HiDPI 刷新率切换工具: /usr/local/bin/baldur-set-hz"
+echo "==> [1/6] 编译并安装 HiDPI 刷新率切换与原生守护工具: /usr/local/bin/baldur-set-hz"
 mkdir -p /usr/local/bin /usr/local/sbin
-clang -O2 -fobjc-arc -framework CoreGraphics -framework CoreFoundation \
+clang -O2 -Wall -Wextra -fobjc-arc -framework CoreGraphics -framework CoreFoundation -framework Foundation -framework IOKit \
   "$SCRIPT_DIR/src/baldur_set_hz.m" -o /usr/local/bin/baldur-set-hz
 chmod 755 /usr/local/bin/baldur-set-hz
 
@@ -44,6 +44,15 @@ AC_SKIN_PERF_ENTER_MC=43000
 AC_SKIN_QUIET_ENTER_MC=50000
 AC_SKIN_QUIET_EXIT_MC=47000
 POLL_INTERVAL=2
+BAT_POLL_INTERVAL=5
+WIFI_FIX_INTERVAL=15
+ASLEEP_POLL_SEC=10
+# Optional ProMotion-style HID-idle refresh-rate drop (0 = off by default; 1 = drop to IDLE_HZ after IDLE_HZ_TIMEOUT_SEC)
+IDLE_HZ_ENABLE=0
+IDLE_HZ=60
+IDLE_HZ_TIMEOUT_SEC=5
+IDLE_HZ_ON_AC=0
+IDLE_WAKE_POLL_MS=250
 CEOF
 chmod 644 /etc/baldur_power_policy.conf
 
@@ -61,16 +70,19 @@ cat > /usr/local/sbin/baldur-wifi-fix.sh << 'WEOF'
 # Y700 Gen 5 Wi-Fi speed + standby power optimization:
 # 1. Enable Wi-Fi PS-poll power save (machdep.sm8750_wifi_ps=1, saves ~1.7W, 9+ MB/s verified with awdl0 down)
 # 2. Keep awdl0 down unless /tmp/allow_awdl exists (prevents 100% DutyCycle AWDL from starving en0)
+[ -f /etc/baldur_power_policy.conf ] && . /etc/baldur_power_policy.conf
+: "${WIFI_FIX_INTERVAL:=15}"
 while true; do
   if [ "$(sysctl -n machdep.sm8750_wifi_ps 2>/dev/null)" != "1" ]; then
     sysctl -w machdep.sm8750_wifi_ps=1 >/dev/null 2>&1 || true
   fi
   if [ ! -f /tmp/allow_awdl ]; then
-    if ifconfig awdl0 2>/dev/null | head -n 1 | grep -q "<UP,"; then
-      ifconfig awdl0 down >/dev/null 2>&1 || true
-    fi
+    awdl_state=$(ifconfig awdl0 2>/dev/null)
+    case "$awdl_state" in
+      *"<UP,"*|*"<UP>"*) ifconfig awdl0 down >/dev/null 2>&1 || true ;;
+    esac
   fi
-  sleep 5
+  sleep "$WIFI_FIX_INTERVAL"
 done
 WEOF
 chmod 755 /usr/local/sbin/baldur-wifi-fix.sh
@@ -119,6 +131,7 @@ cat > /usr/local/sbin/baldur-power-auto.sh << 'PEOF'
 : "${AC_SKIN_QUIET_ENTER_MC:=50000}"
 : "${AC_SKIN_QUIET_EXIT_MC:=47000}"
 : "${POLL_INTERVAL:=2}"
+: "${BAT_POLL_INTERVAL:=5}"
 
 PREV_EXT=""
 LAST_MODE=""
@@ -181,14 +194,16 @@ while true; do
     LPM=$(pmset -g 2>/dev/null | awk '/lowpowermode/{print $2; exit}')
     [ -z "$LPM" ] && LPM=0
 
-    SKIN_MC=$(ioreg -rn Sm8750Thermal 2>/dev/null | awk -F' = ' '/"skin-mC"/{print $2; exit}')
-    case "$SKIN_MC" in
-      ''|*[!0-9]*) SKIN_MC=0 ;;
-    esac
-
+    SKIN_MC=0
     if [ "$LPM" = "1" ]; then
       MODE="MANUAL_LPM"
     elif [ "$EXT" = "Yes" ]; then
+      if [ "$AC_THERMAL_ADAPTIVE" = "1" ]; then
+        SKIN_MC=$(ioreg -rn Sm8750Thermal 2>/dev/null | awk -F' = ' '/"skin-mC"/{print $2; exit}')
+        case "$SKIN_MC" in
+          ''|*[!0-9]*) SKIN_MC=0 ;;
+        esac
+      fi
       MODE=$(pick_ac_mode "$SKIN_MC" "$LAST_MODE")
     else
       MODE="BAT_QUIET"
@@ -221,7 +236,11 @@ while true; do
       LAST_MODE="$MODE"
     fi
   fi
-  sleep "$POLL_INTERVAL"
+  if [ "$EXT" = "Yes" ]; then
+    sleep "$POLL_INTERVAL"
+  else
+    sleep "$BAT_POLL_INTERVAL"
+  fi
 done
 PEOF
 chmod 755 /usr/local/sbin/baldur-power-auto.sh
@@ -253,47 +272,8 @@ chmod 644 /Library/LaunchDaemons/local.baldur.power-auto.plist
 launchctl bootout system/local.baldur.power-auto 2>/dev/null || true
 launchctl bootstrap system /Library/LaunchDaemons/local.baldur.power-auto.plist
 
-echo "==> [6/6] 安装用户刷新率联动代理: local.baldur.hz-auto (user=$CONSOLE_USER uid=$CONSOLE_UID)"
-cat > /usr/local/bin/baldur-hz-auto.sh << 'HEOF'
-#!/bin/sh
-# Y700 Gen 5 macOS 3-Mode Dynamic Refresh Rate Agent
-#   AC_DEFAULT : 165 Hz
-#   BAT_QUIET  : 120 Hz
-#   MANUAL_LPM : 120 Hz (locked unchanged while other activities downgrade)
-
-[ -f /etc/baldur_power_policy.conf ] && . /etc/baldur_power_policy.conf
-: "${AC_HZ:=165}"
-: "${BAT_QUIET_HZ:=120}"
-: "${LPM_HZ:=120}"
-: "${POLL_INTERVAL:=2}"
-
-LAST_TARGET=""
-
-while true; do
-  if [ ! -f /tmp/baldur_power_manual ]; then
-    EXT=$(ioreg -rn AppleSmartBattery 2>/dev/null | awk -F' = ' '/"ExternalConnected"/{print $2; exit}')
-    LPM=$(pmset -g 2>/dev/null | awk '/lowpowermode/{print $2; exit}')
-    [ -z "$LPM" ] && LPM=0
-
-    if [ "$LPM" = "1" ]; then
-      TARGET="$LPM_HZ"
-    elif [ "$EXT" = "Yes" ]; then
-      TARGET="$AC_HZ"
-    else
-      TARGET="$BAT_QUIET_HZ"
-    fi
-
-    if [ "$TARGET" != "$LAST_TARGET" ]; then
-      if /usr/local/bin/baldur-set-hz "$TARGET" >/dev/null 2>&1; then
-        echo "$(date '+%F %T') hz: ${LAST_TARGET:-INIT} -> ${TARGET}Hz (EXT=$EXT LPM=$LPM)"
-        LAST_TARGET="$TARGET"
-      fi
-    fi
-  fi
-  sleep "$POLL_INTERVAL"
-done
-HEOF
-chmod 755 /usr/local/bin/baldur-hz-auto.sh
+echo "==> [6/6] 安装用户刷新率联动代理 (原生零 fork 守护): local.baldur.hz-auto (user=$CONSOLE_USER uid=$CONSOLE_UID)"
+rm -f /usr/local/bin/baldur-hz-auto.sh
 
 AGENT_DIR="$CONSOLE_HOME/Library/LaunchAgents"
 AGENT_PLIST="$AGENT_DIR/local.baldur.hz-auto.plist"
@@ -307,7 +287,10 @@ cat > "$AGENT_PLIST" << 'APLIST'
   <string>local.baldur.hz-auto</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/bin/baldur-hz-auto.sh</string>
+    <string>/usr/local/bin/baldur-set-hz</string>
+    <string>--daemon</string>
+    <string>--config</string>
+    <string>/etc/baldur_power_policy.conf</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
