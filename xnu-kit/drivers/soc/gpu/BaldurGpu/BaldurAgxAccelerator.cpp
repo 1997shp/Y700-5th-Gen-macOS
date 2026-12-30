@@ -69,6 +69,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include "BaldurGpuDiag.h"
 #include "BaldurGlSurface.h"
+#include "BaldurRecoveryGuard.h"
 #include <os/cpp_util.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -2860,10 +2861,14 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		if (impinval_) {
 			/* KINV: the fence is done: the writable imports' lines before the client reads them (A740 wait -> release) */
 			IOLockLock(lock_);
-			if (!closed_ && !stopped_) {
+			const auto outcome = baldur_gpu_recovery::waitFenceTailOutcome(closed_, stopped_);
+			if (outcome == baldur_gpu_recovery::WaitFenceTailOutcome::Retired) {
 				invRetire(false);
 			}
 			IOLockUnlock(lock_);
+			if (outcome != baldur_gpu_recovery::WaitFenceTailOutcome::Retired) {
+				return kIOReturnNotReady;
+			}
 		}
 		return kIOReturnSuccess;
 	}
