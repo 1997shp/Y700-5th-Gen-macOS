@@ -235,6 +235,8 @@ def backlight():
     dpu = display / 'Sm8750Dpu'
     compile_driver('Sm8750Dpu', [dpu / n for n in ('Sm8750Dpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp')],
                    [INCLUDE, adapter], ['SM8750_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'Sm8750Dpu.json')
+    compile_driver('BaldurPanel', [display / 'BaldurPanel/BaldurPanel.cpp'], [INCLUDE],
+                   descriptor=display / 'BaldurPanel/BaldurPanel.json')
     # GopShot.h, the frame capture layout, is the one of userland/gop-shot.
     compile_driver('NativeGopDisplay', [display / 'NativeGopDisplay/NativeGopDisplay.cpp'],
                    [INCLUDE, display, PROJECT / 'userland/gop-shot'], ['NATIVE_GOP_IOMFB_ABI=2'],

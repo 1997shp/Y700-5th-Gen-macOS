@@ -19,6 +19,7 @@
 #include "../../../common/tlmm/Sm8750TlmmIrq.h"
 #include "../../../common/privilege/CallerPrivilege.h"
 #include <Sm8750DisplayFollow.h>
+#include <BaldurTouchClient.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/hid/IOHIDDevice.h>
@@ -355,6 +356,8 @@ class BaldurTouchHID : public IOService {
     void *pendingSleepRef = nullptr;
     volatile uint32_t stopping = 0, running = 0;
     volatile uint32_t displayDark = 0, systemAsleep = 0, baldurMuted = 0;
+    volatile uint32_t panelAsleep = 0;   // NativeGopDisplay's request: the glass is about to sleep
+    bool parked = false;                 // screenLock: the worker has answered it
     bool configured = false, wide = false, recoveryPending = false;
     uint8_t bootFwVer = 0;
     baldurtouch::TouchWakeMachine wakeState{};
@@ -368,10 +371,13 @@ class BaldurTouchHID : public IOService {
     bool pollAdded = false;
     bool shouldSleep() const {
         return __atomic_load_n(&displayDark, __ATOMIC_ACQUIRE) != 0 ||
-               __atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE) != 0;
+               __atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE) != 0 ||
+               __atomic_load_n(&panelAsleep, __ATOMIC_ACQUIRE) != 0;
     }
     bool irqHwArmed() const { return interrupt.regs && (interrupt.regs[2] & sm8750irq::tlmm::kCfgEnable) != 0; }
     void ackPendingSleep();
+    void ackPanelSleep();
+    IOReturn panelSleep(bool asleep);
     bool checkFirmwareAlive();
     bool reloadCascadeFirmware();
     uint32_t serviceStep();
@@ -974,6 +980,7 @@ IOReturn BaldurTouchHID::setProperties(OSObject *properties) {
 IOReturn BaldurTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2,
                                              void *p3, void *p4) {
     if (name && name->isEqualTo(PAT_FUNCTION)) return requestRotation(reinterpret_cast<uintptr_t>(p1));
+    if (name && name->isEqualTo(baldurtouch::kFunctionPanel)) return panelSleep(p1 == nullptr);
     if (name && name->isEqualTo("BaldurTouchMute")) {
         const uint32_t m = reinterpret_cast<uintptr_t>(p1) != 0 ? 1u : 0u;
         __atomic_store_n(&baldurMuted, m, __ATOMIC_RELEASE);
@@ -1186,6 +1193,47 @@ void BaldurTouchHID::ackPendingSleep() {
     if (ref) acknowledgeSleepWakeNotification(ref);
 }
 
+// The worker's side of panelSleep: the last word on the bus is the vendor's "deep sleep" host command.
+void BaldurTouchHID::ackPanelSleep() {
+    if (!screenLock || !__atomic_load_n(&panelAsleep, __ATOMIC_ACQUIRE)) return;
+    IOLockLock(screenLock);
+    const bool first = !parked;
+    IOLockUnlock(screenLock);
+    if (!first) return;
+    word(0x130950, 0x11);
+    IOLockLock(screenLock);
+    parked = true;
+    IOLockWakeup(screenLock, &parked, false);
+    IOLockUnlock(screenLock);
+}
+
+// The glass and this controller are one chip: nothing may be on its bus while the glass goes to sleep and starts from its reset. The
+// firmware is gone after that, and TouchWakeMachine loads it again as after every display sleep.
+IOReturn BaldurTouchHID::panelSleep(bool asleep) {
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || !screenLock || !(irqPin.ok || pollAdded)) return kIOReturnNotReady;
+    if (!asleep) {
+        __atomic_store_n(&panelAsleep, 0u, __ATOMIC_RELEASE);
+        kickWorker();
+        return kIOReturnSuccess;
+    }
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(baldurtouch::kPanelParkMs, kMillisecondScale, &deadline);
+    IOLockLock(screenLock);
+    parked = false;
+    __atomic_store_n(&panelAsleep, 1u, __ATOMIC_RELEASE);
+    IOLockUnlock(screenLock);
+    kickWorker();
+    IOLockLock(screenLock);
+    int result = THREAD_AWAKENED;
+    while (!parked && result != THREAD_TIMED_OUT) result = IOLockSleepDeadline(screenLock, &parked, deadline, THREAD_UNINT);
+    const bool done = parked;
+    IOLockUnlock(screenLock);
+    if (done) return kIOReturnSuccess;
+    __atomic_store_n(&panelAsleep, 0u, __ATOMIC_RELEASE);
+    kickWorker();
+    return kIOReturnTimeout;
+}
+
 bool BaldurTouchHID::checkFirmwareAlive() {
     uint8_t resetState = 0;
     read(0x130960, &resetState, 1);
@@ -1215,6 +1263,7 @@ uint32_t BaldurTouchHID::serviceStep() {
             if (self->irqPin.ok) self->irqPin.mask();
             self->releasePen();
             self->cancelAllTouches();
+            self->ackPanelSleep();
             self->ackPendingSleep();
         }
         void syncPenAndUuid() {

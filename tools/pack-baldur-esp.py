@@ -86,7 +86,7 @@ def main() -> None:
     ap.add_argument("--unique-chip-id", default="0000000042414C44")
     ap.add_argument("--reset-after", type=int, default=0, help="Auto-reset seconds (0 = continuous)")
     ap.add_argument("--with", dest="with_drivers", action="append", default=[],
-                    choices=("torch", "camera", "wifi-link", "ufs-suspend", "buttons-sleep", "wifi-sleepoff"),
+                    choices=("torch", "camera", "panel-sleep", "wifi-link", "ufs-suspend", "buttons-sleep", "wifi-sleepoff"),
                     help="Turn on this opt-in driver or power feature, off by default (repeatable)")
     ap.add_argument("--ufs-ahit", type=int, default=0,
                     help="Opt-in UFS auto-hibernate idle timer in ms (native-ufs-ahit=MS, 1..100000; 0 = off)")
@@ -225,6 +225,7 @@ def main() -> None:
                 + "".join(f" {arg}" for name, arg in (
                     ("torch", "baldur-torch=2"),
                     ("camera", "baldur-camera=1"),
+                    ("panel-sleep", "sm8750-dpu-panel=1"),
                     ("wifi-link", "sm8750-wifi-link=2"),
                     ("ufs-suspend", "native-ufs-suspend=1"),
                 ) if name in with_set)

@@ -14,9 +14,9 @@
 
 namespace baldurtouch {
 
-constexpr const char *kServiceClass = "BaldurTouch";
+constexpr const char *kServiceClass = "BaldurTouchHID";   // the IOClass of BaldurTouch.json
 constexpr const char *kFunctionContact = "BaldurTouchContact";
-// Null p1 parks SPI and waits for the frame thread. Non-null p1 releases it after panel wake.
+// Null p1 parks SPI, waits for the frame thread and puts the controller to rest. Non-null p1 releases it after panel wake.
 constexpr const char *kFunctionPanel = "BaldurTouchPanel";
 // A cover tap is dropped when the screen had a finger on it during the tap or this much before it.
 constexpr uint32_t kContactMarginMs = 60;

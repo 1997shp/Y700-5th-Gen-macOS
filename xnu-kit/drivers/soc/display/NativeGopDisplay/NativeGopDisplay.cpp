@@ -619,6 +619,7 @@ private:
     uint32_t fPanelSystem, fPanelAPI;          // under fCopyLock: raw states for the backlight
     bool fPanelWantsTouch, fPanelNeedsWake, fPanelBacklightOnly;
     IOService *fPanelTouch;                   // the copy thread's reference for the active touch hold
+    IOService *fBaldurPanel;                  // panelService's, kept once found
     // The VBL tick while the display is off (2026-11-12, docs/power.md "Idle wakeups by driver"): it stops once nothing is queued,
     // waiting, refreshed or retried (a submitted swap calls swap_begin_gated anyway, the display's power-on starts it again), instead of
     // 60 wakeups a second for nothing. native-gop-display-vbl=0: the tick runs always, as before.
@@ -704,6 +705,7 @@ private:
     bool fColorLog, fDpuNightShift;
     uint32_t fMatrixCalls, fMatrixChanges, fMatrixHash, fCorrectionCalls, fCorrectionChanges, fCorrectionLast;
     IOService *dpuService(bool now);
+    IOService *panelService();
     IOReturn nightShiftCall(const char *name, void *value = nullptr);
     // The copy's cost (boot-arg native-gop-display-copy=BITS, default 0: nothing of this runs). A copy is ~20-39 ms for 3200x2136
     // BGRA, most of it reading the surface (uncached).
@@ -2496,6 +2498,19 @@ IOService *NativeGopDisplay::dpuService(bool now)
     return dpu;
 }
 
+// Who puts the panel to sleep: Sm8750Dpu where it runs, else baldur's own service, which answers the same call.
+IOService *NativeGopDisplay::panelService()
+{
+    if (IOService *dpu = dpuService(true))
+        return dpu;
+    if (!fBaldurPanel) {
+        OSDictionary *match = IOService::serviceMatching("BaldurPanel");
+        fBaldurPanel = match ? IOService::copyMatchingService(match) : nullptr;
+        OSSafeReleaseNULL(match);
+    }
+    return fBaldurPanel;
+}
+
 // Every call: "sm8750-display-power" (Sm8750Policy, BaldurBacklight, BaldurKeyboard read it), and on a change of it a property-change
 // message to the interested clients. Their handlers run here, inside the framebuffer's gated power change: they only record it.
 void NativeGopDisplay::publishDisplayPower(bool on)
@@ -2586,7 +2601,7 @@ void NativeGopDisplay::setPanelPower(bool on, uintptr_t system, uintptr_t api)
     if (on) {
         if (fPanelNeedsWake) {
             fPanelNeedsWake = false;
-            IOService *dpu = dpuService(true);
+            IOService *dpu = panelService();
             const IOReturn result = dpu ? dpu->callPlatformFunction("Sm8750DpuPanel", false, enable, nullptr, nullptr, nullptr)
                                         : kIOReturnNotReady;
             if (result != kIOReturnSuccess) {
@@ -2605,7 +2620,7 @@ void NativeGopDisplay::setPanelPower(bool on, uintptr_t system, uintptr_t api)
 
     if (fPanelBacklightOnly)
         return;   // the display gate has already queued the backlight blank
-    IOService *dpu = dpuService(true);
+    IOService *dpu = panelService();
     IOService *backlight = baldurbacklight::service();
     if (!dpu || !backlight || !fBacklightCallout || backlight->callPlatformFunction(
             baldurbacklight::kFunctionDisplay, false, nullptr, reinterpret_cast<void *>(system), reinterpret_cast<void *>(api),
