@@ -25,6 +25,7 @@
 #include "BaldurPowerProto.h"
 #include "BaldurGpuDiag.h"
 #include "BaldurRecoveryGuard.h"
+#include "BaldurGpuIdlePolicy.h"
 
 using namespace opd2515_gen8;
 
@@ -1677,6 +1678,10 @@ uint32_t          gIfpcLastFence   = 0u;
 
 static volatile uint32_t gGpuIdleUtilPct = 85u; // non-touch GPU DCVS target utilization (50..90%, E3 ABBA default 85 avoids ACV perfmode trap)
 static volatile uint32_t gGpuDcvsWakeLow = 0u;  // 0=normal 16ms DCVS tick (no sub-OPP-5 submit wakeup storm), 1=legacy wakeup
+static volatile uint32_t gGpuIdleBackoff = 1u;  // 1=adaptive 16ms->100ms->250ms idle worker backoff with instant submit wakeup (`gpu-idle-backoff`)
+static volatile uint32_t gGpuSubmitUche  = 1u;  // 1=UCHE flush+inv+WFI every submit (default), 0=space-switch only (`gpu-submit-uche`)
+static volatile uint32_t gGpuWorkerSlow  = 0u;  // 1 while worker sleeps in idle backoff (>16ms); cleared on wakeup
+static volatile uint64_t gGpuSlowSleeps  = 0ULL;
 static volatile uint32_t gGpuAbqOn       = 0u;  // T-4.1c: GMU Quantized AB (`gpu abq on|off|status`), default OFF for E3 A/B
 static volatile uint32_t gGpuAcdReq      = 0u;  // T-4.1a: gpuprobe bit 0x10 requested
 static volatile uint32_t gGpuAcdQmpOk    = 0u;  // AOP QMP "{class: gpu, res: acd, val: 1}" succeeded before CX GDSC
@@ -4302,23 +4307,36 @@ void runGpuProbe(void *arg, wait_result_t) {
                     const int32_t initTemp = opd2515_thermal_get_gpu_deci();
                     uint32_t dcvsBoot = oppPinned ? 0u : 1u;
                     uint32_t ifpcBoot = 0u;
+                    uint32_t minbwBoot = 0u;
+                    uint32_t abqBoot = 0u;
+                    uint32_t backoffBoot = 1u;
+                    uint32_t submitUcheBoot = 1u;
                     (void)PE_parse_boot_argn("gpu-dcvs", &dcvsBoot, sizeof(dcvsBoot));
                     (void)PE_parse_boot_argn("gpu-ifpc", &ifpcBoot, sizeof(ifpcBoot));
+                    (void)PE_parse_boot_argn("gpu-minbw", &minbwBoot, sizeof(minbwBoot));
+                    (void)PE_parse_boot_argn("gpu-abq", &abqBoot, sizeof(abqBoot));
+                    (void)PE_parse_boot_argn("gpu-idle-backoff", &backoffBoot, sizeof(backoffBoot));
+                    (void)PE_parse_boot_argn("gpu-submit-uche", &submitUcheBoot, sizeof(submitUcheBoot));
                     if (dcvsBoot != 0u) {
                         __atomic_store_n(&gGpuDcvsWant, 1u, __ATOMIC_RELEASE);
                     }
                     if (ifpcBoot != 0u && gIfpcArmed) {
                         __atomic_store_n(&gGpuIfpcWant, 1u, __ATOMIC_RELEASE);
                     }
+                    __atomic_store_n(&gGpuMinbwWant, minbwBoot ? 1u : 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gGpuAbqOn, abqBoot ? 1u : 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gGpuIdleBackoff, backoffBoot ? 1u : 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gGpuSubmitUche, submitUcheBoot ? 1u : 0u, __ATOMIC_RELEASE);
 
-                    IOLog("BaldurGpu: === Stage 4.4 PERSISTENT SERVICE LIVE (chip=0x%08x bin=%u/0x%x opp=%u/%uMHz max=%uMHz dcvs=%u ifpc=%u/%u cc=%u temp=%d.%dC fence=%u) ===\n",
+                    IOLog("BaldurGpu: === Stage 4.4 PERSISTENT SERVICE LIVE (chip=0x%08x bin=%u/0x%x opp=%u/%uMHz max=%uMHz dcvs=%u ifpc=%u/%u minbw=%u abq=%u backoff=%u uche=%u cc=%u temp=%d.%dC fence=%u) ===\n",
                           gChipId, gBinIdx, gSpeedBin, oppSpeed, gGpuMhz[oppSpeed], gGpuMhz[gNumGpu - 1u],
                           dcvsBoot ? 1u : 0u, (ifpcBoot && gIfpcArmed) ? 1u : 0u, gIfpcArmed ? 1u : 0u,
+                          minbwBoot ? 1u : 0u, abqBoot ? 1u : 0u, backoffBoot ? 1u : 0u, submitUcheBoot ? 1u : 0u,
                           __atomic_load_n(&gCcLive, __ATOMIC_ACQUIRE),
                           initTemp / 10, (initTemp < 0 ? -initTemp : initTemp) % 10, gLastFence);
                     (void)opd2515_agx_publish("baldur-a840");
 
-                    // Stay alive permanently serving AGXAccelerator; also runs hot-toggle GPU DCVS (16ms) & 2s watchdog.
+                    // Stay alive permanently serving AGXAccelerator; also runs hot-toggle GPU DCVS (16ms active, backed off when idle) & 2s watchdog.
                     uint32_t lastLoggedFsr = 0;
                     uint32_t stallTicks = 0;
                     uint32_t stallFence = 0;
@@ -4330,11 +4348,45 @@ void runGpuProbe(void *arg, wait_result_t) {
                         if (wantDcvs && !isDcvs) gpuDcvsEnable();
                         else if (!wantDcvs && isDcvs) gpuDcvsDisable("cmd");
 
-                        const uint32_t waitMs = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u ||
-                                                 __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u ||
-                                                 gRecovery.effectiveIfpcWant(&gGpuIfpcWant)) ? 16u : 2000u;
+                        const bool dcvsActiveNow = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u);
+                        const bool ifpcOnNow     = (__atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u);
+                        const bool ifpcWantNow   = gRecovery.effectiveIfpcWant(&gGpuIfpcWant);
+                        const uint32_t seenFence = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
+                        const uint32_t retFence  = gFenceView ? gFenceView[kFenceOff / 4u] : seenFence;
+                        const uint64_t loopAbs   = mach_absolute_time();
+                        uint64_t loopNs = 0ULL;
+                        absolutetime_to_nanoseconds(loopAbs, &loopNs);
+                        const uint64_t ifpcIdleMs = (gIfpcIdleSinceNs != 0ULL && loopNs > gIfpcIdleSinceNs)
+                            ? ((loopNs - gIfpcIdleSinceNs) / NSEC_PER_MSEC) : 0ULL;
+                        const bool fastIfpcMode = (__atomic_load_n(&gGpuIfpcFast, __ATOMIC_ACQUIRE) != 0u);
+                        const bool minbwActiveNow = (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u);
+                        const baldur_gpu_idle::WorkerSleepInput sleepIn = {
+                            dcvsActiveNow,
+                            ifpcOnNow,
+                            ifpcWantNow,
+                            (__atomic_load_n(&gGpuDcvsWant, __ATOMIC_ACQUIRE) != 0u) != dcvsActiveNow,
+                            __atomic_load_n(&gGpuIdleBackoff, __ATOMIC_ACQUIRE) != 0u,
+                            gpuIsUiActive(loopAbs),
+                            seenFence != retFence,
+                            __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE),
+                            __atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u,
+                            minbwActiveNow,
+                            fastIfpcMode ? (minbwActiveNow && !gCoreOob) : (!gCoreOob),
+                            dcvsActiveNow ? gDcvs.idleMs : ifpcIdleMs,
+                        };
+                        uint32_t waitMs = baldur_gpu_idle::computeWorkerSleepMs(sleepIn);
+                        if (waitMs > baldur_gpu_idle::kActiveTickMs && (dcvsActiveNow || ifpcOnNow)) {
+                            __atomic_store_n(&gGpuWorkerSlow, 1u, __ATOMIC_SEQ_CST);
+                            if (__atomic_load_n(&gLastFence, __ATOMIC_SEQ_CST) != seenFence) {
+                                __atomic_store_n(&gGpuWorkerSlow, 0u, __ATOMIC_RELEASE);
+                                waitMs = baldur_gpu_idle::kActiveTickMs;
+                            } else {
+                                __atomic_fetch_add(&gGpuSlowSleeps, 1ULL, __ATOMIC_RELAXED);
+                            }
+                        }
                         assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, waitMs, NSEC_PER_MSEC);
                         (void)thread_block(THREAD_CONTINUE_NULL);
+                        __atomic_store_n(&gGpuWorkerSlow, 0u, __ATOMIC_RELEASE);
                         if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) break;
 
                         if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u) {
@@ -4823,11 +4875,14 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
         ringTableSwitch(ttbrPa, asid);
         gCurSpace = id;
     }
-    ringPkt7(kCpEventWrite7, 1);
-    ringPush(kEvCacheFlush7);
-    ringPkt7(kCpEventWrite7, 1);
-    ringPush(kEvCacheInvalidate7);
-    ringPkt7(kCpWaitForIdle, 0);
+    if (baldur_gpu_idle::submitNeedsUcheFlush(
+            __atomic_load_n(&gGpuSubmitUche, __ATOMIC_ACQUIRE), switchedSpace)) {
+        ringPkt7(kCpEventWrite7, 1);
+        ringPush(kEvCacheFlush7);
+        ringPkt7(kCpEventWrite7, 1);
+        ringPush(kEvCacheInvalidate7);
+        ringPkt7(kCpWaitForIdle, 0);
+    }
     ringPkt7(kCpThreadControl, 1);
     ringPush(kThreadBoth);
     ringPkt7(kCpSetMarker, 1);
@@ -4879,10 +4934,13 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     ringKick();
     statPublish();
     IOLockUnlock(gSubmitLock);
-    // Only wake DCVS immediately if legacy sub-OPP-5 wakeup mode is explicitly requested.
-    if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u &&
-        __atomic_load_n(&gGpuDcvsWakeLow, __ATOMIC_ACQUIRE) != 0u &&
-        __atomic_load_n(&gCurGpuOpp, __ATOMIC_RELAXED) < gFixedGpuOpp) {
+    // Wake the DCVS/IFPC worker immediately if it was in slow-idle backoff, or if legacy
+    // sub-OPP-5 wakeup mode is explicitly requested.
+    const bool wakeForBackoff = (__atomic_load_n(&gGpuWorkerSlow, __ATOMIC_SEQ_CST) != 0u);
+    const bool wakeForLowOpp = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u &&
+                                __atomic_load_n(&gGpuDcvsWakeLow, __ATOMIC_ACQUIRE) != 0u &&
+                                __atomic_load_n(&gCurGpuOpp, __ATOMIC_RELAXED) < gFixedGpuOpp);
+    if (wakeForBackoff || wakeForLowOpp) {
         thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
     }
     *fence = f;
@@ -5273,6 +5331,34 @@ static int opd2515GpuUsbconCmd(const char *line) {
     if (strcmp(arg, "dcvs_wake 1") == 0 || strcmp(arg, "dcvs_wake on") == 0) {
         __atomic_store_n(&gGpuDcvsWakeLow, 1u, __ATOMIC_RELEASE);
         sm8845_usbcon_printf("\r\n[gpu] dcvs_wake=1\r\n");
+        return 1;
+    }
+    if (strncmp(arg, "backoff", 7) == 0 && (arg[7] == '\0' || arg[7] == ' ')) {
+        const char *p = arg + 7;
+        while (*p == ' ') p++;
+        if (strcmp(p, "on") == 0 || strcmp(p, "1") == 0) {
+            __atomic_store_n(&gGpuIdleBackoff, 1u, __ATOMIC_RELEASE);
+            thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+        } else if (strcmp(p, "off") == 0 || strcmp(p, "0") == 0) {
+            __atomic_store_n(&gGpuIdleBackoff, 0u, __ATOMIC_RELEASE);
+            thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+        }
+        sm8845_usbcon_printf("\r\n[gpu] backoff=%u slow_sleeps=%llu\r\n",
+                             __atomic_load_n(&gGpuIdleBackoff, __ATOMIC_ACQUIRE),
+                             (unsigned long long)__atomic_load_n(&gGpuSlowSleeps, __ATOMIC_RELAXED));
+        return 1;
+    }
+    if (strncmp(arg, "uche", 4) == 0 && (arg[4] == '\0' || arg[4] == ' ')) {
+        const char *p = arg + 4;
+        while (*p == ' ') p++;
+        if (strcmp(p, "on") == 0 || strcmp(p, "1") == 0) {
+            __atomic_store_n(&gGpuSubmitUche, 1u, __ATOMIC_RELEASE);
+        } else if (strcmp(p, "off") == 0 || strcmp(p, "0") == 0) {
+            __atomic_store_n(&gGpuSubmitUche, 0u, __ATOMIC_RELEASE);
+        }
+        sm8845_usbcon_printf("\r\n[gpu] submit_uche=%u (%s)\r\n",
+                             __atomic_load_n(&gGpuSubmitUche, __ATOMIC_ACQUIRE),
+                             __atomic_load_n(&gGpuSubmitUche, __ATOMIC_ACQUIRE) ? "every-submit" : "space-switch-only");
         return 1;
     }
     if (strcmp(arg, "rtnc on") == 0 || strcmp(arg, "rtnc 1") == 0) {
