@@ -511,7 +511,7 @@ def _driver_artifacts(output, group, persistent=False):
     modules = {
         'gpu': ['Sm8750Gpu'],
         'usb': ['Sm8750Dwc3', 'Sm8750UsbHost', 'Sm8750XhciHost'],
-        'backlight': ['BaldurBacklight', 'Sm8750Dpu', 'NativeGopDisplay'],
+        'backlight': ['BaldurBacklight', 'Sm8750Dpu', 'BaldurPanel', 'NativeGopDisplay'],
         'touch': ['BaldurTouch'],
         'input': ['BaldurButtons'],
         'thermal': ['Sm8750Thermal'],

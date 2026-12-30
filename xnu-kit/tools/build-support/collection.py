@@ -23,7 +23,7 @@ MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'NativeGopDispla
            'SoftwareAES', 'BaldurBootMailbox', 'Sm8750Gpu', 'Sm8750Video', 'Sm8750Dpu', 'BaldurButtons',
            'Sm8750Thermal', 'BaldurTouch', 'Sm8750Policy', 'Sm8750Dwc3', 'Sm8750Wifi', 'Sm8750WifiEthernet', 'Sm8750AirLink',
            'Sm8750Bluetooth', 'BaldurAdsp', 'BaldurAudio', 'BaldurAudioOutput', 'BaldurPower', 'BaldurPump', 'BaldurPenCharger',
-           'BaldurBacklight',
+           'BaldurBacklight', 'BaldurPanel',
            'BaldurKeyboard', 'Sm8750Sensors', 'Sm8750UsbHost', 'Sm8750UsbHostStackA2', 'Sm8750XhciHost', 'Sm8750Torch',
            'Sm8750Dp', 'Sm8750Camera', 'Sm8750Sdhc')
 

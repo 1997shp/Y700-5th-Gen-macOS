@@ -30,6 +30,8 @@ static constexpr unsigned kMaxDrainFrames = 8;
 
 // Linux drivers/input/touchscreen/nt36536/nt36536.h NVT_TOUCH_ESD_CHECK_PERIOD (1500 ms).
 static constexpr uint32_t kAwakeCheckMs = 1500;
+// The worker may be in the middle of a firmware download when the panel wants to sleep: BaldurTouchHID::sleepWakeEntry allows it 5 s as well.
+static constexpr uint32_t kPanelParkMs = 5000;
 // Bounded idle wait in healthy Active state when GPIO162 IRQ is live and UUID is bound (Sm8750Irq.h wakeLogMs 60 s).
 static constexpr uint32_t kActiveIdleWaitMs = 60000;
 // Sm8750Irq.h wakeLogMs 60 s idle window; zero SPI or GPIO polling while display is asleep.

@@ -85,7 +85,7 @@ def main() -> None:
                     help="Target TB-323FU RAM variant in GiB (16 = 12.75 GiB window, 12 = 8.75 GiB window)")
     ap.add_argument("--unique-chip-id", default="0000000042414C44")
     ap.add_argument("--reset-after", type=int, default=0, help="Auto-reset seconds (0 = continuous)")
-    ap.add_argument("--with", dest="with_drivers", action="append", default=[], choices=("torch", "camera"),
+    ap.add_argument("--with", dest="with_drivers", action="append", default=[], choices=("torch", "camera", "panel-sleep"),
                     help="Turn on this driver, off by default (repeatable)")
     ap.add_argument("--without", action="append", default=[], choices=("sdhc", "gpu-ifpc"),
                     help="Leave out this boot argument, so it stays off (repeatable)")
@@ -212,7 +212,8 @@ def main() -> None:
                 f" native-gop-display-ext-size={EXT_DP_SCANOUT_SIZE:#x}"
                 " baldur-video=6 baldur-video-vt=1 baldur-audio=3"
                 " agx-glbundle=2 agx-nmone=0 agx-nmfb=0 agx-nmv2=/"
-                + "".join(f" {arg}" for name, arg in (("torch", "baldur-torch=2"), ("camera", "baldur-camera=1"))
+                + "".join(f" {arg}" for name, arg in (("torch", "baldur-torch=2"), ("camera", "baldur-camera=1"),
+                                                    ("panel-sleep", "sm8750-dpu-panel=1"))
                           if name in args.with_drivers)
                 + ("" if "sdhc" in args.without else " baldur-sdhc=1") +
                 # The station dozes between beacons once idle (machdep.sm8750_wifi_ps switches it live).

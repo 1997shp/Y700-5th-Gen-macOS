@@ -101,6 +101,11 @@ paths = ["drivers/board/baldur/backlight/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/baldur/backlight drivers/board/baldur/backlight/tests/backlight.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "baldur-panel-sleep"
+paths = ["drivers/soc/display/BaldurPanel/"]
+run = "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/display/BaldurPanel/tests/panel-sleep.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "baldur-pen-charger"
 paths = ["drivers/board/baldur/pen-charger/", "drivers/soc/power/PenLink.h", "drivers/common/tlmm/Sm8750TimedI2c.h", "boards/baldur/board.toml"]
 run = '''
