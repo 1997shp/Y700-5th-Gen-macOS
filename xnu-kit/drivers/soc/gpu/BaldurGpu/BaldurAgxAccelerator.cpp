@@ -1535,7 +1535,15 @@ agx_gl_maybe_free_slot_locked(BaldurGlSurfaceEntry * e, OSObject * oldOut[2])
  * skeleton: the probe and Query answered, every other method refused with kIOReturnUnsupported, named once. Both only with
  * boot-arg iceagx_client=1.
  */
-class AGXDeviceUserClient : public IOUserClient
+/* SafeEjectGPU (used by Activity Monitor's appsByPID) filters accelerator children by IOObjectConformsTo("IOGPUDeviceUserClient"). */
+class IOGPUDeviceUserClient : public IOUserClient
+{
+	OSDeclareDefaultStructors(IOGPUDeviceUserClient);
+};
+
+OSDefineMetaClassAndStructors(IOGPUDeviceUserClient, IOUserClient);
+
+class AGXDeviceUserClient : public IOGPUDeviceUserClient
 {
 	OSDeclareDefaultStructors(AGXDeviceUserClient);
 	char name_[20];
@@ -1662,19 +1670,19 @@ public:
 	virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits * options, IOMemoryDescriptor ** memory) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * arguments, IOExternalMethodDispatch * dispatch,
 	    OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
-	using IOUserClient::copyProperty;
+	using IOGPUDeviceUserClient::copyProperty;
 	virtual OSObject * copyProperty(const OSSymbol * key) const APPLE_KEXT_OVERRIDE;
 	virtual OSObject * copyProperty(const OSString * key) const APPLE_KEXT_OVERRIDE;
 	virtual OSObject * copyProperty(const char * key) const APPLE_KEXT_OVERRIDE;
 	virtual bool serializeProperties(OSSerialize * s) const APPLE_KEXT_OVERRIDE;
 };
 
-OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient);
+OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOGPUDeviceUserClient);
 
 bool
 AGXDeviceUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties)
 {
-	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
+	if (!IOGPUDeviceUserClient::initWithTask(owningTask, securityID, type, properties)) {
 		return false;
 	}
 	bzero(name_, sizeof(name_));
@@ -2448,7 +2456,7 @@ AGXDeviceUserClient::free(void)
 		IOLockFree(lock_);
 		lock_ = NULL;
 	}
-	IOUserClient::free();
+	IOGPUDeviceUserClient::free();
 }
 
 /* a CPU-map token's buffer for IOConnectMapMemory64 (and its unmap): only while a BoCpuMap lease is held */
@@ -4417,7 +4425,7 @@ AGXDeviceUserClient::copyProperty(const OSSymbol * key) const
 	if (key != NULL && strcmp(key->getCStringNoCopy(), "AppUsage") == 0) {
 		return copyAppUsage();
 	}
-	return IOUserClient::copyProperty(key);
+	return IOGPUDeviceUserClient::copyProperty(key);
 }
 
 OSObject *
@@ -4426,7 +4434,7 @@ AGXDeviceUserClient::copyProperty(const OSString * key) const
 	if (key != NULL && strcmp(key->getCStringNoCopy(), "AppUsage") == 0) {
 		return copyAppUsage();
 	}
-	return IOUserClient::copyProperty(key);
+	return IOGPUDeviceUserClient::copyProperty(key);
 }
 
 OSObject *
@@ -4435,7 +4443,7 @@ AGXDeviceUserClient::copyProperty(const char * key) const
 	if (key != NULL && strcmp(key, "AppUsage") == 0) {
 		return copyAppUsage();
 	}
-	return IOUserClient::copyProperty(key);
+	return IOGPUDeviceUserClient::copyProperty(key);
 }
 
 bool
@@ -4444,7 +4452,7 @@ AGXDeviceUserClient::serializeProperties(OSSerialize * s) const
 	OSDictionary * table = dictionaryWithProperties();
 
 	if (table == NULL) {
-		return IOUserClient::serializeProperties(s);
+		return IOGPUDeviceUserClient::serializeProperties(s);
 	}
 	OSArray * usage = copyAppUsage();
 
