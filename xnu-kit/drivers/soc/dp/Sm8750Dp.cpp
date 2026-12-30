@@ -542,7 +542,7 @@ class Sm8750Dp : public IOService {
         const EngineStatus st = engine.handlePortEvent(ev);
         IOLockLock(queueLock);
         portQueue.processed();
-        lastLinkActive = (st != EngineStatus::Idle && st != EngineStatus::Surveyed);
+        lastLinkActive = (st != EngineStatus::Idle && st != EngineStatus::SurveyOnly);
         IOLockUnlock(queueLock);
         const auto &caps = engine.receiverCaps();
         const auto &la = engine.lastActiveStream();

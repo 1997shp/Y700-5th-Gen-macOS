@@ -524,9 +524,9 @@ void worker(void *,wait_result_t) {
         }
         // Run a pending new open after its previous graph has finished unwinding.
         const bool captureActive=enableCapture && baldurcapture::active();
-        const bool sleepingNow=sleepGuard.sleeping;
-        bool needStart=(!sleepingNow && available && requested && !started && attemptedEpoch!=playbackEpoch) ||
-                       (!sleepingNow && inputAvailable && !captureActive && baldurcapture::needsStartLocked());
+        const bool sleepingTail=sleepGuard.sleeping;
+        bool needStart=(!sleepingTail && available && requested && !started && attemptedEpoch!=playbackEpoch) ||
+                       (!sleepingTail && inputAvailable && !captureActive && baldurcapture::needsStartLocked());
         if(!sleepAckRef && !wakeup && !rx.count && !needStart) {
             if(started || sleepGuard.waitingQuiesce || captureActive || (link.up && !dsp.down && probe.state!=SpfReady)) {
                 const unsigned waitMs=(started||sleepGuard.waitingQuiesce||captureActive)?10:100;
