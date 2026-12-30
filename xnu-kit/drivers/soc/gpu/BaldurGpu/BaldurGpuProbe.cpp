@@ -24,6 +24,7 @@
 #include "BaldurGen8Regs.h"
 #include "BaldurPowerProto.h"
 #include "BaldurGpuDiag.h"
+#include "BaldurRecoveryGuard.h"
 
 using namespace opd2515_gen8;
 
@@ -647,6 +648,8 @@ uint32_t gSpeedBin = 0, gBinIdx = 0;
 uint32_t gUiFloorOpp = 10u; // resolved dynamically to ~578 MHz after buildHfiTables()
 volatile uint32_t gCurGpuOpp = 0, gCurGpuMhz = 0, gCurGpuBwKbps = 0;
 volatile bool gApiUp = false;
+baldur_gpu_recovery::RecoveryGuard gRecovery = {};
+int gWaiterDrainEvent = 0;
 volatile uint32_t gLastFence = 0;
 uint32_t gFixedGpuOpp = 10u; // resolved dynamically to ~578 MHz unless pinned by gpu-opp=N
 IOLock *gHfiLock = nullptr;
@@ -1513,10 +1516,12 @@ volatile uint32_t *hfiData(unsigned n) {
 }
 
 bool hfiInit() {
-    gHfi = reinterpret_cast<volatile uint8_t *>(baldur_io_map(gHfiMem.pa0, kHfiSize, VM_WIMG_WCOMB));
     if (!gHfi) {
-        IOLog("OPD2515-GPU: baldur_io_map(HFI) failed\n");
-        return false;
+        gHfi = reinterpret_cast<volatile uint8_t *>(baldur_io_map(gHfiMem.pa0, kHfiSize, VM_WIMG_WCOMB));
+        if (!gHfi) {
+            IOLog("OPD2515-GPU: baldur_io_map(HFI) failed\n");
+            return false;
+        }
     }
     toMemory(gHfiMem.va, kHfiSize);
     volatile HfiTableHeader *t = reinterpret_cast<volatile HfiTableHeader *>(gHfi);
@@ -1761,8 +1766,14 @@ static uint32_t gpuDefaultBwIdxForOpp(uint32_t opp) {
 
 __attribute__((noinline))
 bool gpuVoteOppBw(uint32_t opp, uint32_t bwIdx, uint32_t measuredAbMbps, bool quiet, bool minBw = false) {
-    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) || !gHfi || opp < 1u || opp >= gNumGpu) return false;
+    if (opp < 1u || opp >= gNumGpu) return false;
+    const uint32_t gen = gRecovery.snapshotHfiGen();
+    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) return false;
     if (gHfiLock) IOLockLock(gHfiLock);
+    if (!gRecovery.canVoteHfi(&gApiUp, gHfi != nullptr, gen)) {
+        if (gHfiLock) IOLockUnlock(gHfiLock);
+        return false;
+    }
     const uint32_t effBwIdx = minBw ? 0u : ((bwIdx < gNumBw) ? bwIdx : (gNumBw > 0u ? gNumBw - 1u : 0u));
     const bool abq = (__atomic_load_n(&gGpuAbqOn, __ATOMIC_ACQUIRE) != 0u);
     const uint32_t maxIb = (gNumBw > 1u) ? gBwKbps[gNumBw - 1u] : opd2515_power::kAdrenoGen8MaxDdrIbKbps;
@@ -2143,6 +2154,7 @@ bool gmuUp(uint32_t speed) {
     __atomic_store_n(&gCurGpuMhz, gGpuMhz[speed], __ATOMIC_RELEASE);
     __atomic_store_n(&gCurGpuBwIdx, bwIdx, __ATOMIC_RELEASE);
     __atomic_store_n(&gCurGpuBwKbps, gBwKbps[bwIdx], __ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuMinbwActive, 0u, __ATOMIC_RELEASE);
 
     // 9. OOB GPU SET -> power on GX and read real 3D core registers!
     IOLog("OPD2515-GPU: OOB_GPU_SET requesting GX power...\n");
@@ -2420,6 +2432,7 @@ static_assert(sizeof(SharedStatLine) == 64, "NativeAdrenoSharedStatus parity");
 
 struct GpuSpace {
     bool used;
+    bool zombie;
     uint32_t asid;
     IOBufferMemoryDescriptor *l1l2Desc;   // 5 contiguous pages: L1 + 4x L2 (4..8 GiB)
     uint64_t *l1;
@@ -2434,6 +2447,7 @@ struct GpuSpace {
 IOLock *gSubmitLock = nullptr;
 IOLock *gSpaceLock = nullptr;
 GpuSpace *gSpaces = nullptr;
+baldur_gpu_recovery::SubmitTraceRing gSubmitTrace = {};
 volatile bool gApertureOk = false;
 uint32_t gCurSpace = kSpaceKernel;
 volatile uint32_t gRestartLost = 0;
@@ -2740,6 +2754,22 @@ void coreDumpState(const char *what) {
     aperture(kPipeNone);
     gWlogQuiet = prevQuiet;
     (void)coreFaulted(what);
+    const uint32_t retired = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
+    baldur_gpu_recovery::SubmitTraceEntry inflight[8] = {};
+    const size_t nInflight = gSubmitTrace.collectUnretired(retired, inflight, 8u);
+    for (size_t i = 0; i < nInflight; ++i) {
+        const auto &e = inflight[i];
+        IOLog("OPD2515-GPU: core[%s] inflight[%zu]: fence=%u space=%u asid=%u switched=%u n=%u ib0=0x%llx dw0=%u ring=[%u..%u]\n",
+              what, i, e.fence, e.space, e.asid, static_cast<unsigned>(e.switchedSpace),
+              e.nIbs, static_cast<unsigned long long>(e.firstIb), e.firstDwords,
+              static_cast<unsigned>(e.ringStart), static_cast<unsigned>(e.ringEnd));
+        if (i == 0u) {
+            sm8845_usbcon_printf("\r\n[gpu] hang suspect: fence=%u space=%u asid=%u sw=%u n=%u ib0=0x%llx dw0=%u ring=[%u..%u]\r\n",
+                                 e.fence, e.space, e.asid, static_cast<unsigned>(e.switchedSpace),
+                                 e.nIbs, static_cast<unsigned long long>(e.firstIb), e.firstDwords,
+                                 static_cast<unsigned>(e.ringStart), static_cast<unsigned>(e.ringEnd));
+        }
+    }
 }
 
 bool ringRun(const char *what) {
@@ -2874,8 +2904,8 @@ void coreFillPwrupList() {
 
 __attribute__((noinline))
 void gpuIfpcTick() {
-    if (!gGpu || !gmuReadable() || !gSubmitLock) return;
-    const bool want = (__atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u);
+    if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE) || !gGpu || !gmuReadable() || !gSubmitLock) return;
+    const bool want = gRecovery.effectiveIfpcWant(&gGpuIfpcWant);
     const bool isOn = (__atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u);
     if (want && !isOn) {
         if (!gIfpcArmed) {
@@ -3695,10 +3725,14 @@ bool coreUp(unsigned level, bool isRecovery = false) {
     memcpy(reinterpret_cast<void *>(gCoreSqe.va), sqeImg + 4, opd2515_sqe_fw_size - 4);
     toMemory(gCoreSqe.va, kSqeSize);
 
-    gFenceView = reinterpret_cast<volatile uint32_t *>(baldur_io_map(gCoreScratch.pa0, kScratchSize, VM_WIMG_WCOMB));
-    if (!gFenceView) return false;
-    gRingView = reinterpret_cast<volatile uint32_t *>(baldur_io_map(gCoreRing.pa0, kRingSize, VM_WIMG_WCOMB));
-    if (!gRingView) return false;
+    if (!gFenceView) {
+        gFenceView = reinterpret_cast<volatile uint32_t *>(baldur_io_map(gCoreScratch.pa0, kScratchSize, VM_WIMG_WCOMB));
+        if (!gFenceView) return false;
+    }
+    if (!gRingView) {
+        gRingView = reinterpret_cast<volatile uint32_t *>(baldur_io_map(gCoreRing.pa0, kRingSize, VM_WIMG_WCOMB));
+        if (!gRingView) return false;
+    }
 
     if (!coreOobGet()) return false;
     if (!coreSmmuOn()) return false;
@@ -3816,7 +3850,7 @@ bool coreUp(unsigned level, bool isRecovery = false) {
     return true;
 }
 
-void coreDown() {
+void coreDown(bool keepViews = false) {
     if (!gCoreOob && gCoreSqeOn && gmuReadable()) {
         (void)coreOobGet();
     }
@@ -3852,41 +3886,71 @@ void coreDown() {
         W_G(GMU_HOST2GMU_INTR_SET, kOobGpuClear);
     }
     gCoreOob = false;
-    if (gRingView) {
-        baldur_io_unmap(reinterpret_cast<vm_offset_t>(gRingView), kRingSize);
-        gRingView = nullptr;
-    }
-    if (gFenceView) {
-        baldur_io_unmap(reinterpret_cast<vm_offset_t>(gFenceView), kScratchSize);
-        gFenceView = nullptr;
+    if (!keepViews) {
+        if (gRingView) {
+            baldur_io_unmap(reinterpret_cast<vm_offset_t>(gRingView), kRingSize);
+            gRingView = nullptr;
+        }
+        if (gFenceView) {
+            baldur_io_unmap(reinterpret_cast<vm_offset_t>(gFenceView), kScratchSize);
+            gFenceView = nullptr;
+        }
     }
 }
 
+void spaceFreeResources(GpuSpace &s);
+void reapZombieSpacesLocked();
+
 // Recover a hung Adreno 840v2 core/GMU from the watchdog thread:
-// 1. Mark gApiUp=0 and wake blocked opd2515_gpu_wait() callers so they release before unmapping gFenceView.
-// 2. Under gSubmitLock, cleanly tear down core + CB0 SMMU + GMU + GX GDSC.
-// 3. Re-bring up GMU + 3D core while preserving all per-process gSpaces[] page tables.
-// 4. Advance retired fence to savedLastFence (monotonic continuity) and increment gRestartDone (suspends)
-//    so NMAdrenoMetal / Turnip GetStatus observes the restart and rebuilds userland contexts cleanly.
+// 1. Suppress IFPC (preserving gGpuIfpcWant), mark gApiUp=0, advance hfiGen, and take gHfiLock
+//    after gSubmitLock (strict lock order) so no concurrent HFI vote can race with GMU reset.
+// 2. Drain in-flight opd2515_gpu_wait() callers via event-driven waiter refcount; keep gFenceView
+//    and gRingView mapped across recovery so lock-free readers never fault on an unmapped VA.
+// 3. Cleanly tear down core + CB0 SMMU + GMU + GX GDSC and re-bring up GMU + 3D core while
+//    preserving per-process gSpaces[] page tables and reusing gHfi without leaking IO mappings.
+// 4. Advance retired fence to savedLastFence (monotonic continuity) and increment gRestartDone
+//    (suspends) so NMAdrenoMetal / Turnip GetStatus observes the restart and rebuilds contexts.
 __attribute__((noinline))
 bool gpuRecoverHang() {
     if (!gSubmitLock || !gSpaceLock) return false;
     IOLockLock(gSubmitLock);
     const uint32_t savedLastFence = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
-    const bool wasIfpcWant = (__atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u);
     __atomic_store_n(&gGpuIfpcOn, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gGpuIfpcWant, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gApiUp, 0u, __ATOMIC_RELEASE);
+    (void)gRecovery.beginRecovery(&gApiUp);
     statPublish();
     thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
-    // Give any in-flight opd2515_gpu_wait() threads time to observe gApiUp==0 before unmapping gFenceView.
-    IOSleep(25);
+
+    if (gHfiLock) IOLockLock(gHfiLock);
+
+    // Bounded drain matched to opd2515_gpu_wait() 10 ms wait slice in BaldurGpuProbe.cpp (20 slices).
+    uint64_t drainDeadline = 0ULL;
+    clock_interval_to_deadline(200u, NSEC_PER_MSEC, &drainDeadline);
+    while (gRecovery.waiters() != 0u) {
+        thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
+        if (mach_absolute_time() >= drainDeadline) {
+            IOLog("OPD2515-GPU: hang recovery waiter drain ceiling reached (remaining=%u)\n",
+                  gRecovery.waiters());
+            break;
+        }
+        // Wake slice matches opd2515_gpu_wait() 10 ms slice in BaldurGpuProbe.cpp.
+        assert_wait_timeout(reinterpret_cast<event_t>(&gWaiterDrainEvent), THREAD_UNINT, 10, NSEC_PER_MSEC);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (gRecovery.waiters() == 0u) {
+            (void)clear_wait(current_thread(), THREAD_AWAKENED);
+            break;
+        }
+        (void)thread_block(THREAD_CONTINUE_NULL);
+    }
 
     IOLog("OPD2515-GPU: >>> HANG RECOVERY START (savedLastFence=%u) <<<\n", savedLastFence);
     sm8845_usbcon_printf("\r\n[gpu] HANG RECOVERY START (fence=%u)\r\n", savedLastFence);
 
-    coreDown();
+    coreDown(/*keepViews=*/true);
     coreSmmuOff();
+    // Safe to release any spaces whose destroy timed out earlier: core & CB0 SMMU are now off.
+    IOLockLock(gSpaceLock);
+    reapZombieSpacesLocked();
+    IOLockUnlock(gSpaceLock);
     gmuForceOff();
     gxCheck();
     IOSleep(20);
@@ -3897,7 +3961,8 @@ bool gpuRecoverHang() {
         ok = coreUp(5, /*isRecovery=*/true);
     }
 
-    if (ok && gFenceView) {
+    const bool recovered = baldur_gpu_recovery::RecoveryGuard::recoverySucceeded(ok, gFenceView != nullptr);
+    if (recovered) {
         // Invalidate TLB for every live per-process address space so stale entries cannot survive reset.
         IOLockLock(gSpaceLock);
         if (gSpaces && smmuReadable()) {
@@ -3912,12 +3977,11 @@ bool gpuRecoverHang() {
         gFenceView[kFenceOff / 4u] = savedLastFence;
         gFenceView[kBvFenceOff / 4u] = savedLastFence;
         settle();
+        gSubmitTrace.clear();
         __atomic_store_n(&gLastFence, savedLastFence, __ATOMIC_RELEASE);
         const uint32_t done = __atomic_add_fetch(&gRestartDone, 1u, __ATOMIC_ACQ_REL);
-        __atomic_store_n(&gApiUp, 1u, __ATOMIC_RELEASE);
-        if (wasIfpcWant) {
-            __atomic_store_n(&gGpuIfpcWant, 1u, __ATOMIC_RELEASE);
-        }
+        __atomic_store_n(&gApiUp, true, __ATOMIC_RELEASE);
+        gRecovery.endRecovery(/*reopenGate=*/true);
         statPublish();
         thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
         checkDisplayWatchRetired();
@@ -3925,13 +3989,15 @@ bool gpuRecoverHang() {
         sm8845_usbcon_printf("\r\n[gpu] HANG RECOVERY OK (suspends=%u, fence=%u)\r\n", done, savedLastFence);
     } else {
         const uint32_t lost = __atomic_add_fetch(&gRestartLost, 1u, __ATOMIC_ACQ_REL);
+        gRecovery.endRecovery(/*reopenGate=*/false);
         statPublish();
         thread_wakeup(reinterpret_cast<event_t>(&gFenceEvent));
         IOLog("OPD2515-GPU: >>> HANG RECOVERY FAILED (faults=%u) <<<\n", lost);
         sm8845_usbcon_printf("\r\n[gpu] HANG RECOVERY FAILED (faults=%u)\r\n", lost);
     }
+    if (gHfiLock) IOLockUnlock(gHfiLock);
     IOLockUnlock(gSubmitLock);
-    return ok;
+    return recovered;
 }
 
 volatile uint32_t gCcLive = 0u;
@@ -4266,7 +4332,7 @@ void runGpuProbe(void *arg, wait_result_t) {
 
                         const uint32_t waitMs = (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u ||
                                                  __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u ||
-                                                 __atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u) ? 16u : 2000u;
+                                                 gRecovery.effectiveIfpcWant(&gGpuIfpcWant)) ? 16u : 2000u;
                         assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, waitMs, NSEC_PER_MSEC);
                         (void)thread_block(THREAD_CONTINUE_NULL);
                         if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) break;
@@ -4275,7 +4341,7 @@ void runGpuProbe(void *arg, wait_result_t) {
                             gpuDcvsTick();
                         }
                         if (__atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u ||
-                            __atomic_load_n(&gGpuIfpcWant, __ATOMIC_ACQUIRE) != 0u) {
+                            gRecovery.effectiveIfpcWant(&gGpuIfpcWant)) {
                             gpuIfpcTick();
                         }
 
@@ -4396,7 +4462,7 @@ cleanup_maps:
 
 // ---- Stage 4.4 Per-Process Space Pool & AGX Backend Helpers ----
 GpuSpace *spaceGetLocked(uint32_t id) {
-    if (!gSpaces || id >= kMaxSpaces || !gSpaces[id].used) return nullptr;
+    if (!gSpaces || id >= kMaxSpaces || !gSpaces[id].used || gSpaces[id].zombie) return nullptr;
     return &gSpaces[id];
 }
 
@@ -4419,7 +4485,18 @@ void spaceFreeResources(GpuSpace &s) {
     s.l1Pa = 0;
     for (unsigned k = 0; k < 4; ++k) { s.l2[k] = nullptr; s.l2Pa[k] = 0; }
     s.used = false;
+    s.zombie = false;
     s.asid = 0;
+}
+
+void reapZombieSpacesLocked() {
+    if (!gSpaces) return;
+    for (uint32_t i = 0; i < kMaxSpaces; ++i) {
+        if (gSpaces[i].used && gSpaces[i].zombie) {
+            IOLog("OPD2515-GPU: reaping deferred zombie space %u (ASID %u)\n", i, gSpaces[i].asid);
+            spaceFreeResources(gSpaces[i]);
+        }
+    }
 }
 
 }  // namespace
@@ -4493,28 +4570,50 @@ void opd2515_gpu_space_destroy(uint32_t space) {
     if (!gSpaceLock || !gSubmitLock || !gSpaces || space >= kMaxSpaces) return;
 
     // Ensure the GPU is no longer pointing CB0 TTBR0 at this space before freeing its L1.
+    bool wasCurrent = false;
+    bool switchRetired = true;
     IOLockLock(gSubmitLock);
-    if (opd2515_gpu_agx_up() && gCurSpace == space && ringRoom(40u)) {
-        ringPkt7(kCpThreadControl, 1);
-        ringPush(kThreadSync | kThreadBr);
-        ringPkt7(kCpSetMarker, 1);
-        ringPush(0x101u);  // IFPC off
-        ringTableSwitch(gTablePa[0], 0);
-        const uint32_t f = __atomic_add_fetch(&gLastFence, 1u, __ATOMIC_ACQ_REL);
-        ringPkt7(kCpEventWrite7, 4);
-        ringPush(kEvCacheClean | kEv7WriteEnabled | kEv7Irq);
-        ringPush(kScratchIova + kFenceOff);
-        ringPush(0);
-        ringPush(f);
-        ringPkt7(kCpThreadControl, 1);
-        ringPush(kThreadBoth);
-        ringPkt7(kCpSetMarker, 1);
-        ringPush(0x100u);  // IFPC on
-        gCurSpace = kSpaceKernel;
-        ringKick();
-        statPublish();
-        IOLockUnlock(gSubmitLock);
-        (void)opd2515_gpu_wait(f, 500);
+    if (gCurSpace == space) {
+        wasCurrent = true;
+        switchRetired = false;
+        const bool fastIfpc = (__atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u &&
+                               __atomic_load_n(&gGpuIfpcFast, __ATOMIC_ACQUIRE) != 0u);
+        bool ready = opd2515_gpu_agx_up();
+        if (ready && !fastIfpc) {
+            ready = coreEnsureOobLocked();
+        } else if (ready && __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u) {
+            uint32_t opp = __atomic_load_n(&gIfpcSavedOpp, __ATOMIC_ACQUIRE);
+            if (opp < 1u) opp = 1u;
+            if (opp >= gNumGpu) opp = gFixedGpuOpp;
+            if (gpuVoteOpp(opp, true, false)) {
+                gDcvs.curOpp = opp;
+            }
+        }
+        if (ready && ringRoom(44u)) {
+            // Balance IFPC markers across BOTH BR and BV threads (matching opd2515_gpu_agx_submit).
+            ringPkt7(kCpThreadControl, 1);
+            ringPush(kThreadSync | kThreadBoth);
+            ringPkt7(kCpSetMarker, 1);
+            ringPush(0x101u);  // IFPC off
+            ringTableSwitch(gTablePa[0], 0);
+            const uint32_t f = __atomic_add_fetch(&gLastFence, 1u, __ATOMIC_ACQ_REL);
+            ringPkt7(kCpEventWrite7, 4);
+            ringPush(kEvCacheClean | kEv7WriteEnabled | kEv7Irq);
+            ringPush(kScratchIova + kFenceOff);
+            ringPush(0);
+            ringPush(f);
+            ringPkt7(kCpThreadControl, 1);
+            ringPush(kThreadBoth);
+            ringPkt7(kCpSetMarker, 1);
+            ringPush(0x100u);  // IFPC on
+            gCurSpace = kSpaceKernel;
+            ringKick();
+            statPublish();
+            IOLockUnlock(gSubmitLock);
+            switchRetired = (opd2515_gpu_wait(f, 500) == 0);
+        } else {
+            IOLockUnlock(gSubmitLock);
+        }
     } else {
         IOLockUnlock(gSubmitLock);
     }
@@ -4522,11 +4621,18 @@ void opd2515_gpu_space_destroy(uint32_t space) {
     IOLockLock(gSpaceLock);
     GpuSpace *s = spaceGetLocked(space);
     if (s) {
-        const uint32_t asid = s->asid;
-        if (opd2515_gpu_agx_up() && smmuReadable()) {
-            (void)cb0TlbInvAsid(asid);
+        if (baldur_gpu_recovery::shouldDeferSpaceFree(wasCurrent, switchRetired)) {
+            // CB0 TTBR0 may still reference s->l1Pa while hung/busy; defer free until hang recovery.
+            s->zombie = true;
+            IOLog("OPD2515-GPU: space %u (ASID %u) deferred as zombie (CB0 switch did not retire)\n",
+                  space, s->asid);
+        } else {
+            const uint32_t asid = s->asid;
+            if (opd2515_gpu_agx_up() && smmuReadable()) {
+                (void)cb0TlbInvAsid(asid);
+            }
+            spaceFreeResources(*s);
         }
-        spaceFreeResources(*s);
     }
     IOLockUnlock(gSpaceLock);
 }
@@ -4709,9 +4815,11 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     // Full A8XX submission form: BR/BV sync, per-process context reset + LRZ flush + TTBR0 switch,
     // per-submission UCHE flush/invalidate + WFI, IFPC markers, CCU depth/color invalidate,
     // BV fence + BR wait_timestamp, main EV7_IRQ fence.
+    const uint16_t ringStart = static_cast<uint16_t>(gRingAt);
+    const bool switchedSpace = (id != gCurSpace);
     ringPkt7(kCpThreadControl, 1);
     ringPush(kThreadSync | kThreadBr);
-    if (id != gCurSpace) {
+    if (switchedSpace) {
         ringTableSwitch(ttbrPa, asid);
         gCurSpace = id;
     }
@@ -4763,6 +4871,11 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
     ringPkt7(kCpSetMarker, 1);
     ringPush(0x100u);  // IFPC on
 
+    const baldur_gpu_recovery::SubmitTraceEntry trace = {
+        f, id, asid, n, ib[0], dwords[0], ringStart, static_cast<uint16_t>(gRingAt),
+        switchedSpace ? uint8_t(1u) : uint8_t(0u), uint8_t(1u), uint16_t(0u)
+    };
+    gSubmitTrace.record(trace);
     ringKick();
     statPublish();
     IOLockUnlock(gSubmitLock);
@@ -4812,6 +4925,12 @@ bool opd2515_gpu_agx_done(uint32_t fence) {
 }
 
 int opd2515_gpu_wait(uint32_t fence, uint32_t ms) {
+    const auto wakeDrain = []() {
+        thread_wakeup(reinterpret_cast<event_t>(&gWaiterDrainEvent));
+    };
+    baldur_gpu_recovery::WaiterScope waiter(&gRecovery, &gApiUp, wakeDrain);
+    if (!waiter.entered) return -1;
+
     uint64_t deadline = 0;
     clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
     for (;;) {
@@ -4824,7 +4943,11 @@ int opd2515_gpu_wait(uint32_t fence, uint32_t ms) {
         if (mach_absolute_time() > deadline) return -1;
         assert_wait_timeout(reinterpret_cast<event_t>(&gFenceEvent), THREAD_UNINT, 10, NSEC_PER_MSEC);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        // Re-check after assert_wait_timeout to eliminate 10 ms lost-wakeup race with SPI 300 gpuIrqHandler.
+        // Re-check both gApiUp and retired fence after assert_wait_timeout to eliminate lost-wakeup races.
+        if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) {
+            (void)clear_wait(current_thread(), THREAD_AWAKENED);
+            return -1;
+        }
         if (static_cast<int32_t>(fv[kFenceOff / 4u] - fence) >= 0) {
             (void)clear_wait(current_thread(), THREAD_AWAKENED);
             statPublish();

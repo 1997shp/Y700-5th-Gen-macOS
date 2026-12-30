@@ -2,17 +2,22 @@
 // Host unit tests for SM8850 (baldur / Adreno 840v2) BaldurGpu speed-bin OPP selection,
 // DDR bus quantization, ACD packing (>17 OPPs), TSENS5 11-sensor GPU thermal decoding,
 // dynamic GPU DCVS + BW-DCVS policy, and NativeAdrenoAbiFencePage v2 parity.
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #include "BaldurGen8Regs.h"
 #include "BaldurMemoryRequest.h"
 #include "BaldurPowerProto.h"
 #include "BaldurGpuDiag.h"
 #include "BaldurGlSurface.h"
+#include "BaldurRecoveryGuard.h"
 #include "Sm8750Gpu/adreno830/NativeAdrenoABI.h"
 
 using namespace opd2515_power;
@@ -290,6 +295,196 @@ void testMemoryRequest() {
     assert(kBoot.cache == rpmhBcmVoteWord(806000u * 16u, 4800000u, 64u, 16u, false) + 1u);     // cmd-db's SH0, 16 bytes a tick, rounded up
 }
 
+static void testHangRecoveryGuard() {
+    using namespace baldur_gpu_recovery;
+
+    // 1. Recovery return-value contract: coreOk && !hasFenceView must report failure.
+    assert(RecoveryGuard::recoverySucceeded(true, true));
+    assert(!RecoveryGuard::recoverySucceeded(true, false));
+    assert(!RecoveryGuard::recoverySucceeded(false, true));
+    assert(!RecoveryGuard::recoverySucceeded(false, false));
+
+    // 2. WaitFence KINV tail contract: closed or stopped connection must never return success.
+    assert(waitFenceTailOutcome(false, false) == WaitFenceTailOutcome::Retired);
+    assert(waitFenceTailOutcome(true, false) == WaitFenceTailOutcome::ConnectionInactive);
+    assert(waitFenceTailOutcome(false, true) == WaitFenceTailOutcome::ConnectionInactive);
+    assert(waitFenceTailOutcome(true, true) == WaitFenceTailOutcome::ConnectionInactive);
+
+    // 3. IFPC suppression must not clobber concurrent policy/user gGpuIfpcWant changes.
+    RecoveryGuard g = {};
+    volatile bool apiUp = true;
+    volatile uint32_t ifpcWant = 1u;
+    assert(g.effectiveIfpcWant(&ifpcWant));
+    const uint32_t genBefore = g.snapshotHfiGen();
+    const uint32_t genDuring = g.beginRecovery(&apiUp);
+    assert(!apiUp);
+    assert(genDuring == genBefore + 1u);
+    assert(!g.effectiveIfpcWant(&ifpcWant));
+    assert(ifpcWant == 1u); // user/policy desire preserved, only suppressed
+    // Policy disables IFPC mid-recovery; endRecovery() must honor that disable.
+    __atomic_store_n(&ifpcWant, 0u, __ATOMIC_RELEASE);
+    g.endRecovery(true);
+    assert(!g.gateClosed());
+    assert(!g.effectiveIfpcWant(&ifpcWant));
+    assert(ifpcWant == 0u);
+    // Re-enabling IFPC works cleanly, and another recovery without external disable keeps it enabled.
+    __atomic_store_n(&ifpcWant, 1u, __ATOMIC_RELEASE);
+    assert(g.effectiveIfpcWant(&ifpcWant));
+    (void)g.beginRecovery(&apiUp);
+    assert(g.gateClosed());
+    assert(!g.effectiveIfpcWant(&ifpcWant));
+    g.endRecovery(true);
+    assert(!g.gateClosed());
+    assert(g.effectiveIfpcWant(&ifpcWant));
+
+    // Failed recovery keeps the waiter gate closed while clearing IFPC suppression.
+    (void)g.beginRecovery(&apiUp);
+    g.endRecovery(false);
+    assert(g.gateClosed());
+    __atomic_store_n(&apiUp, true, __ATOMIC_RELEASE);
+    assert(!g.tryEnterWait(&apiUp));
+    g.endRecovery(true);
+    assert(!g.gateClosed());
+
+    // 4. HFI session generation guard rejects pre-recovery votes even after apiUp returns true.
+    __atomic_store_n(&apiUp, true, __ATOMIC_RELEASE);
+    const uint32_t preGen = g.snapshotHfiGen();
+    assert(g.canVoteHfi(&apiUp, true, preGen));
+    assert(!g.canVoteHfi(&apiUp, false, preGen)); // unmapped HFI rejected
+    const uint32_t postGen = g.beginRecovery(&apiUp);
+    assert(!g.canVoteHfi(&apiUp, true, preGen));
+    assert(!g.canVoteHfi(&apiUp, true, postGen)); // apiUp still false
+    __atomic_store_n(&apiUp, true, __ATOMIC_RELEASE);
+    g.endRecovery(true);
+    assert(!g.canVoteHfi(&apiUp, true, preGen));  // stale pre-recovery vote rejected!
+    assert(g.canVoteHfi(&apiUp, true, postGen));  // fresh post-recovery vote accepted!
+
+    // 5. WaiterScope single-word CAS admission & last-waiter wake notification.
+    std::atomic<uint32_t> wakes{0u};
+    auto wakeFn = [&]() { wakes.fetch_add(1u, std::memory_order_acq_rel); };
+    {
+        WaiterScope w1(&g, &apiUp, wakeFn);
+        WaiterScope w2(&g, &apiUp, wakeFn);
+        assert(w1.entered && w2.entered && g.waiters() == 2u);
+        assert(wakes.load() == 0u);
+    }
+    assert(g.waiters() == 0u);
+    assert(wakes.load() == 1u); // exactly one wake on 1 -> 0 transition
+
+    // Rejected entry when closed/down must not bump waiters or spuriously wake.
+    (void)g.beginRecovery(&apiUp);
+    wakes.store(0u);
+    {
+        WaiterScope wDown(&g, &apiUp, wakeFn);
+        assert(!wDown.entered);
+        assert(g.waiters() == 0u);
+    }
+    assert(wakes.load() == 0u);
+    __atomic_store_n(&apiUp, true, __ATOMIC_RELEASE);
+    g.endRecovery(true);
+
+    // 6. Multi-threaded stress test: concurrent waiters + HFI voters vs repeated recovery cycles.
+    std::mutex hfiMutex;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> inTeardown{false};
+    std::atomic<uint32_t> staleVoteViolations{0u};
+    std::atomic<uint32_t> waiterTeardownViolations{0u};
+    std::atomic<uint32_t> recoveryRounds{0u};
+
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 4; ++i) {
+        workers.emplace_back([&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                WaiterScope ws(&g, &apiUp, []() {});
+                if (!ws.entered) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                if (inTeardown.load(std::memory_order_acquire)) {
+                    waiterTeardownViolations.fetch_add(1u, std::memory_order_relaxed);
+                }
+                while (__atomic_load_n(&apiUp, __ATOMIC_ACQUIRE) && !stop.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+            }
+        });
+    }
+    for (int i = 0; i < 2; ++i) {
+        workers.emplace_back([&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                const uint32_t snap = g.snapshotHfiGen();
+                if (!__atomic_load_n(&apiUp, __ATOMIC_ACQUIRE)) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                std::lock_guard<std::mutex> lk(hfiMutex);
+                if (!g.canVoteHfi(&apiUp, true, snap)) continue;
+                if (inTeardown.load(std::memory_order_acquire)) {
+                    staleVoteViolations.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+
+    for (int r = 0; r < 64; ++r) {
+        (void)g.beginRecovery(&apiUp);
+        {
+            std::lock_guard<std::mutex> lk(hfiMutex);
+            while (g.waiters() != 0u) {
+                std::this_thread::yield();
+            }
+            inTeardown.store(true, std::memory_order_release);
+            assert(g.waiters() == 0u);
+            std::this_thread::yield();
+            assert(g.waiters() == 0u);
+            inTeardown.store(false, std::memory_order_release);
+            __atomic_store_n(&apiUp, true, __ATOMIC_RELEASE);
+            g.endRecovery(true);
+        }
+        recoveryRounds.fetch_add(1u, std::memory_order_relaxed);
+        std::this_thread::yield();
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto &t : workers) t.join();
+
+    assert(recoveryRounds.load() == 64u);
+    assert(staleVoteViolations.load() == 0u);
+    assert(waiterTeardownViolations.load() == 0u);
+    assert(g.waiters() == 0u);
+
+    // 7. Space-destroy deferral guard: prevent SMMU page-table UAF if CB0 switch did not retire.
+    assert(!shouldDeferSpaceFree(false, false));
+    assert(!shouldDeferSpaceFree(false, true));
+    assert(!shouldDeferSpaceFree(true, true));
+    assert(shouldDeferSpaceFree(true, false));
+
+    // 8. Hang submission trace ring: chronological unretired extraction across capacity & 32-bit fence wrap.
+    SubmitTraceRing ring = {};
+    SubmitTraceEntry out[8] = {};
+    assert(ring.collectUnretired(0u, out, 8u) == 0u);
+
+    for (uint32_t i = 0; i < 20u; ++i) {
+        const uint32_t f = 0xfffffff8u + i; // crosses 0xffffffff -> 0x00000000 wraparound!
+        const SubmitTraceEntry e = {
+            f, i % 4u, 2u + (i % 4u), 1u + (i % 3u),
+            0x100000000ULL + i * 0x1000ULL, 64u + i,
+            static_cast<uint16_t>(i * 10u), static_cast<uint16_t>(i * 10u + 8u),
+            static_cast<uint8_t>(i & 1u), 1u, 0u
+        };
+        ring.record(e);
+    }
+    // Last 16 recorded fences are 0xfffffffc..0x0000000b; retired = 0x00000008 -> expect 9, 10, 11 in order.
+    const size_t n = ring.collectUnretired(0x00000008u, out, 8u);
+    assert(n == 3u);
+    assert(out[0].fence == 0x00000009u && out[0].firstIb == 0x100011000ULL);
+    assert(out[1].fence == 0x0000000au && out[1].firstIb == 0x100012000ULL);
+    assert(out[2].fence == 0x0000000bu && out[2].firstIb == 0x100013000ULL);
+    // Respect maxOut cap and clear().
+    assert(ring.collectUnretired(0x00000008u, out, 2u) == 2u);
+    ring.clear();
+    assert(ring.collectUnretired(0x00000008u, out, 8u) == 0u);
+}
+
 int main() {
     testSpeedBinAndOppTables();
     testBusTableAndAcdPacking();
@@ -298,6 +493,7 @@ int main() {
     testAbiParityAndRegs();
     testGlSurfaceWireAndLayout();
     testMemoryRequest();
-    std::puts("PASS: baldur-gpu-sm8850 (QFPROM bins 16/18/19 OPPs, 20.8GB/s bus, ACD, TSENS5, DCVS/BW-DCVS, FNC1 ABI v2, GL surface 0x20)");
+    testHangRecoveryGuard();
+    std::puts("PASS: baldur-gpu-sm8850 (QFPROM bins 16/18/19 OPPs, 20.8GB/s bus, ACD, TSENS5, DCVS/BW-DCVS, FNC1 ABI v2, GL surface 0x20, hang recovery guard)");
     return 0;
 }
