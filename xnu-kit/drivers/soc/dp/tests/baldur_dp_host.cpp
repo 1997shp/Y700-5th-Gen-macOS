@@ -446,6 +446,10 @@ struct MockBaldurHal {
     mdss[off] = v;
     if (off == kDma0Rec0 + kRecSrc0Addr) mdss[kDma0Rec0 + kRecCurrentSrc0Addr] = v;
     if (off == kDma1Rec0 + kRecSrc0Addr) mdss[kDma1Rec0 + kRecCurrentSrc0Addr] = v;
+    if (off == kIntf0 + kIntfTimingEn) {
+      if (v & 1u) mdss[kIntf0 + kIntfStatus] |= 1u;
+      else mdss[kIntf0 + kIntfStatus] &= ~1u;
+    }
   }
 
   uint32_t rdVbif(uint32_t off)
@@ -468,9 +472,25 @@ struct MockBaldurHal {
     }
     ++mmioWrites;
     vbif[off] = v;
+    if (off == kVbifXinHaltRequest) vbif[kVbifXinHaltAck] = v;
   }
 
+  std::unordered_map<uint64_t, uint64_t> ptes;
   bool hasSmmu() const { return smmuEnabled; }
+  bool readSmmu(uint32_t off, uint32_t &word)
+  {
+    if (!smmuEnabled || off + 4u > kAppsSmmuBytes) return false;
+    word = smmu[off];
+    return true;
+  }
+  bool readSmmuPte(uint64_t phys, uint64_t &desc) const
+  {
+    auto it = ptes.find(phys);
+    if (it == ptes.end()) return false;
+    desc = it->second;
+    return true;
+  }
+  bool displayAccessible() const { return isMdssClocked(); }
   uint32_t rdSmmu(uint32_t off)
   {
     CHECK(smmuEnabled && off + 4u <= kAppsSmmuBytes);
@@ -517,9 +537,14 @@ struct MockBaldurHal {
   void delayUs(unsigned us)
   {
     delays.push_back(us);
-    // Simulate 60 Hz INTF0 frame advancement during 50 ms health probe (~3 frames).
+    // Simulate 60 Hz INTF0 frame advancement & CTL1 latch.
+    if (us == 1000u) {
+      if (mdss[kIntf0 + kIntfTimingEn] & 1u) mdss[kIntf0 + kIntfFrameCount] += 1u;
+      mdss[kCtl1 + kCtlFlush] = 0u;
+    }
     if (us == 50000u && mdss[kIntf0 + kIntfTimingEn] == 1u) {
       mdss[kIntf0 + kIntfFrameCount] += 3u;
+      mdss[kCtl1 + kCtlFlush] = 0u;
       mdss[kMdpTopIntrStatus] |= kMdpTopIntrIntf0Vsync;
       if (simulatePartialSplashSmmuFault && (smmu[0x83000u + kSmmuCbSctlr] & kSmmuSctlrM) &&
           mdss[kDma0Rec0 + kRecCurrentSrc0Addr] >= 0xfde20000u) {
@@ -1186,26 +1211,43 @@ void testXiaomiMiMonitorEdidRegression()
     CHECK(hal.mdss[kMerge3d1 + kMerge3dMode] == kMerge3dModeHRowInt);
     CHECK(hal.mdss[kMdpTopDpPhyIntfSel] == kMdpDpPhyIntfSelDp0);
 
-    // 2b. Verify BaldurDpDisplayContract v1 info extraction + live flicker-free scanout handoff to 0xfde20000
-    //     + live mode switch 3440x1440 (dual-LM) -> 1920x1080 (single-LM) -> 3440x1440 without dropping PHY!
-    BaldurDpDisplayInfo infoOut{};
+    // 2b. Verify BaldurDpDisplayContract v2 registration, info extraction, live flicker-free scanout handoff
+    //     to 0xfde20000, and live mode switch 3440x1440 (dual-LM) -> 1920x1080 (single-LM) -> 3440x1440 without dropping PHY!
+    auto dummyCb = +[](void *, uint32_t, uint32_t) {};
+    baldurdp::Registration reg{sizeof(baldurdp::Registration), baldurdp::kContractVersion, 0u,
+                               baldurdp::kSplashWindow, 0xfde20000ull, 0x014e0000ull,
+                               0xfc800000ull, 0x01620000ull, dummyCb, &eng, 0u, 0u};
+    CHECK(eng.registerDisplay(reg, sizeof(reg), 1u, 1u) && reg.ownerId == 1u);
+
+    baldurdp::BaldurDpDisplayInfo infoOut{};
     infoOut.size = sizeof(infoOut);
-    infoOut.version = kBaldurDpDisplayContractVersion;
-    CHECK(eng.populateDisplayInfo(infoOut));
+    infoOut.version = baldurdp::kContractVersion;
+    CHECK(eng.populateDisplayInfo(infoOut, sizeof(infoOut), reg.ownerId));
     CHECK(infoOut.connected == 1u && infoOut.generation == 1u && infoOut.activeModeIdx == 0u && infoOut.modeCount == 6u);
     CHECK(infoOut.widthMm == 810u && infoOut.heightMm == 350u);
     CHECK(infoOut.mfgId == 0x61a9u && infoOut.productId == 0x2001u && infoOut.mfgWeek == 0x2eu && infoOut.mfgYear == 0x21u);
     CHECK(std::strcmp(infoOut.mfgCode, "XMI") == 0 && std::strcmp(infoOut.productName, "Mi monitor") == 0);
     CHECK(infoOut.modes[0].hActive == 3440u && infoOut.modes[0].vActive == 1440u && infoOut.modes[0].pixelHz == 320770000u);
 
-    // Flicker-free handoff to dedicated landscape external framebuffer at 0xfde20000 (3440x1440x4 = 18.9 MiB).
-    const unsigned pushIdleBefore = hal.pushIdleCount;
+    PortQueue events{};
+    auto runModeTx = [&](uint32_t modeIdx, uint32_t fmt) {
+      baldurdp::BaldurDpModeRequest req{sizeof(req), baldurdp::kContractVersion, reg.ownerId,
+                                        eng.generation(), 0u, modeIdx, fmt};
+      baldurdp::Transaction ticket{};
+      for (uint32_t op : {baldurdp::kPrepare, baldurdp::kQuiesce, baldurdp::kApply,
+                          baldurdp::kPublish, baldurdp::kCommit}) {
+        req.operation = op;
+        if (!eng.applyModeRequest(req, sizeof(req), ticket, sizeof(ticket), events)) return false;
+      }
+      return true;
+    };
+
+    // Handoff to dedicated landscape external framebuffer at 0xfde20000 (3440x1440x4 = 18.9 MiB).
+    // Geometry changes from centered 1904px splash to full 3440px scanout: v2 quiesces stream cleanly
+    // without touching or retraining the QMP PHY!
     const unsigned qmpWritesBefore = hal.qmpWrites;
-    BaldurDpModeRequest handoffReq{sizeof(BaldurDpModeRequest), kBaldurDpDisplayContractVersion,
-                                   kBaldurDpKeepActiveMode, 0xfde20000u, 3440u, 1440u, 3440u * 4u};
-    bool notReady = false;
-    CHECK(eng.applyModeRequest(handoffReq, notReady) && !notReady);
-    CHECK(hal.pushIdleCount == pushIdleBefore && hal.qmpWrites == qmpWritesBefore); // ZERO link/PHY disruption!
+    CHECK(runModeTx(0u, baldurdp::kRgb8));
+    CHECK(hal.qmpWrites == qmpWritesBefore); // ZERO QMP PHY disruption!
     CHECK(hal.mdss[kDma0Rec0 + kRecSrc0Addr] == 0xfde20000u && hal.mdss[kDma0Rec0 + kRecYStride0] == 13760u);
     CHECK(hal.mdss[kDma0Rec0 + kRecSrcSize] == ((1440u << 16) | 1720u) && hal.mdss[kDma0Rec0 + kRecOutXy] == 0u);
     CHECK(hal.mdss[kDma1Rec0 + kRecSrc0Addr] == 0xfde20000u && hal.mdss[kDma1Rec0 + kRecYStride0] == 13760u);
@@ -1218,7 +1260,7 @@ void testXiaomiMiMonitorEdidRegression()
     CHECK(eng.lastActiveStream().intf0FrameDelta == 3u && !eng.lastActiveStream().intf0Underrun);
 
     // Live mode switch to 1920x1080@50 (single-LM) without dropping QMP PHY link training!
-    uint32_t idx1080 = kBaldurDpKeepActiveMode;
+    uint32_t idx1080 = baldurdp::kKeepActiveMode;
     for (uint32_t i = 0; i < infoOut.modeCount; ++i) {
       if (infoOut.modes[i].hActive == 1920u && infoOut.modes[i].vActive == 1080u) {
         idx1080 = i;
@@ -1226,9 +1268,7 @@ void testXiaomiMiMonitorEdidRegression()
       }
     }
     CHECK(idx1080 < infoOut.modeCount && idx1080 != 0u);
-    BaldurDpModeRequest switch1080{sizeof(BaldurDpModeRequest), kBaldurDpDisplayContractVersion,
-                                   idx1080, 0xfde20000u, 0u, 0u, 0u};
-    CHECK(eng.applyModeRequest(switch1080, notReady) && !notReady);
+    CHECK(runModeTx(idx1080, baldurdp::kRgb8));
     CHECK(hal.qmpWrites == qmpWritesBefore); // QMP PHY never retrained!
     CHECK(eng.dpuActive() && !eng.dualLmActive() && eng.wideBusActive());
     CHECK(eng.activeModeIndex() == idx1080 && eng.activeMode().horizontal.active == 1920u);
@@ -1241,19 +1281,17 @@ void testXiaomiMiMonitorEdidRegression()
     CHECK(eng.activeModeIndex() == idx1080 && eng.generation() == 1u);
 
     // Switch back to 3440x1440@60 (modeIndex=0) -> dual-LM cleanly re-enabled.
-    BaldurDpModeRequest switch3440{sizeof(BaldurDpModeRequest), kBaldurDpDisplayContractVersion,
-                                   0u, 0xfde20000u, 0u, 0u, 0u};
-    CHECK(eng.applyModeRequest(switch3440, notReady) && !notReady);
+    CHECK(runModeTx(0u, baldurdp::kRgb8));
     CHECK(eng.dpuActive() && eng.dualLmActive() && eng.activeModeIndex() == 0u);
     CHECK(hal.mdss[kDma1Rec0 + kRecOutXy] == 1720u && hal.mdss[kDma0Rec0 + kRecYStride0] == 13760u);
 
     // Unplug restores FSA4480 to USB-only, bumps generation, cleans up dual-LM + MERGE_3D_1, and preserves lastActiveStream()!
     CHECK(eng.handlePortEvent(makeBaldurPortEvent(1, kMuxNone, 0, false)) == EngineStatus::Idle);
     CHECK(eng.generation() == 2u && !eng.dpuActive() && !eng.dualLmActive() && hal.fsaRegs[kFsaRegSwitchEnable] == 0x98u);
-    CHECK(eng.populateDisplayInfo(infoOut) && infoOut.connected == 0u && infoOut.generation == 2u);
-    // Disconnected mode switch must return notReady=true; KeepActiveMode still persists scanout config.
-    CHECK(!eng.applyModeRequest(switch3440, notReady) && notReady);
-    CHECK(eng.applyModeRequest(handoffReq, notReady) && !notReady);
+    CHECK(eng.populateDisplayInfo(infoOut, sizeof(infoOut), reg.ownerId) &&
+          infoOut.connected == 0u && infoOut.generation == 2u);
+    // Disconnected mode switch must fail cleanly at Prepare.
+    CHECK(!runModeTx(0u, baldurdp::kRgb8));
     CHECK(eng.lastActiveStream().valid && eng.lastActiveStream().dualLm && eng.lastActiveStream().wideBus);
     CHECK(eng.lastActiveStream().mainlinkReady && eng.lastActiveStream().modeW == 3440u &&
           eng.lastActiveStream().modeH == 1440u && eng.lastActiveStream().tuReg == 58u &&
@@ -1310,7 +1348,16 @@ void testXiaomiMiMonitorEdidRegression()
     hal.sinkEdid.assign(kXiaomiEdid, kXiaomiEdid + sizeof(kXiaomiEdid));
     hal.sinkMaxTrainRateKhz = kDpHbr2Khz;
     hal.sinkMaxTrainLanes = 2;
+    hal.smmu[0x028u] = (1u << 12) | (5u << 4) | 5u; // GR0 IDR2: 4K granule, 48-bit IA/OA
     hal.smmu[0x83000u + kSmmuCbSctlr] = 0x000000e1u; // Stage-1 enabled + CFCFG stall
+    hal.smmu[0x83000u + kSmmuCbTcr] = 0x00800019u;   // EPD1=1, T0SZ=25 (39-bit VA, L1 start)
+    hal.smmu[0x83000u + 0x010u] = (7u << 15) | 5u;   // CB TCR2: SEP=7, 48-bit PA
+    hal.smmu[0x83000u + kSmmuCbTtbr0Lo] = 0x80000000u;
+    // Populate AArch64 Stage-1 identity map covering ONLY 32 MiB splash [0xfc800000, 0xfe800000).
+    hal.ptes[0x80000000ull + 8ull * 3ull] = 0x80001003ull; // L1[3] -> L2 table at 0x80001000
+    for (uint64_t a = 0xfc800000ull; a < 0xfe800000ull; a += (2ull << 20)) {
+      hal.ptes[0x80001000ull + 8ull * ((a >> 21) & 0x1ffull)] = a | (1ull << 10) | (1ull << 6) | 1ull;
+    }
     hal.simulatePartialSplashSmmuFault = true;
 
     BaldurDpEngine<MockBaldurHal> eng(hal);
@@ -1324,17 +1371,19 @@ void testXiaomiMiMonitorEdidRegression()
     // 0xfc800000 fits inside first 32 MiB -> no fault, ZERO SMMU writes!
     CHECK(hal.smmuWrites == 0u && !eng.lastActiveStream().smmuRecovered && !eng.lastActiveStream().intf0Underrun);
 
-    // Hand off to 0xfde20000 (3440x1440x4 -> crosses 0xfe800000 at row 752) -> triggers fault + auto-recovery!
-    BaldurDpModeRequest handoffReq{sizeof(BaldurDpModeRequest), kBaldurDpDisplayContractVersion,
-                                   kBaldurDpKeepActiveMode, 0xfde20000u, 3440u, 1440u, 3440u * 4u};
-    bool notReady = false;
-    CHECK(eng.applyModeRequest(handoffReq, notReady) && !notReady);
-    CHECK(hal.smmuWrites == 5u); // SCTLR, RESUME, FSR, TLBIALL, TLBSYNC on CB3 only!
-    CHECK((hal.smmu[0x83000u + kSmmuCbSctlr] & (kSmmuSctlrM | kSmmuSctlrCfcfg)) == 0u);
-    CHECK((hal.smmu[0x83000u + kSmmuCbFsr] & kSmmuFsrFaults) == 0u);
-    CHECK(eng.lastActiveStream().smmuRecovered);
-    CHECK(!eng.lastActiveStream().intf0Underrun && eng.lastActiveStream().intf0FrameDelta == 3u);
-    CHECK(eng.lastActiveStream().smmu.sctlr == 0x60u && eng.lastActiveStream().smmu.fsr == 0u);
+    // Hand off to 0xfde20000 under v2 contract: unmapped Stage-1 page table (no PTEs) MUST be refused cleanly
+    // BEFORE touching SMMU or DPU registers (strict proveDpMapping safety invariant)!
+    auto dummyCb = +[](void *, uint32_t, uint32_t) {};
+    baldurdp::Registration reg{sizeof(baldurdp::Registration), baldurdp::kContractVersion, 0u,
+                               baldurdp::kSplashWindow, 0xfde20000ull, 0x014e0000ull,
+                               0xfc800000ull, 0x01620000ull, dummyCb, &eng, 0u, 0u};
+    CHECK(eng.registerDisplay(reg, sizeof(reg), 1u, 1u));
+    PortQueue events{};
+    baldurdp::BaldurDpModeRequest handoffReq{sizeof(handoffReq), baldurdp::kContractVersion, reg.ownerId,
+                                             eng.generation(), baldurdp::kPrepare, 0u, baldurdp::kRgb8};
+    baldurdp::Transaction ticket{};
+    CHECK(!eng.applyModeRequest(handoffReq, sizeof(handoffReq), ticket, sizeof(ticket), events));
+    CHECK(hal.smmuWrites == 0u);
   }
 
   // 5. Boot #8 unplug -> replug regression:
@@ -1499,6 +1548,99 @@ void testHighRefreshSingleWidthDualLm()
   }
 }
 
+void testRgb10EndToEndAndFallback()
+{
+  // Build a 10-bpc EDID (byte 20 = 0xb5: digital DP, 10 bpc) with 3840x2160@60 (kUhd60, 594 MHz).
+  std::vector<uint8_t> edid10 = makeEdid(kUhd60);
+  edid10[20] = 0xb5u; // digital DP, 10 bpc
+  unsigned sum = 0;
+  for (size_t i = 0; i < 127; ++i) sum += edid10[i];
+  edid10[127] = uint8_t(0u - sum);
+
+  auto dummyCb = +[](void *, uint32_t, uint32_t) {};
+
+  // Case A: 4-lane HBR3 + reserved 32 MiB window + setRgb10(true) -> full 10-bit RGB commit + switch back to 8-bit.
+  {
+    MockBaldurHal hal;
+    hal.sinkEdid = edid10;
+    hal.dpcdBase = {0x14, 0x1e, 0xc4, 0x81, 0x00, 0x00, 0x01, 0x01}; // DP 1.4, HBR3 x4, non-branch sink
+    hal.sinkMaxTrainRateKhz = kDpHbr3Khz;
+    hal.sinkMaxTrainLanes = 4;
+
+    BaldurDpEngine<MockBaldurHal> eng(hal);
+    eng.setLevel(EngineLevel::DpuScanout);
+    eng.setTpg(false);
+    eng.setRgb10(true);
+    baldurdp::Registration reg{sizeof(baldurdp::Registration), baldurdp::kContractVersion, 0u,
+                               baldurdp::kReservedWindow, baldurdp::kReservedBase, baldurdp::kReservedBytes,
+                               0xfc800000ull, 0x01620000ull, dummyCb, &eng, 0u, 0u};
+    CHECK(eng.registerDisplay(reg, sizeof(reg), 1u, 1u));
+    eng.survey();
+
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(0, kMuxDp4, 3, true)) == EngineStatus::Pending);
+    baldurdp::BaldurDpDisplayInfo info{};
+    info.size = sizeof(info);
+    info.version = baldurdp::kContractVersion;
+    CHECK(eng.populateDisplayInfo(info, sizeof(info), reg.ownerId));
+    CHECK(info.modeCount >= 1u);
+    CHECK((info.modes[0].formatMask & 3u) == 3u);
+    CHECK(info.modes[0].preferredFormat == baldurdp::kRgb10);
+
+    PortQueue events{};
+    auto runTx = [&](uint32_t fmt) {
+      baldurdp::BaldurDpModeRequest req{sizeof(req), baldurdp::kContractVersion, reg.ownerId,
+                                        eng.generation(), 0u, 0u, fmt};
+      baldurdp::Transaction ticket{};
+      for (uint32_t op : {baldurdp::kPrepare, baldurdp::kQuiesce, baldurdp::kApply,
+                          baldurdp::kPublish, baldurdp::kCommit}) {
+        req.operation = op;
+        if (!eng.applyModeRequest(req, sizeof(req), ticket, sizeof(ticket), events)) return false;
+      }
+      return true;
+    };
+
+    // Commit RGB10 (30 bpp): verify BPC=2 (10bpc), INTF0 panel format=RGB101010, DMA0 src format=RGB101010.
+    CHECK(runTx(baldurdp::kRgb10));
+    CHECK(eng.dpuActive() && eng.activeFormat() == baldurdp::kRgb10);
+    const auto rgb10Info = dpPixelFormatInfo(DpPixelFormat::Rgb10);
+    CHECK(((hal.dpLink[kLinkConfigCtrl] >> kCfgBpcShift) & 0x3u) == rgb10Info.cfgBpc);
+    CHECK(hal.mdss[kIntf0 + kIntfPanelFormat] == rgb10Info.panelFormat);
+    CHECK(hal.mdss[kDma0Rec0 + kRecSrcFormat] == rgb10Info.srcFormat);
+
+    // Live switch down to RGB8 (24 bpp) on the same trained link.
+    CHECK(runTx(baldurdp::kRgb8));
+    CHECK(eng.dpuActive() && eng.activeFormat() == baldurdp::kRgb8);
+    const auto rgb8Info = dpPixelFormatInfo(DpPixelFormat::Rgb8);
+    CHECK(((hal.dpLink[kLinkConfigCtrl] >> kCfgBpcShift) & 0x3u) == rgb8Info.cfgBpc);
+    CHECK(hal.mdss[kIntf0 + kIntfPanelFormat] == rgb8Info.panelFormat);
+  }
+
+  // Case B: setRgb10(false) (default boot) -> RGB10 is not offered even on 10-bpc sink & 4-lane HBR3.
+  {
+    MockBaldurHal hal;
+    hal.sinkEdid = edid10;
+    hal.dpcdBase = {0x14, 0x1e, 0xc4, 0x81, 0x00, 0x00, 0x01, 0x01};
+    hal.sinkMaxTrainRateKhz = kDpHbr3Khz;
+    hal.sinkMaxTrainLanes = 4;
+
+    BaldurDpEngine<MockBaldurHal> eng(hal);
+    eng.setLevel(EngineLevel::DpuScanout);
+    eng.setRgb10(false);
+    baldurdp::Registration reg{sizeof(baldurdp::Registration), baldurdp::kContractVersion, 0u,
+                               baldurdp::kReservedWindow, baldurdp::kReservedBase, baldurdp::kReservedBytes,
+                               0xfc800000ull, 0x01620000ull, dummyCb, &eng, 0u, 0u};
+    CHECK(eng.registerDisplay(reg, sizeof(reg), 1u, 1u));
+    eng.survey();
+
+    CHECK(eng.handlePortEvent(makeBaldurPortEvent(0, kMuxDp4, 3, true)) == EngineStatus::Pending);
+    baldurdp::BaldurDpDisplayInfo info{};
+    info.size = sizeof(info);
+    info.version = baldurdp::kContractVersion;
+    CHECK(eng.populateDisplayInfo(info, sizeof(info), reg.ownerId));
+    CHECK(info.modes[0].formatMask == 1u && info.modes[0].preferredFormat == baldurdp::kRgb8);
+  }
+}
+
 }  // namespace
 }  // namespace sm8750dp::baldur
 
@@ -1515,6 +1657,7 @@ int main()
   testLevel4Dpu13ScanoutAndPanelIsolation();
   testXiaomiMiMonitorEdidRegression();
   testHighRefreshSingleWidthDualLm();
+  testRgb10EndToEndAndFallback();
   std::puts("Sm8850 (baldur) DP host tests: passed");
   return 0;
 }

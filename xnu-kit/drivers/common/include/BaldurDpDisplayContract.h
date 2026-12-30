@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NativeGopDisplay <-> Sm8750Dp callPlatformFunction contract (v1).
-// Header-only POD ABI with zero kext link dependency; byte-identical to
-// drivers/soc/dp/BaldurDpDisplayContract.h (verified via size and offset static_asserts).
+// NativeGopDisplay <-> Sm8750Dp. In-kernel callPlatformFunction ABI on arm64.
+// RegisterDisplay and GetDisplayInfo take a struct pointer and actual byte length
+// in p1/p2. GetDisplayInfo also requires the registered owner ID in p3.
+// Its optional p4 points to the preferred raw table index (uint32_t).
+// SetMode takes a request/length in p1/p2 and a transaction/length in p3/p4.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -13,13 +15,36 @@ constexpr const char *kFnRegisterDisplay = "BaldurDpRegisterDisplay";
 constexpr const char *kFnGetDisplayInfo = "BaldurDpGetDisplayInfo";
 constexpr const char *kFnSetMode = "BaldurDpSetMode";
 
-constexpr uint32_t kContractVersion = 1u;
+constexpr uint32_t kContractVersion = 2u;
 constexpr uint32_t kMaxModes = 16u;
 constexpr uint32_t kKeepActiveMode = 0xffffffffu;
 
 // Invoked from Sm8750Dp's serialized worker thread (outside workLock, never from PMIC-GLINK IRQ)
-// whenever external DPU streaming enters or exits. Consumers must only signal their own work loop.
-using HotplugCallback = void (*)(void *context, uint32_t generation, uint32_t connected);
+// when the display state or trained table changes. Consumers must only signal their own work loop.
+using HotplugCallback = void (*)(void *context, uint32_t generation, uint32_t state);
+
+enum : uint8_t { kRgb8 = 0, kRgb10 = 1, kInvalidFormat = 0xff };
+enum : uint8_t { kDisconnected, kPending, kActive, kStopped };
+enum : uint32_t { kReservedWindow = 1, kSplashWindow, kDynamicWindow };
+enum : uint32_t { kMayRelease = 1, kMayPreserveFrame = 2 };
+enum : uint32_t { kPrepare = 1, kQuiesce, kApply, kPublish, kCommit, kAbort, kDiscard };
+
+// Registration returns a fresh ownerId. To unregister, pass that ID with a
+// null callback. A dynamic allocation may be released only with kMayRelease.
+struct Registration {
+    uint32_t size, version, ownerId, kind;
+    uint64_t base, bytes, primaryBase, primaryBytes;
+    HotplugCallback callback;
+    void *context;
+    uint32_t flags, reserved;
+};
+static_assert(sizeof(Registration) == 72 && offsetof(Registration, callback) == 48);
+
+// Zero on Prepare. Pass the returned lease unmodified throughout the transaction.
+struct Transaction {
+    uint32_t serviceId, ownerId, generation, eventSequence, serial, flags;
+};
+static_assert(sizeof(Transaction) == 24);
 
 struct BaldurDpModeDesc {
     uint16_t hTotal;
@@ -34,7 +59,8 @@ struct BaldurDpModeDesc {
     uint16_t vFrontPorch;
     uint8_t hSyncPos;
     uint8_t vSyncPos;
-    uint8_t reserved[2];
+    uint8_t formatMask;      // bit (1 << format) for every feasible wire format
+    uint8_t preferredFormat;
     uint32_t pixelHz;
     uint32_t refresh16_16;
 };
@@ -56,7 +82,8 @@ struct BaldurDpDisplayInfo {
     uint32_t serialNumber;
     uint8_t mfgWeek;
     uint8_t mfgYear;
-    uint8_t reserved0[2];
+    uint8_t state;
+    uint8_t activeFormat;
     char mfgCode[4];
     char productName[32];
     BaldurDpModeDesc modes[kMaxModes];
@@ -72,13 +99,17 @@ static_assert(offsetof(BaldurDpDisplayInfo, modes) == 76, "BaldurDpDisplayInfo m
 struct BaldurDpModeRequest {
     uint32_t size;
     uint32_t version;
+    uint32_t ownerId;
+    uint32_t generation;
+    uint32_t operation;
     uint32_t modeIndex;
-    uint32_t fbIova;
-    uint32_t fbWidth;
-    uint32_t fbHeight;
-    uint32_t fbStride;
+    uint32_t format;
 };
-static_assert(sizeof(BaldurDpModeRequest) == 28, "BaldurDpModeRequest ABI size");
-static_assert(offsetof(BaldurDpModeRequest, fbStride) == 24, "BaldurDpModeRequest fbStride offset");
+static_assert(sizeof(BaldurDpModeRequest) == 28);
+static_assert(offsetof(BaldurDpModeRequest, format) == 24);
+static_assert(offsetof(BaldurDpModeDesc, formatMask) == 22);
+static_assert(offsetof(BaldurDpModeDesc, preferredFormat) == 23);
+static_assert(offsetof(BaldurDpDisplayInfo, state) == 38);
+static_assert(offsetof(BaldurDpDisplayInfo, activeFormat) == 39);
 
 }  // namespace baldurdp

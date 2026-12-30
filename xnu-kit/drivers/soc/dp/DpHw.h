@@ -30,7 +30,7 @@ constexpr uint32_t kAuxHpdCtrl = 0x00, kAuxHpdIntStatus = 0x04, kAuxHpdIntMask =
                    kAuxStatus = 0x44;
 constexpr uint32_t kAuxDataNeverRead = 0x34, kAuxHpdAckNeverRead = 0x08;
 // link (msm dp_reg.h): MAINLINK_CTRL bit 0 enable, bit 1 reset; STATE_CTRL TPS1..4 bits 0..3, bit 7 SEND_VIDEO, bit 8 PUSH_IDLE;
-// CONFIGURATION_CTRL lanes - 1 in 5:4, bpc code in 10:8; lane map 0x38 (2 bits a lane); MAINLINK_READY bit 0 ready for video.
+// CONFIGURATION_CTRL lanes - 1 in 5:4, bpc code in 9:8, ASSR in bit 10; lane map 0x38 (2 bits a lane); MAINLINK_READY bit 0 ready for video.
 constexpr uint32_t kLinkMainlinkCtrl = 0x00, kLinkStateCtrl = 0x04, kLinkConfigCtrl = 0x08, kLinkTotalHorVer = 0x1c,
                    kLinkActiveHorVer = 0x28, kLinkMisc = 0x2c, kLinkLaneMap = 0x38, kLinkMainlinkReady = 0x40, kLinkLevels = 0x44,
                    kLinkTu = 0x4c;
@@ -211,10 +211,12 @@ constexpr uint32_t kMdpTopIntrStatus = kMdpOff + 0x014, kMdpTopIntrClear = kMdpO
 constexpr uint32_t kMdpTopIntrIntf0Underrun = 1u << 24, kMdpTopIntrIntf0Vsync = 1u << 25;
 constexpr uint32_t kMdpTopDpPhyIntfSel = kMdpOff + 0x460;
 // MDP_DP_PHY_INTF_SEL: INTF0 = DPU_DP_PHY_0 (1 << 0) | PHY0 = INTF0 + 1 (1 << 6) (dpu_hw_top.c / dpu_hwio.h).
+constexpr uint32_t kDp0RouteMask = 3u | (7u << 6);
 constexpr uint32_t kMdpDpPhyIntfSelDp0 = (1u << 0) | (1u << 6);
 constexpr uint32_t kCtl0 = kMdpOff + 0x1f000, kCtl1 = kMdpOff + 0x20000, kCtlStride = 0x1000;
 constexpr uint32_t kCtlTop = 0x014, kCtlFlush = 0x018, kCtlStart = 0x01c, kCtlMerge3dActive = 0x0e4,
-                   kCtlWbActive = 0x0ec, kCtlDscActive = 0x0f0, kCtlIntfActive = 0x0f4, kCtlCdmActive = 0x0f8,
+                   kCtlDscActive = 0x0e8, kCtlWbActive = 0x0ec, kCtlCwbActive = 0x0f0,
+                   kCtlIntfActive = 0x0f4, kCtlCdmActive = 0x0f8,
                    kCtlFetchActive = 0x0fc, kCtlMerge3dFlush = 0x100,
                    kCtlIntfFlush = 0x110, kCtlPeriphFlush = 0x128, kCtlPipeActive = 0x12c,
                    kCtlLayerActive = 0x130, kCtlIntfMaster = 0x134;
@@ -295,6 +297,8 @@ constexpr uint64_t kVbif = 0x09b16000ULL;
 constexpr uint32_t kVbifBytes = 0x2008;
 constexpr uint32_t kVbifInRdLimConf0 = 0x0b0, kVbifOutAxiAmemtypeConf0 = 0x160,
                    kVbifQosRpRemapBase = 0x550, kVbifQosLvlRemapBase = 0x590;
+// Linux dpu_hw_vbif.c:32–33,130–156. Separate request and acknowledgement bitmaps.
+constexpr uint32_t kVbifXinHaltRequest = 0x200, kVbifXinHaltAck = 0x204;
 constexpr uint32_t kVbifDefaultOtRdLimit = 0x28u, kVbifMemtypeNc = 3u;
 constexpr uint32_t kDma0XinId = 1u, kDma1XinId = 5u;
 

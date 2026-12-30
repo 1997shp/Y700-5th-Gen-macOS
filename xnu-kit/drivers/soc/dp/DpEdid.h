@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "DpPort.h"
+#include "DpStreamFormat.h"
 
 namespace sm8750dp {
 
@@ -16,6 +17,7 @@ constexpr uint32_t kDpHbr3Khz = 810000, kSm8750DpMaxRateKhz = kRateMaxMbps * 100
 struct DpLink {
   uint32_t rateKhz = 0;  // link symbol clock, one symbol per ten wire bits per lane
   unsigned lanes = 0;
+  constexpr bool operator==(const DpLink &) const = default;
 };
 
 constexpr bool validDpLaneCount(unsigned lanes) { return lanes == 1 || lanes == 2 || lanes == 4; }
@@ -45,24 +47,25 @@ constexpr bool validDpTiming(const DpTiming &timing)
          uint32_t(timing.vSyncOffset) + timing.vSyncWidth <= timing.vBlank;
 }
 
-constexpr unsigned kDpRgb8BitsPerPixel = 24;
+constexpr unsigned kDpRgb8BitsPerPixel = dpPixelFormatInfo(DpPixelFormat::Rgb8).bpp;
+constexpr unsigned kDpRgb10BitsPerPixel = dpPixelFormatInfo(DpPixelFormat::Rgb10).bpp;
 constexpr unsigned kDpTuSize = 64, kDpTuMaxValidSymbols = kDpTuSize - 2; // reserve FS and FE
 constexpr uint32_t kDpNvid = 0x8000;
 
-constexpr bool edidModeFits(const DpTiming &timing, DpLink link)
+constexpr bool edidModeFits(const DpTiming &timing, DpLink link, unsigned bpp = kDpRgb8BitsPerPixel)
 {
-  return validDpTiming(timing) && validDpLink(link) &&
-         modeFits(timing.pixelKhz, kDpRgb8BitsPerPixel, link.lanes, link.rateKhz / 100);
+  return bpp && validDpTiming(timing) && validDpLink(link) &&
+         modeFits(timing.pixelKhz, bpp, link.lanes, link.rateKhz / 100);
 }
 
 constexpr uint32_t dpLinkPayloadKbps(DpLink link) { return link.rateKhz * link.lanes * 8; }
 
-constexpr bool dpStreamFits(const DpTiming &timing, DpLink link)
+constexpr bool dpStreamFits(const DpTiming &timing, DpLink link, unsigned bpp = kDpRgb8BitsPerPixel)
 {
-  return edidModeFits(timing, link) && !timing.interlaced && timing.separateSync &&
+  return edidModeFits(timing, link, bpp) && !timing.interlaced && timing.separateSync &&
          timing.hSyncWidth <= 0x7fff && timing.vSyncWidth <= 0x7fff &&
          uint64_t(timing.pixelKhz) * kDpNvid + link.rateKhz / 2 >= link.rateKhz &&
-         uint64_t(timing.pixelKhz) * kDpRgb8BitsPerPixel * kDpTuSize <=
+         uint64_t(timing.pixelKhz) * bpp * kDpTuSize <=
              uint64_t(dpLinkPayloadKbps(link)) * kDpTuMaxValidSymbols;
 }
 
@@ -88,6 +91,8 @@ struct EdidInfo {
   uint16_t productCode = 0;
   uint16_t widthMm = 0, heightMm = 0;  // both zero when the base block gives only an aspect ratio or no size
   uint8_t extensionCount = 0;
+  uint8_t bpc = 0;
+  bool displayIdVetoRgb10 = false;
   size_t modeCount = 0;
   EdidMode modes[kMaxModes]{};  // modes[0] is the required base preferred timing
   uint32_t vicBits[8]{};        // includes advertised SVDs outside the model's timing table
@@ -95,6 +100,7 @@ struct EdidInfo {
   uint8_t hdmiVicBits = 0;     // HDMI VICs 1–4 from the HDMI VSDB
   EdidTile tile{};
 
+  constexpr bool supportsRgb10() const { return bpc >= 10 && !displayIdVetoRgb10; }
   constexpr bool hasVic(uint8_t vic) const { return (vicBits[vic / 32] >> (vic % 32)) & 1; }
   constexpr bool nativeVic(uint8_t vic) const
   {
@@ -294,6 +300,15 @@ inline EdidStatus parseDisplayIdTile(EdidTile &tile, const uint8_t *payload, siz
   return EdidStatus::Ok;
 }
 
+inline bool displayIdInterfaceSupportsRgb10(unsigned version, unsigned revision, const uint8_t *payload, size_t length)
+{
+  // DisplayID 1.x Interface Data block and 2.x Interface Features block.
+  // edid-decode parse-displayid-block.cpp:743,1302: RGB mask bit 2 reports 10 bpc.
+  if (revision != 0) return false;
+  if (version == 1) return length == 10 && (payload[0] >> 4) == 0xau && (payload[2] & 4u);
+  return length >= 9 && payload[8] <= 7 && payload[8] == length - 9 && (payload[0] & 4u);
+}
+
 inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block)
 {
   const size_t end = 5 + size_t(block[2]); // DisplayID checksum follows the payload
@@ -324,6 +339,10 @@ inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block)
     } else if ((version == 1 && tag == 0x12) || (version == 2 && tag == 0x28)) {
       const EdidStatus status = parseDisplayIdTile(info.tile, block + offset, length);
       if (status != EdidStatus::Ok) return status;
+    } else if (tag == 0x0f || tag == 0x26) {
+      const bool knownInterface = (version == 1 && tag == 0x0f) || (version == 2 && tag == 0x26);
+      if (!knownInterface || !displayIdInterfaceSupportsRgb10(version, revision, block + offset, length))
+        info.displayIdVetoRgb10 = true;
     }
     offset += length;
   }
@@ -357,6 +376,11 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
     parsed.manufacturer[i] = char('A' + letter - 1);
   }
   parsed.productCode = le16(bytes + 10);
+  if (bytes[19] == 4 && (bytes[20] & 0x80)) {
+    // EDID 1.4 digital input depth codes (Linux drm_edid.h).
+    constexpr uint8_t depths[] = {0, 6, 8, 10, 12, 14, 16, 0};
+    parsed.bpc = depths[(bytes[20] >> 4) & 7];
+  }
   if (bytes[21] && bytes[22]) {
     parsed.widthMm = uint16_t(bytes[21] * 10);
     parsed.heightMm = uint16_t(bytes[22] * 10);

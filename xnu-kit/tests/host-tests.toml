@@ -356,7 +356,7 @@ name = "dp-d0"
 paths = ["drivers/soc/dp/"]
 run = '''
 python3 drivers/soc/dp/dp-phy-tables.py header drivers/soc/dp "$OUT/DpQmpTables.h"
-c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp -I"$OUT" drivers/soc/dp/tests/dp_d0_host.cpp -o "$OUT/t"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp -Idrivers/common/include -I"$OUT" drivers/soc/dp/tests/dp_d0_host.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -2281,7 +2281,7 @@ name = "baldur-dp-sm8850"
 paths = ["drivers/soc/dp/"]
 run = '''
 python3 drivers/soc/dp/dp-phy-tables.py header drivers/soc/dp "$OUT/DpQmpTables.h"
-c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp -I"$OUT" drivers/soc/dp/tests/baldur_dp_host.cpp -o "$OUT/t"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp -Idrivers/common/include -I"$OUT" drivers/soc/dp/tests/baldur_dp_host.cpp drivers/common/smmu/Sm8750SmmuLock.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 

@@ -22,7 +22,7 @@ $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
   drivers/soc/display/tests/scaling.cpp -o "$OUT/scaling"
 "$OUT/scaling"
 
-$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/common/include" -I"drivers/soc/display/Sm8750Dpu" \
   drivers/soc/display/tests/scanout-state.cpp -o "$OUT/scanout-state"
 "$OUT/scanout-state"
 
@@ -113,33 +113,33 @@ $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
 "$OUT/cold-path"
 
 if [ -f "drivers/soc/display/tests/scale-policy.cpp" ]; then
-  $CXX_BIN -std=c++20 -O1 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
+  $CXX_BIN -std=c++20 -O1 $FLAGS -I"drivers/common/include" -I"drivers/soc/display/NativeGopDisplay" \
     drivers/soc/display/tests/scale-policy.cpp -o "$OUT/scale-policy"
   "$OUT/scale-policy"
 fi
 
 if [ -f "drivers/soc/display/tests/flip-boot-back.cpp" ]; then
-  $CXX_BIN -std=c++20 -O1 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
+  $CXX_BIN -std=c++20 -O1 $FLAGS -I"drivers/common/include" -I"drivers/soc/display/NativeGopDisplay" \
     drivers/soc/display/tests/flip-boot-back.cpp -o "$OUT/flip-boot-back"
   "$OUT/flip-boot-back"
 fi
 
-$CXX_BIN -std=c++20 -O1 -pthread $FLAGS -Idrivers/soc/display \
+$CXX_BIN -std=c++20 -O1 -pthread $FLAGS -I"drivers/common/include" -Idrivers/soc/display \
   drivers/soc/display/tests/swap-timeline.cpp -o "$OUT/swap-timeline"
 "$OUT/swap-timeline"
 
-$CXX_BIN -std=c++20 -O1 $FLAGS -Idrivers/soc/gpu -I"drivers/soc/display/NativeGopDisplay" \
+$CXX_BIN -std=c++20 -O1 $FLAGS -Idrivers/soc/gpu -I"drivers/common/include" -I"drivers/soc/display/NativeGopDisplay" \
   drivers/soc/display/tests/display-hold.cpp -o "$OUT/display-hold"
 "$OUT/display-hold"
 
-$CXX_BIN -std=c++20 -O2 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
-  "drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp" -o "$OUT/dpu_flip_host"
+$CXX_BIN -std=c++20 -O2 $FLAGS -I"$OUT" -I"drivers/common/include" -I"drivers/soc/display/Sm8750Dpu" \
+  "drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp" "drivers/common/smmu/Sm8750SmmuLock.cpp" -o "$OUT/dpu_flip_host"
 ASAN_OPTIONS=detect_leaks=0 "$OUT/dpu_flip_host"
 
-$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
+$CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/common/include" -I"drivers/soc/display/Sm8750Dpu" \
   "drivers/soc/display/Sm8750Dpu/tests/dpu_refresh_host.cpp" -o "$OUT/dpu_refresh_host"
 "$OUT/dpu_refresh_host"
 
-$CXX_BIN -std=c++20 -O2 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
+$CXX_BIN -std=c++20 -O2 $FLAGS -I"drivers/common/include" -I"drivers/soc/display/NativeGopDisplay" \
   "drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp" -o "$OUT/gop_host"
 "$OUT/gop_host"

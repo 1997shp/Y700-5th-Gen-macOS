@@ -29,16 +29,17 @@
 
 namespace {
 
+using baldurdp::BaldurDpDisplayInfo;
+using baldurdp::BaldurDpModeRequest;
 using sm8750dp::PortEvent;
 using sm8750dp::PortState;
-using sm8750dp::baldur::BaldurDpDisplayCallback;
-using sm8750dp::baldur::BaldurDpDisplayInfo;
 using sm8750dp::baldur::BaldurDpEngine;
-using sm8750dp::baldur::BaldurDpModeRequest;
+using sm8750dp::baldur::DisplaySubscription;
 using sm8750dp::baldur::EngineLevel;
 using sm8750dp::baldur::EngineStatus;
 using sm8750dp::baldur::Fsa4480Snapshot;
 using sm8750dp::baldur::PhyDumpSnapshot;
+using sm8750dp::baldur::PortQueue;
 using sm8750dp::baldur::ScanoutConfig;
 using sm8750dp::baldur::SurveySnapshot;
 using sm8750i2c::BitI2c;
@@ -235,6 +236,41 @@ struct BaldurKernelHal {
   uint32_t rdVbif(uint32_t off) const { return vbif.rd(off); }
   void wrVbif(uint32_t off, uint32_t v) const { vbif.wr(off, v); }
   bool hasSmmu() const { return smmuReady; }
+  bool readSmmu(uint32_t off, uint32_t &word) const
+  {
+    if (!smmuReady || !smmu.va || off + 4u > smmu.size) return false;
+    word = mmioRd32(smmu.va, off);
+    return true;
+  }
+  bool readSmmuPte(uint64_t phys, uint64_t &desc) const
+  {
+    if ((phys & 7u) || phys > UINT64_MAX - 8u) return false;
+    IODeviceMemory *mem = IODeviceMemory::withRange(phys & ~4095ull, 4096u);
+    if (!mem) return false;
+    IOMemoryMap *m = mem->map();
+    mem->release();
+    if (!m) return false;
+    const auto vaAddr = m->getVirtualAddress();
+    if (!vaAddr) {
+      m->release();
+      return false;
+    }
+    const auto *va = reinterpret_cast<const volatile uint8_t *>(vaAddr);
+    const uint32_t off = uint32_t(phys & 4095u);
+    const uint32_t lo = mmioRd32(const_cast<volatile uint8_t *>(va), off);
+    const uint32_t hi = mmioRd32(const_cast<volatile uint8_t *>(va), off + 4u);
+    m->release();
+    desc = uint64_t(lo) | (uint64_t(hi) << 32);
+    return true;
+  }
+  bool displayAccessible() const
+  {
+    using namespace sm8750dp::baldur;
+    ClockGates g{};
+    g.dispMdssGdsc = rdDispCc(kCcMdssGdsc);
+    g.dispAhb = rdDispCc(kCcAhb);
+    return g.canAccessMdss();
+  }
   uint32_t rdSmmu(uint32_t off) const { return smmuReady ? smmu.rd(off) : 0u; }
   void wrSmmu(uint32_t off, uint32_t v) const
   {
@@ -269,13 +305,6 @@ struct BaldurKernelHal {
   void delayUs(unsigned us) { busyDelayUs(us); }
 };
 
-struct RawEventSlot {
-  uint32_t length = 0;
-  uint8_t data[sm8750dp::kNotifyBytes] = {};
-};
-
-constexpr unsigned kEventQueueSlots = 8;
-
 }  // namespace
 
 // Lightweight POD exported through callPlatformFunction("BaldurDpGetState") for display consumers.
@@ -300,6 +329,9 @@ class Sm8750Dp : public IOService {
   bool baldurMode = false;
   uint32_t baldurLevel = 0;
   bool baldurTpg = false;
+  bool baldurRgb10 = false;
+  uint32_t serviceId = 0;
+  uint32_t nextOwnerId = 0;
 
   BaldurKernelHal hal{};
   BaldurDpEngine<BaldurKernelHal> engine{};
@@ -308,17 +340,13 @@ class Sm8750Dp : public IOService {
   IOLock *queueLock = nullptr;
   IOLock *workLock = nullptr;
   thread_call_t workCall = nullptr;
-  RawEventSlot queue[kEventQueueSlots]{};
-  unsigned qHead = 0, qCount = 0;
+  PortQueue portQueue{};
   uint32_t totalEvents = 0, droppedEvents = 0;
   bool initialSurveyPending = false;
 
-  // External display consumer callback (protected by queueLock, ALWAYS invoked outside workLock & queueLock).
-  BaldurDpDisplayCallback displayCb = nullptr;
-  void *displayCtx = nullptr;
+  // External display consumer subscription (protected by queueLock, ALWAYS delivered outside workLock & queueLock).
+  DisplaySubscription subscription{};
   bool displayCatchupPending = false;
-  uint32_t lastNotifiedGen = 0;
-  bool lastNotifiedConnected = false;
 
   // Non-blocking callback invoked by BaldurPower (Sm8750AdspContract.h rule 2: never sleep/MMIO here).
   static void event(void *ctx, const Sm8750PortEvent *raw)
@@ -342,20 +370,15 @@ class Sm8750Dp : public IOService {
     }
 
     if (raw->length > sm8750dp::kNotifyBytes) return;
+    const PortEvent ev = sm8750dp::decodePortEvent(raw->data, raw->length);
+    if (!ev.valid) return;
     IOLockLock(self->queueLock);
-    ++self->totalEvents;
-    if (self->qCount == kEventQueueSlots) {
-      self->qHead = (self->qHead + 1u) % kEventQueueSlots;
-      --self->qCount;
-      ++self->droppedEvents;
-    }
-    const unsigned tail = (self->qHead + self->qCount) % kEventQueueSlots;
-    self->queue[tail].length = raw->length;
-    if (raw->length) memcpy(self->queue[tail].data, raw->data, raw->length);
-    ++self->qCount;
+    const bool pushed = self->portQueue.push(ev);
+    self->totalEvents = self->portQueue.received;
+    self->droppedEvents = self->portQueue.dropped;
     IOLockUnlock(self->queueLock);
 
-    if (self->workCall) thread_call_enter(self->workCall);
+    if (pushed && self->workCall) thread_call_enter(self->workCall);
   }
 
   static void workerEntry(thread_call_param_t p0, thread_call_param_t)
@@ -366,35 +389,16 @@ class Sm8750Dp : public IOService {
 
   void notifyDisplayIfChanged(bool forceCatchup)
   {
-    BaldurDpDisplayCallback cb = nullptr;
-    void *ctx = nullptr;
-    uint32_t gen = 0;
-    bool conn = false;
-    bool shouldFire = false;
-
+    DisplaySubscription::Notice notice{};
     IOLockLock(workLock);
-    gen = engine.generation();
-    conn = engine.isStreaming();
+    const uint32_t gen = engine.generation();
+    const uint8_t state = engine.displayState();
     IOLockLock(queueLock);
-    cb = displayCb;
-    ctx = displayCtx;
-    if (cb) {
-      if (forceCatchup) {
-        lastNotifiedGen = gen;
-        lastNotifiedConnected = conn;
-        shouldFire = conn; // consumers start unplugged; push immediate connect if already streaming
-      } else if (gen != lastNotifiedGen || conn != lastNotifiedConnected) {
-        lastNotifiedGen = gen;
-        lastNotifiedConnected = conn;
-        shouldFire = true;
-      }
-    }
+    notice = subscription.capture(gen, state, forceCatchup && state != baldurdp::kDisconnected);
     IOLockUnlock(queueLock);
     IOLockUnlock(workLock);
 
-    if (shouldFire && cb) {
-      cb(ctx, gen, conn ? 1u : 0u);
-    }
+    subscription.deliver(notice);
   }
 
   void processPendingWork()
@@ -404,17 +408,15 @@ class Sm8750Dp : public IOService {
     for (;;) {
       bool doSurvey = false;
       bool doCatchup = false;
-      RawEventSlot slot{};
+      PortEvent ev{};
+      bool reprobe = false;
       bool hasItem = false;
 
       IOLockLock(queueLock);
       if (initialSurveyPending) {
         doSurvey = true;
         initialSurveyPending = false;
-      } else if (qCount > 0) {
-        slot = queue[qHead];
-        qHead = (qHead + 1u) % kEventQueueSlots;
-        --qCount;
+      } else if (portQueue.pending()) {
         hasItem = true;
       } else if (displayCatchupPending) {
         doCatchup = true;
@@ -448,10 +450,24 @@ class Sm8750Dp : public IOService {
       }
 
       if (hasItem) {
-        const PortEvent ev = sm8750dp::decodePortEvent(slot.data, slot.length);
-        if (!ev.valid) continue;
         IOLockLock(workLock);
+        if (engine.busy()) {
+          // Defer queued port events until Commit/Abort finishes the active mode transaction.
+          IOLockUnlock(workLock);
+          break;
+        }
+        IOLockLock(queueLock);
+        const bool popped = portQueue.pop(ev, reprobe);
+        IOLockUnlock(queueLock);
+        if (!popped) {
+          IOLockUnlock(workLock);
+          continue;
+        }
+        if (reprobe) engine.forceDisconnect();
         const EngineStatus st = engine.handlePortEvent(ev);
+        IOLockLock(queueLock);
+        portQueue.processed();
+        IOLockUnlock(queueLock);
         const auto &caps = engine.receiverCaps();
         const auto &la = engine.lastActiveStream();
         const auto &td = engine.trainDiag();
@@ -566,6 +582,10 @@ class Sm8750Dp : public IOService {
 
     setProperty("BaldurDpLevel", baldurLevel, 32);
     setProperty("BaldurDpTpg", baldurTpg ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("BaldurDpRgb10", baldurRgb10 ? kOSBooleanTrue : kOSBooleanFalse);
+    const uint32_t activeBpc = engine.activeFormat() == baldurdp::kRgb10 ? 10u
+                             : engine.activeFormat() == baldurdp::kRgb8 ? 8u : 0u;
+    setProperty("BaldurDpActiveBpc", activeBpc, 32);
     setStrProperty("BaldurDpState", sm8750dp::baldur::engineStatusName(engine.status()));
     setProperty("HPD", st.hpd ? kOSBooleanTrue : kOSBooleanFalse);
     setProperty("AltMode", st.dp ? kOSBooleanTrue : kOSBooleanFalse);
@@ -712,10 +732,15 @@ class Sm8750Dp : public IOService {
 
     baldurMode = true;
     baldurLevel = dpArg > 4u ? 4u : dpArg;
-    uint32_t tpgArg = 0, maxWArg = 0;
+    static uint32_t nextServiceId = 0;
+    serviceId = __atomic_add_fetch(&nextServiceId, 1u, __ATOMIC_RELAXED);
+    if (!serviceId) serviceId = __atomic_add_fetch(&nextServiceId, 1u, __ATOMIC_RELAXED);
+    uint32_t tpgArg = 0, maxWArg = 0, rgb10Arg = 0;
     PE_parse_boot_argn("baldur-dp-tpg", &tpgArg, sizeof(tpgArg));
     PE_parse_boot_argn("baldur-dp-max-w", &maxWArg, sizeof(maxWArg));
+    PE_parse_boot_argn("baldur-dp-rgb10", &rgb10Arg, sizeof(rgb10Arg));
     baldurTpg = (tpgArg != 0);
+    baldurRgb10 = (rgb10Arg != 0);
 
     ScanoutConfig scanCfg{};
     uint32_t fbIova = 0, fbW = 0, fbH = 0, fbStride = 0;
@@ -743,6 +768,7 @@ class Sm8750Dp : public IOService {
     engineAttached = true;
     engine.setLevel(static_cast<EngineLevel>(baldurLevel));
     engine.setTpg(baldurTpg);
+    engine.setRgb10(baldurRgb10);
     engine.setMaxWidth(maxWArg);
     engine.setScanoutConfig(scanCfg);
     initialSurveyPending = true;
@@ -813,32 +839,93 @@ class Sm8750Dp : public IOService {
         IOLockUnlock(workLock);
         return kIOReturnSuccess;
       }
-      if (functionName->isEqualTo(sm8750dp::baldur::kBaldurDpFnRegisterDisplay)) {
-        auto cb = reinterpret_cast<BaldurDpDisplayCallback>(param1);
-        IOLockLock(queueLock);
-        displayCb = cb;
-        displayCtx = param2;
-        displayCatchupPending = (cb != nullptr);
-        IOLockUnlock(queueLock);
-        if (cb && workCall) thread_call_enter(workCall);
-        return kIOReturnSuccess;
-      }
-      if (functionName->isEqualTo(sm8750dp::baldur::kBaldurDpFnGetDisplayInfo) && param1) {
+      if (functionName->isEqualTo(baldurdp::kFnRegisterDisplay) && param1) {
+        auto *reg = static_cast<baldurdp::Registration *>(param1);
+        const uintptr_t length = reinterpret_cast<uintptr_t>(param2);
+        if (reg->callback) {
+          IOLockLock(workLock);
+          uint32_t ownerId = ++nextOwnerId;
+          if (!ownerId) ownerId = ++nextOwnerId;
+          const bool ok = engine.registerDisplay(*reg, length, serviceId, ownerId);
+          if (ok) {
+            IOLockLock(queueLock);
+            subscription.callback = reg->callback;
+            subscription.context = reg->context;
+            subscription.generation = 0;
+            subscription.state = baldurdp::kDisconnected;
+            displayCatchupPending = true;
+            IOLockUnlock(queueLock);
+          }
+          IOLockUnlock(workLock);
+          if (ok && workCall) thread_call_enter(workCall);
+          return ok ? kIOReturnSuccess : kIOReturnBadArgument;
+        }
         IOLockLock(workLock);
-        const bool ok = engine.populateDisplayInfo(*static_cast<BaldurDpDisplayInfo *>(param1));
+        const bool owns = engine.ownerMatches(reg->ownerId) && !engine.busy();
+        if (owns) {
+          IOLockLock(queueLock);
+          subscription.detach();
+          displayCatchupPending = false;
+          IOLockUnlock(queueLock);
+        }
+        IOLockUnlock(workLock);
+        if (!owns) return kIOReturnBadArgument;
+        while (!subscription.drained()) IOSleep(1);
+        IOLockLock(workLock);
+        const bool ok = engine.unregisterDisplay(*reg, length);
+        if (ok) publishState();
         IOLockUnlock(workLock);
         return ok ? kIOReturnSuccess : kIOReturnBadArgument;
       }
-      if (functionName->isEqualTo(sm8750dp::baldur::kBaldurDpFnSetMode) && param1) {
-        const auto *req = static_cast<const BaldurDpModeRequest *>(param1);
+      if (functionName->isEqualTo(baldurdp::kFnGetDisplayInfo) && param1) {
+        auto *info = static_cast<BaldurDpDisplayInfo *>(param1);
+        const uintptr_t length = reinterpret_cast<uintptr_t>(param2);
+        const uint32_t ownerId = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param3));
+        auto *preferredOut = static_cast<uint32_t *>(param4);
         IOLockLock(workLock);
-        bool notReady = false;
-        const bool ok = engine.applyModeRequest(*req, notReady);
-        if (ok) {
+        IOLockLock(queueLock);
+        const bool pending = portQueue.pending();
+        IOLockUnlock(queueLock);
+        if (engine.busy() || pending) {
+          IOLockUnlock(workLock);
+          return kIOReturnBusy;
+        }
+        const bool ok = engine.populateDisplayInfo(*info, length, ownerId);
+        if (ok && preferredOut) *preferredOut = engine.preferredIndex();
+        IOLockUnlock(workLock);
+        return ok ? kIOReturnSuccess : kIOReturnBadArgument;
+      }
+      if (functionName->isEqualTo(baldurdp::kFnSetMode) && param1 && param3) {
+        const auto *req = static_cast<const BaldurDpModeRequest *>(param1);
+        const uintptr_t reqLen = reinterpret_cast<uintptr_t>(param2);
+        auto *ticket = static_cast<baldurdp::Transaction *>(param3);
+        const uintptr_t ticketLen = reinterpret_cast<uintptr_t>(param4);
+        IOLockLock(workLock);
+        if (ticketLen == sizeof(*ticket) && ticket->eventSequence) {
+          IOLockLock(queueLock);
+          const bool checkIrq = portQueue.canCheckIrq(ticket->eventSequence);
+          const uint32_t irqVer = portQueue.irqVersion();
+          IOLockUnlock(queueLock);
+          if (checkIrq) {
+            const bool healthy = engine.healthyIrq();
+            IOLockLock(queueLock);
+            portQueue.checkedIrq(ticket->eventSequence, irqVer, healthy);
+            IOLockUnlock(queueLock);
+          }
+        }
+        const bool ok = engine.applyModeRequest(*req, reqLen, *ticket, ticketLen, portQueue);
+        bool needDrain = false;
+        if (!engine.busy()) {
+          IOLockLock(queueLock);
+          needDrain = portQueue.pending();
+          IOLockUnlock(queueLock);
+        }
+        if (ok && (req->operation == baldurdp::kCommit || req->operation == baldurdp::kAbort ||
+                   req->operation == baldurdp::kDiscard)) {
           const auto &la = engine.lastActiveStream();
-          IOLog("Sm8750Dp(baldur): setMode idx=%u->%u fb=0x%x(%ux%u/%u) active=%ux%u@%uHz dual=%u wide=%u "
+          IOLog("Sm8750Dp(baldur): setMode op=%u idx=%u->%u fmt=%u fb=0x%x(%ux%u/%u) active=%ux%u@%uHz dual=%u wide=%u "
                 "fc+%u ur=%u(y=%u) mux=0x%x pp=0x%x/0x%x dma=0x%x/0x%x smmu=cb%u/sctlr:0x%x/fsr:0x%x/far:0x%llx/rec:%u\n",
-                req->modeIndex, engine.activeModeIndex(),
+                req->operation, req->modeIndex, engine.activeModeIndex(), req->format,
                 engine.scanoutConfig().fbIova, engine.scanoutConfig().fbWidth,
                 engine.scanoutConfig().fbHeight, engine.scanoutConfig().fbStride,
                 engine.activeMode().horizontal.active, engine.activeMode().vertical.active,
@@ -850,15 +937,8 @@ class Sm8750Dp : public IOService {
           publishState();
         }
         IOLockUnlock(workLock);
-        if (ok) return kIOReturnSuccess;
-        return notReady ? kIOReturnNotReady : kIOReturnBadArgument;
-      }
-      if (functionName->isEqualTo("BaldurDpSetScanout") && param1) {
-        IOLockLock(workLock);
-        const bool ok = engine.applyScanoutConfig(*static_cast<const ScanoutConfig *>(param1));
-        if (ok) publishState();
-        IOLockUnlock(workLock);
-        return ok ? kIOReturnSuccess : kIOReturnError;
+        if (needDrain && workCall) thread_call_enter(workCall);
+        return ok ? kIOReturnSuccess : kIOReturnNotReady;
       }
       if (functionName->isEqualTo("BaldurDpResurvey")) {
         IOLockLock(queueLock);
@@ -873,7 +953,17 @@ class Sm8750Dp : public IOService {
 
   void stop(IOService *provider) override
   {
-    if (baldurMode && engineAttached && workLock) {
+    if (baldurMode && engineAttached && workLock && queueLock) {
+      IOLockLock(workLock);
+      const uint32_t gen = engine.generation();
+      IOLockLock(queueLock);
+      const auto stopNotice = subscription.capture(gen, baldurdp::kStopped, true);
+      subscription.detach();
+      displayCatchupPending = false;
+      IOLockUnlock(queueLock);
+      IOLockUnlock(workLock);
+      subscription.deliver(stopNotice);
+      while (!subscription.drained()) IOSleep(1);
       IOLockLock(workLock);
       engine.teardownHardware(true);
       IOLockUnlock(workLock);

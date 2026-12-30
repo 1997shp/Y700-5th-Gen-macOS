@@ -53,7 +53,7 @@
 #include "GopFence.h"
 #include "GopPanelPower.h"
 #include "BaldurBacklightClient.h"
-#include "BaldurDpClient.h"
+#include "GopDpTransaction.h"
 #include "BaldurTouchClient.h"
 #include "GopRefresh.h"                        // the fixed refresh contract (tests/gop_host.cpp)
 #include "GopExtDisplay.h"                     // secondary external DP display contract & mode table
@@ -380,15 +380,24 @@ private:
     bool readFramebuffer();
     bool readExternalFramebuffer();
     bool isExternalRole() const;
-    bool publishExternalDisplayAttributes(const gopext::ExtMode &active);
-    void beginModeSwitch(bool onWorkLoop);
-    void endModeSwitch(bool clearScanout);
-    void clearExternalScanout(uint32_t rowBytes, uint32_t height);
+    struct ExternalProperties;
+    bool buildExternalProperties(ExternalProperties &, const gopext::ExtModeTable &, const gopext::ExtMode &,
+                                 const baldurdp::BaldurDpDisplayInfo &, uint8_t, bool);
+    bool publishExternalPlaceholder();
+    void beginModeSwitch();
+    void endModeSwitch();
+    void releaseExternalLayers();
+    void initDynamicScanout();
+    bool unregisterDpService();
+    IOReturn switchExternalMode(const gopext::ExtModeTable &, const gopext::ExtMode &,
+                                const baldurdp::BaldurDpDisplayInfo &, uint8_t);
+    static IOReturn externalModeAction(OSObject *, void *, void *, void *, void *);
+    static IOReturn beginStopAction(OSObject *, void *, void *, void *, void *);
     bool tryRegisterDpService();
     void handleDpStateChange_gated();
     void applyExtDisconnect_gated();
-    void applyExtConnect_gated(const baldurdp::BaldurDpDisplayInfo &info);
-    static void dpHotplugCallback(void *context, uint32_t generation, uint32_t connected);
+    void applyExtConnect_gated(const baldurdp::BaldurDpDisplayInfo &info, uint32_t preferredIndex);
+    static void dpHotplugCallback(void *context, uint32_t generation, uint32_t state);
     static void dpEventAction(OSObject *, IOInterruptEventSource *, int);
     static void dpPollFired(OSObject *, IOTimerEventSource *);
     bool clean_queue_gated();
@@ -462,24 +471,24 @@ private:
     uint32_t fExtDpPollAttempts = 0;
     uint64_t fExtBasePhys = 0;
     uint64_t fExtMaxBytes = 0;
+    baldurdp::Registration fExtWindow{};
     IOBufferMemoryDescriptor *fExtScanoutBuf = nullptr;
+    bool fExtCacheInitialized = false;
+    bool fExtAllocationReleasable = true;
     uint32_t fExtActiveDpMode = baldurdp::kKeepActiveMode;
-    uint16_t fExtMfgId = 0x1614u;
-    uint16_t fExtProductId = 0x8751u;
-    uint32_t fExtSerial = 0;
-    uint8_t fExtMfgWeek = 1u;
-    uint8_t fExtMfgYear = 36u;
-    char fExtMfgCode[4] = {'E', 'X', 'T', '\0'};
-    char fExtProductName[32] = "Baldur External Display";
+    uint8_t fExtActiveFormat = baldurdp::kInvalidFormat;
+    gopcompose::ScanoutFormat fScanoutFormat = gopcompose::ScanoutFormat::Rgb8;
+    baldurdp::BaldurDpDisplayInfo fExtIdentity{};
     gopext::ExtModeTable fExtModes{};
+    const gopext::ExtModeTable *fExtRefreshCandidate = nullptr;
+    uint64_t fCompleteFrameContent = 0;
     IOService *fDpService = nullptr;
     const OSSymbol *fDpRegisterSymbol = nullptr;
     const OSSymbol *fDpGetInfoSymbol = nullptr;
     const OSSymbol *fDpSetModeSymbol = nullptr;
     IOInterruptEventSource *fDpEvent = nullptr;
     IOTimerEventSource *fDpPollTimer = nullptr;
-    volatile uint32_t fDpPendingGen = 0;
-    volatile uint32_t fDpPendingConn = 0;
+    bool fDpStopped = false;
     IOTimerEventSource *fVBL;
     DisplayColorRemapMode fColorRemapMode;
     uint32_t fSurfaceFormat;
@@ -569,7 +578,7 @@ private:
     IOLock *fCopyLock;
     gopcompose::Slot fSlot;           // fCopyLock: the waiting job (its base and overlay retained)
     gopcompose::Busy fBusy;           // fCopyLock: the job the thread draws
-    uint64_t fDoneSerial;             // fCopyLock: the last job done
+    gopcompose::CompletionBoundary fCompletion;  // fCopyLock
     uint64_t fWaitSerial;             // fCopyLock: the job the oldest swap in flight needs done (0: none waits)
     bool fCopyStop, fCopyThreadDone;
     uint64_t fCopiesSkipped;
@@ -583,8 +592,6 @@ private:
     uint32_t fInFlightCount;          // fInFlight's count, read off the work loop
     volatile bool fLastFlipped;       // the job the swap waited for was flipped (flip mode)
     bool fFrameCovered;               // copy thread: the last frame's copy waited for its fence and saw it retired
-    bool fNeedFenced;                 // copy thread: the fence the panel's state needs (the newest swap job's), when it has one
-    uint32_t fNeedFence;
     volatile bool fUnfinished;        // copy thread -> work loop: a swap's job was left undrawn (its fence had not passed): retry
     volatile uint64_t fAbortSerial;   // work loop -> copy thread: the refresh with this serial stops at its next row
     uint64_t fUnfinishedJobs, fRetries, fRefreshAborts;
@@ -730,11 +737,11 @@ private:
     bool ensureGpu();
     bool gpuFence(uint32_t *fence, uint32_t *retiredOut = nullptr);
     bool gpuHoldSnapshot(DisplayHoldSnapshot *out);
-    IOReturn waitGpuHold(uint64_t watermark, DisplayHoldWaitResult *out);
+    IOReturn waitGpuHold(IOService *, uint64_t watermark, DisplayHoldWaitResult *out);
     void armGpuFenceDeadline(uint32_t fence);
-    gopfence::Outcome waitGpuFence(uint32_t fence);
+    gopfence::Outcome waitGpuFence(IOService *, uint32_t fence);
+    bool waitJobSources(const Job &, bool &covered);
     const OSSymbol *fGpuWaitSymbol = nullptr;
-    bool gpuRetired(uint32_t fence);
     const OSSymbol *fGpuHoldSymbol = nullptr;
     const OSSymbol *fGpuDeadlineSymbol = nullptr;
     const OSSymbol *fDpuVsyncSymbol = nullptr;
@@ -761,9 +768,9 @@ private:
     static void vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq);
     static void vsyncAction(OSObject *, IOInterruptEventSource *, int);
     IOLock *fSwapWaitLock = nullptr;
+    gopcompose::EntryGate fEntries;
     gopswap::SwapChainTimeline fSwapTimeline{};
     bool fSwapWaitStopping = false;
-    uint32_t fSwapWaitActive = 0;
     uint32_t fSubmittingSwaps = 0;
     bool anySwapQueueActive() const;
     void finishSwap(uint32_t swapID);
@@ -962,6 +969,7 @@ bool NativeGopDisplay::readExternalFramebuffer()
     }
     fExtBasePhys = win.phys;
     fExtMaxBytes = win.size;
+    uint32_t kind = win.kind;
     if (!(ovBase && ovSize) && fExtMaxBytes < gopext::kDesiredExtScanoutBytes) {
         IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
@@ -974,24 +982,13 @@ bool NativeGopDisplay::readExternalFramebuffer()
             if (buf->prepare() == kIOReturnSuccess) {
                 IOByteCount segLen = 0;
                 const IOPhysicalAddress phys = buf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
-                uint8_t *cached = static_cast<uint8_t *>(buf->getBytesNoCopy());
-                if (cached && gopext::isValidExtScanoutBuffer(
+                if (buf->getBytesNoCopy() && gopext::isValidExtScanoutBuffer(
                                   static_cast<uint64_t>(phys), static_cast<uint64_t>(segLen),
                                   gopext::kDesiredExtScanoutBytes, primaryPhys, primaryBytes)) {
-                    // Zero via the cacheable alias and clean+invalidate to PoC before mapping WC,
-                    // preventing any stale WB dirty cache lines from evicting over WC scanout writes.
-                    bzero(cached, gopext::kDesiredExtScanoutBytes);
-                    uint64_t ctr = 0;
-                    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-                    const uint64_t line = 4ull << ((ctr >> 16) & 15);
-                    const uintptr_t end = reinterpret_cast<uintptr_t>(cached) + gopext::kDesiredExtScanoutBytes;
-                    for (uintptr_t p = reinterpret_cast<uintptr_t>(cached) & ~(line - 1); p < end; p += line)
-                        __asm__ volatile("dc civac, %0" ::"r"(p) : "memory");
-                    __asm__ volatile("dsb sy" ::: "memory");
-
                     fExtScanoutBuf = buf;
                     fExtBasePhys = static_cast<uint64_t>(phys);
                     fExtMaxBytes = gopext::kDesiredExtScanoutBytes;
+                    kind = baldurdp::kDynamicWindow;
                     GOPLOG("external DP: allocated %llu MiB contiguous scanout buffer at %#llx (splash remainder was %llu bytes)\n",
                            fExtMaxBytes >> 20, fExtBasePhys, win.size);
                 } else {
@@ -1006,7 +1003,9 @@ bool NativeGopDisplay::readExternalFramebuffer()
             GOPLOG("external DP: contiguous %llu MiB alloc unavailable; falling back to splash window %#llx (+%llu bytes)\n",
                    gopext::kDesiredExtScanoutBytes >> 20, fExtBasePhys, fExtMaxBytes);
     }
-    fExtModes = gopext::fallbackExtModes(fExtMaxBytes, kTimingID);
+    fExtWindow = {sizeof(fExtWindow), baldurdp::kContractVersion, 0, kind, fExtBasePhys, fExtMaxBytes,
+                  primaryPhys, primaryBytes, dpHotplugCallback, this, 0, 0};
+    fExtModes = gopext::fallbackExtModes(fExtMaxBytes);
     const gopext::ExtMode &initMode = fExtModes.modes[0];
     memset(&fVideo, 0, sizeof(fVideo));
     fVideoPhys = fExtBasePhys;
@@ -1020,23 +1019,19 @@ bool NativeGopDisplay::readExternalFramebuffer()
     return true;
 }
 
-void NativeGopDisplay::clearExternalScanout(uint32_t rowBytes, uint32_t height)
+void NativeGopDisplay::initDynamicScanout()
 {
-    if (!fScanout || !fExtMaxBytes)
+    if (!fExtScanoutBuf || fExtCacheInitialized)
         return;
-    uint64_t bytes = static_cast<uint64_t>(rowBytes) * height;
-    if (!bytes || bytes > fExtMaxBytes)
-        bytes = fExtMaxBytes;
-    // Never call bzero()/memset() on kIOMapWriteCombineCache: XNU arm64's _bzero
-    // executes `dc zva`, which faults with ESR=0x96000061 (Alignment fault) on WC/Device memory.
-    auto *dst64 = reinterpret_cast<volatile uint64_t *>(fScanout);
-    const uint64_t words = bytes >> 3;
-    for (uint64_t i = 0; i < words; ++i)
-        dst64[i] = 0;
-    auto *dst8 = reinterpret_cast<volatile uint8_t *>(fScanout + (words << 3));
-    for (uint64_t i = 0; i < (bytes & 7ULL); ++i)
-        dst8[i] = 0;
+    // Clean the prepared allocation's cacheable alias before the first WC write.
+    const uintptr_t start = reinterpret_cast<uintptr_t>(fExtScanoutBuf->getBytesNoCopy());
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const uint64_t line = 4ull << ((ctr >> 16) & 15);
+    for (uintptr_t p = start & ~(line - 1); p < start + fExtMaxBytes; p += line)
+        __asm__ volatile("dc civac, %0" ::"r"(p) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
+    fExtCacheInitialized = true;
 }
 
 // Eight vertical bars, white yellow cyan green magenta red blue black (boot-arg native-gop-display-bars=1): the channel order checks.
@@ -1138,8 +1133,16 @@ bool NativeGopDisplay::start(IOService *provider)
                 memory->release();
             }
         }
-        if (!fScanoutMap) {
+        if (fScanoutMap && fScanoutMap->getLength() < fExtMaxBytes) {
+            fExtMaxBytes = fScanoutMap->getLength();
+            fExtWindow.bytes = fExtMaxBytes;
+            fExtModes = gopext::fallbackExtModes(fExtMaxBytes);
+        }
+        const auto &placeholder = fExtModes.modes[0];
+        if (!fScanoutMap || !fScanoutMap->getVirtualAddress() ||
+            !baldurdp::validFrame(fExtWindow, placeholder.desc.hActive, placeholder.desc.vActive, placeholder.rowBytes)) {
             GOPLOG("external DP: cannot map scanout window at %#llx (%#llx bytes)\n", fExtBasePhys, fExtMaxBytes);
+            OSSafeReleaseNULL(fScanoutMap);
             if (fExtScanoutBuf) {
                 fExtScanoutBuf->complete();
                 OSSafeReleaseNULL(fExtScanoutBuf);
@@ -1147,7 +1150,9 @@ bool NativeGopDisplay::start(IOService *provider)
             return false;
         }
         fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
-        clearExternalScanout(0, 0);
+        fVideo.v_width = placeholder.desc.hActive;
+        fVideo.v_height = placeholder.desc.vActive;
+        fVideo.v_rowBytes = placeholder.rowBytes;
         setProperty("NativeGopExtScanoutBase", fExtBasePhys, 64);
         setProperty("NativeGopExtScanoutBytes", fExtMaxBytes, 64);
         setProperty("NativeGopExtConnected", kOSBooleanFalse);
@@ -1155,7 +1160,6 @@ bool NativeGopDisplay::start(IOService *provider)
         fSwapWaitLock = IOLockAlloc();
         fSwapTimeline.reset();
         fSwapWaitStopping = false;
-        fSwapWaitActive = 0;
         fSubmittingSwaps = 0;
         thread_t copier = nullptr;
         if (!fCopyLock || !fSwapWaitLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
@@ -1442,7 +1446,6 @@ bool NativeGopDisplay::start(IOService *provider)
     fSwapWaitLock = IOLockAlloc();
     fSwapTimeline.reset();
     fSwapWaitStopping = false;
-    fSwapWaitActive = 0;
     fSubmittingSwaps = 0;
     thread_t copier = nullptr;
     if (!fCopyLock || !fSwapWaitLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
@@ -1476,9 +1479,28 @@ bool NativeGopDisplay::start(IOService *provider)
     return true;
 }
 
+IOReturn NativeGopDisplay::beginStopAction(OSObject *owner, void *, void *, void *, void *)
+{
+    auto *self = static_cast<NativeGopDisplay *>(owner);
+    if (IOLock *lock = self->fSwapWaitLock) {
+        IOLockLock(lock);
+        self->fSwapWaitStopping = true;
+        thread_wakeup(reinterpret_cast<event_t>(&self->fSwapTimeline));
+        IOLockUnlock(lock);
+    }
+    if (self->fExternalDp)
+        self->applyExtDisconnect_gated();
+    else
+        self->beginModeSwitch();
+    return kIOReturnSuccess;
+}
+
 void NativeGopDisplay::stop(IOService *provider)
 {
     GOPLOG("stop\n");
+    fEntries.close();
+    if (auto *loop = getWorkLoop())
+        loop->runAction(beginStopAction, this);
     if (fShotRegistered) {
         sysctl_unregister_oid(&fShotOid);   // drains active handlers before the boot mapping is released
         fShotRegistered = false;
@@ -1493,6 +1515,9 @@ void NativeGopDisplay::stop(IOService *provider)
         sysctl_unregister_oid(&gDisplayTraceOids[0]);
         gDisplayTraceRegistered = false;
     }
+    // Keep the family's resources live until admitted submissions and waits have returned.
+    while (fEntries.busy())
+        IOSleep(1);
     IOMobileFramebufferLegacy::stop(provider);
     stopCopies();
     stopSwapWaiters();
@@ -1521,9 +1546,11 @@ void NativeGopDisplay::stop(IOService *provider)
         surface = nullptr;
     }
     OSSafeReleaseNULL(fScanoutMap);
-    if (fExtScanoutBuf) {
+    if (fExtScanoutBuf && fExtAllocationReleasable) {
         fExtScanoutBuf->complete();
         OSSafeReleaseNULL(fExtScanoutBuf);
+    } else if (fExtScanoutBuf) {
+        GOPLOG("external DP: prepared scanout allocation retained without release confirmation\n");
     }
     fScanout = nullptr;
     OSSafeReleaseNULL(fGpu);
@@ -1539,6 +1566,7 @@ void NativeGopDisplay::stop(IOService *provider)
     OSSafeReleaseNULL(fDpuSlices);
     OSSafeReleaseNULL(fBeam);
     OSSafeReleaseNULL(fBeamSymbol);
+    OSSafeReleaseNULL(fVBL);
     OSSafeReleaseNULL(fDpPollTimer);
     OSSafeReleaseNULL(fDpEvent);
     OSSafeReleaseNULL(fDpService);
@@ -1551,7 +1579,14 @@ void NativeGopDisplay::stop(IOService *provider)
 bool NativeGopDisplay::start_hardware()
 {
     if (fExternalDp) {
-        if (!publishExternalDisplayAttributes(fExtModes.modes[0]))
+        if (!publishExternalPlaceholder() ||
+            !setProperty("IOMFBRGBMultiPlaneSupportKey", kOSBooleanFalse) ||
+            !setProperty("IOMFBRGBSupportsCursorOnSCLregionKey", kOSBooleanFalse) ||
+            !setProperty("IOMFBYUVSupportKey", kOSBooleanFalse) ||
+            !setProperty("IOMFBYUV420UnSupported", kOSBooleanTrue) ||
+            !setProperty("IOMFBYUVPackedUnSupported", kOSBooleanTrue) ||
+            !setProperty("IOMFBUUID", "4E474F50-4449-5350-0000-000000008751") ||
+            !setProperty("external", true) || !setProperty("primary", 1ULL, 32))
             return false;
         fVBL = IOTimerEventSource::timerEventSource(this, vblFired);
         if (!fVBL || getWorkLoop()->addEventSource(fVBL) != kIOReturnSuccess) {
@@ -1590,7 +1625,7 @@ bool NativeGopDisplay::start_hardware()
         setProperty("SupportRelbufInfoCb", 1ULL, 32);
 #endif
         hotPlug_notify(0);
-        if (fDpPollTimer)
+        if (fDpEvent && fJobDone && fDpPollTimer)
             fDpPollTimer->setTimeoutMS(250);
         GOPLOG("external DP hardware started (hot plug 0, VBL stopped until DP connect)\n");
         return true;
@@ -1644,24 +1679,20 @@ bool NativeGopDisplay::start_hardware()
 
 IOReturn NativeGopDisplay::stop_hardware_gated()
 {
+    fEntries.close();
+    beginStopAction(this, nullptr, nullptr, nullptr, nullptr);
     if (fVBL) {
         fVBL->cancelTimeout();
         getWorkLoop()->removeEventSource(fVBL);
-        OSSafeReleaseNULL(fVBL);
     }
     if (fDpPollTimer) {
         fDpPollTimer->cancelTimeout();
         getWorkLoop()->removeEventSource(fDpPollTimer);
-        OSSafeReleaseNULL(fDpPollTimer);
     }
-    if (fExtDpRegistered && fDpService && fDpRegisterSymbol) {
-        fDpService->callPlatformFunction(fDpRegisterSymbol, false, nullptr, nullptr, nullptr, nullptr);
-        fExtDpRegistered = false;
-    }
-    if (fDpEvent) {
+    if (!unregisterDpService())
+        GOPLOG("external DP: provider already stopped or unavailable at unregister\n");
+    if (fDpEvent)
         getWorkLoop()->removeEventSource(fDpEvent);
-        OSSafeReleaseNULL(fDpEvent);
-    }
     if (fJobDone)   // released in stop(), once the copy thread (which fires it) has ended
         getWorkLoop()->removeEventSource(fJobDone);
     if (fVsyncEvent) {
@@ -1681,18 +1712,15 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
         }
         getWorkLoop()->removeEventSource(fVsyncEvent);
     }
-    if (IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE)) {
-        IOLockLock(waitLock);
-        fSwapWaitStopping = true;
-        thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
-        IOLockUnlock(waitLock);
-    }
     return kIOReturnSuccess;
 }
 
 void NativeGopDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
 {
     auto *display = static_cast<NativeGopDisplay *>(owner);
+    gopcompose::Entry entry(display->fEntries);
+    if (!entry)
+        return;
     display->fTickRuns++;
     uint64_t now = mach_absolute_time(), late = 0;
     if (display->fVBLDue && now > display->fVBLDue)
@@ -1740,7 +1768,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
     if (!fVBL)
         return kIOReturnNotReady;
     fVBL->cancelTimeout();
-    if (fExternalDp && !fExtConnected) {
+    if (fEntries.closed() || (fExternalDp && !fExtConnected)) {
         while (clean_queue_gated()) {
             IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst);
             const uint32_t swapID = at<uint32_t>(swap, kSwapID);
@@ -1757,6 +1785,8 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         fVBLDue = 0;
         return kIOReturnSuccess;
     }
+    if (fModeSwitchPause)
+        return kIOReturnBusy;
     if (fDpuPanel && fPowerPublished && !fPowerPublishedOn) {
         fVblStopped = true;
         fVBLDue = 0;
@@ -2124,6 +2154,9 @@ void NativeGopDisplay::dpuVsyncDisable()
 void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq)
 {
     auto *self = static_cast<NativeGopDisplay *>(context);
+    gopcompose::Entry entry(self->fEntries);
+    if (!entry)
+        return;
     const uint64_t prev = __atomic_load_n(&self->fVsyncAbs, __ATOMIC_RELAXED);
     uint32_t deltaUs = 0;
     if (prev && tsAbs > prev) {
@@ -2142,6 +2175,9 @@ void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t 
 void NativeGopDisplay::vsyncAction(OSObject *owner, IOInterruptEventSource *, int)
 {
     auto *display = static_cast<NativeGopDisplay *>(owner);
+    gopcompose::Entry entry(display->fEntries);
+    if (!entry)
+        return;
     const uint64_t edgeAbs = __atomic_load_n(&display->fVsyncAbs, __ATOMIC_ACQUIRE);
     const uint64_t edgeSeq = __atomic_load_n(&display->fVsyncSeq, __ATOMIC_ACQUIRE);
     const uint32_t refreshGen = __atomic_load_n(&display->fRefreshModeGen, __ATOMIC_ACQUIRE);
@@ -2173,6 +2209,9 @@ bool NativeGopDisplay::anySwapQueueActive() const
 
 void NativeGopDisplay::wakeSwapWaiters()
 {
+    gopcompose::Entry entry(fEntries);
+    if (!entry)
+        return;
     IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
     if (!lock)
         return;
@@ -2183,23 +2222,20 @@ void NativeGopDisplay::wakeSwapWaiters()
 
 void NativeGopDisplay::stopSwapWaiters()
 {
-    IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
-    if (!lock)
-        return;
-    IOLockLock(lock);
-    fSwapWaitStopping = true;
-    thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
-    while (fSwapWaitActive != 0)
-        IOLockSleep(lock, &fSwapWaitActive, THREAD_UNINT);
-    __atomic_store_n(&fSwapWaitLock, static_cast<IOLock *>(nullptr), __ATOMIC_RELEASE);
-    IOLockUnlock(lock);
-    IOLockFree(lock);
+    fEntries.close();
+    if (fSwapWaitLock) {
+        IOLockFree(fSwapWaitLock);
+        fSwapWaitLock = nullptr;
+    }
 }
 
 // On the work loop, where the family's queues and its current slot hold still: with nothing queued, current or in flight and no
 // submit between its timeline note and the family's queue, whatever the timeline still has outstanding finished unseen.
 void NativeGopDisplay::reconcileIdle_gated()
 {
+    gopcompose::Entry entry(fEntries);
+    if (!entry)
+        return;
     IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
     if (!lock || !fInFlight.empty() || at<IOMFBSwapIORequest *>(this, kCurrentSwap) || at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) ||
         at<IOMFBSwapIORequest *>(this, kFenceQueueFirst))
@@ -2215,6 +2251,9 @@ void NativeGopDisplay::reconcileIdle_gated()
 // The family completed or dropped swapID (notify_swap_done_gated, clean_queue_gated) or aborted it (abort_swap_gated).
 void NativeGopDisplay::finishSwap(uint32_t swapID)
 {
+    gopcompose::Entry entry(fEntries);
+    if (!entry)
+        return;
     IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
     if (!lock)
         return;
@@ -2232,6 +2271,9 @@ void NativeGopDisplay::finishSwap(uint32_t swapID)
 
 void NativeGopDisplay::recordVblankEdge(uint64_t edgeAbs, uint64_t hwSeq)
 {
+    gopcompose::Entry entry(fEntries);
+    if (!entry)
+        return;
     IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
     if (!lock)
         return;
@@ -2256,30 +2298,25 @@ IOReturn NativeGopDisplay::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapI
 
 // The swap_wait contract is SwapChainTimeline.h's; the wait ends at a latch, a VBlank or a completion, or with kIOReturnTimeout at
 // the caller's deadline.
-IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsigned int swapID, unsigned int options, unsigned int timeout)
+IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *, unsigned int swapID, unsigned int options, unsigned int timeout)
 {
-    IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
-    const bool offline = (__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u) != 0 &&
-                         __atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) == 0;
-    if (!waitLock || offline || gopswap::isPowerWaitOption(options)) {
-        const IOReturn familyResult = IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
-        BALDUR_TRACE(fTrace, kBaldurTraceSwapWait, swapID, goprefresh::packSwapWaitB(familyResult, familyResult),
-                    goprefresh::packSwapWaitC(__atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE), options));
-        return familyResult;
-    }
-
+    gopcompose::Entry entry(fEntries);
+    if (!entry)
+        return kIOReturnOffline;
+    IOLock *const waitLock = fSwapWaitLock;
+    if (!waitLock)
+        return kIOReturnNotReady;
+    const bool powerWait = gopswap::isPowerWaitOption(options);
     if ((options & gopswap::kSwapWaitNonBlocking) == 0)
         dpuVsyncActivity();
 
     IOReturn result = kIOReturnSuccess;
     bool unexpectedFailure = false;
-    bool delegateOffline = false;
     IOLockLock(waitLock);
     if (fSwapWaitStopping) {
         IOLockUnlock(waitLock);
         return kIOReturnOffline;
     }
-    ++fSwapWaitActive;
     const uint64_t entryVblanks = fSwapTimeline.vblankCount;
     uint64_t deadlineAbs = 0;   // timeout 0: none, as the family
     if (timeout)
@@ -2289,15 +2326,29 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
             result = kIOReturnOffline;
             break;
         }
-        if ((__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u) != 0 &&
-            __atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) == 0) {
-            delegateOffline = true;
+        const bool powered = __atomic_load_n(&at<uint32_t>(this, kHardwarePowered), __ATOMIC_ACQUIRE) != 0;
+        if (!powerWait && !powered && (__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u)) {
+            result = kIOReturnOffline;
             break;
         }
         const bool queueActive = anySwapQueueActive() || fSubmittingSwaps != 0;
         const bool deadlinePassed = deadlineAbs && mach_absolute_time() >= deadlineAbs;
-        const gopswap::WaitDecision decision =
-            fSwapTimeline.evaluate(swapID, options, timeout, entryVblanks, queueActive, deadlinePassed);
+        const gopswap::WaitDecision decision = fSwapTimeline.evaluate(swapID, options, timeout, entryVblanks, queueActive, deadlinePassed);
+        if (powerWait) {
+            const bool wantsPower = (options & gopswap::kSwapWaitModeMask) == gopswap::kSwapWaitPowerOn;
+            if (powered == wantsPower) {
+                result = kIOReturnSuccess;
+                break;
+            }
+            if (options & gopswap::kSwapWaitNonBlocking) {
+                result = kIOReturnBusy;
+                break;
+            }
+            if (deadlinePassed) {
+                result = kIOReturnTimeout;
+                break;
+            }
+        }
         if (decision.verdict == gopswap::WaitVerdict::CompleteNow) {
             fWaitReleased++;
             result = kIOReturnSuccess;
@@ -2333,13 +2384,7 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
             break;
         }
     }
-    --fSwapWaitActive;
-    if (fSwapWaitStopping && fSwapWaitActive == 0)
-        IOLockWakeup(waitLock, &fSwapWaitActive, true);
     IOLockUnlock(waitLock);
-
-    if (delegateOffline)
-        return IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
 
     const uint32_t lastDone = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
     BALDUR_TRACE(fTrace, kBaldurTraceSwapWait, swapID, goprefresh::packSwapWaitB(result, result),
@@ -2355,6 +2400,9 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
 
 IOReturn NativeGopDisplay::swap_start(unsigned int *swapID, IOUserClient *client)
 {
+    gopcompose::Entry entry(fEntries);
+    if (!entry)
+        return kIOReturnOffline;
     const IOReturn result = IOMobileFramebufferLegacy::swap_start(swapID, client);
     BALDUR_TRACE(fTrace, kBaldurTraceSwapStart, swapID ? *swapID : 0u, static_cast<uint32_t>(result),
                 at<uint32_t>(this, kLastCompletedSwap));
@@ -2365,6 +2413,9 @@ IOReturn NativeGopDisplay::swap_start(unsigned int *swapID, IOUserClient *client
 // submit -> programmed is how long the swap waited for its renderer.
 IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, unsigned int *out)
 {
+    gopcompose::Entry entry(fEntries);
+    if (!entry)
+        return kIOReturnOffline;
     uint32_t recSwapID = 0;
     if (rec) {
         memcpy(&recSwapID, reinterpret_cast<const uint8_t *>(rec) + kRecSwapID, sizeof(recSwapID));
@@ -2403,6 +2454,9 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
 // transition around the jobs it presents, outside this gate.
 IOReturn NativeGopDisplay::do_power_state_change_gated()
 {
+    gopcompose::Entry entry(fEntries);
+    if (!entry)
+        return kIOReturnOffline;
     bool on = at<uint32_t>(this, kSystemPowerState) && at<uint32_t>(this, kAPIPowerState);
     if (fExternalDp) {
         if (on == fDisplayOn)
@@ -2410,8 +2464,7 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
         fDisplayOn = on;
         __atomic_store_n(&at<uint32_t>(this, kHardwarePowered), uint32_t(on), __ATOMIC_RELEASE);
         GOPLOG("external DP display %s (connected=%u)\n", on ? "on" : "off", fExtConnected ? 1u : 0u);
-        if (!on)
-            wakeSwapWaiters();
+        wakeSwapWaiters();
         powerstate_notify(true, on);
         if (on && fExtConnected && (fVblStopped || fVblIdle))
             swap_begin_gated();
@@ -2445,8 +2498,7 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
     fDisplayOn = on;
     __atomic_store_n(&at<uint32_t>(this, kHardwarePowered), uint32_t(on), __ATOMIC_RELEASE);
     GOPLOG("display %s\n", on ? "on" : "off");
-    if (!on)
-        wakeSwapWaiters();
+    wakeSwapWaiters();
     if (!on) {
         dpuVsyncDisable();
         fPeriodTracker.reset();
@@ -2720,11 +2772,12 @@ void NativeGopDisplay::program_hardware_gated()
     DisplayHoldSnapshot holdSnap{};
     const bool hasHold = gpuHoldSnapshot(&holdSnap) && holdSnap.watermark != 0;
     uint32_t fence = 0, retired = 0;
-    const bool fenced = !hasHold && gpuFence(&fence, &retired);
+    const bool fenced = gpuFence(&fence, &retired);
     gopcompose::LayerChange change;
-    Job job = fPipe.swapJob(layers, fenced, fence, fFlipMode, &change);
-    if (hasHold)
-        job.holdWatermark = holdSnap.watermark;
+    const void *provider = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
+    const gopcompose::GpuDependency dependency{provider, hasHold ? holdSnap.watermark : 0, fence, fenced,
+                                               provider && !hasHold && !fenced};
+    Job job = fPipe.swapJob(layers, fenced, fence, fFlipMode, &change, dependency);
     baldurTrace(fTrace, kBaldurTraceSwapProgram, swapID, fenced ? fence : 0, uint32_t(job.content));
     if (fenced && job.kind != Job::kNone && static_cast<int32_t>(retired - fence) < 0)
         armGpuFenceDeadline(fence);
@@ -2757,9 +2810,9 @@ void NativeGopDisplay::program_hardware_gated()
     // releases between the check and the offer (the offer merges such a job into this one, which reads only what stays on screen).
     retainJob(job);
     IOLockLock(fCopyLock);
-    const gopcompose::Admission admission = gopcompose::admitSwap(fSlot, fBusy, job, change, fDefer);
+    const gopcompose::Admission admission = gopcompose::admitSwap(fSlot, fBusy, job, change, fExternalDp && fDefer == gopcompose::kDeferNever ? gopcompose::kDeferWhenRead : fDefer);
     const uint64_t waitSerial = admission.waitSerial > fInFlight.lastSerial() ? admission.waitSerial : fInFlight.lastSerial();
-    const bool wait = !fInFlight.empty() || (waitSerial && fDoneSerial < waitSerial);
+    const bool wait = !fInFlight.empty() || (waitSerial && fCompletion.done < waitSerial);
     if (wait && fInFlight.empty())
         fWaitSerial = waitSerial;
     if (wait && admission.abortBusy)   // the refresh in the way stops at its next row
@@ -2893,6 +2946,9 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
 void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, int)
 {
     auto *display = static_cast<NativeGopDisplay *>(owner);
+    gopcompose::Entry entry(display->fEntries);
+    if (!entry)
+        return;
     IOLockLock(display->fCopyLock);
     const bool wake = display->fPanelPower.wakeComplete;
     display->fPanelPower.wakeComplete = false;
@@ -2911,7 +2967,7 @@ bool NativeGopDisplay::completeInFlight()
     bool completed = false;
     for (;;) {
         IOLockLock(fCopyLock);
-        const uint64_t done = fDoneSerial;
+        const uint64_t done = fCompletion.done;
         IOLockUnlock(fCopyLock);
         decltype(fInFlight)::Entry e;
         if (!fInFlight.popDone(done, &e))
@@ -3066,12 +3122,8 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     *flipped = false;
     if (job.kind == Job::kFull && !job.refresh)
         fFrameCovered = covered;
-    if (!job.refresh) {   // the newest swap job's fence: what the panel's state needs
-        fNeedFenced = job.fenced;
-        fNeedFence = job.fence;
-    }
-    const bool panelFinished = !fNeedFenced || (job.refresh ? gpuRetired(fNeedFence) : retired);
-    switch (gopcompose::verdict(job, retired, fRefreshPolicy, fFrameCovered, panelFinished)) {
+    switch (retired ? gopcompose::verdict(job, true, fRefreshPolicy, fFrameCovered, true)
+                    : gopcompose::Verdict::Unfinished) {
     case gopcompose::Verdict::NotNeeded:
         fRefreshSkipped++;   // the GPU had finished the frame before its copy read it; the last refresh still runs
         return;
@@ -3103,7 +3155,7 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
                        "ticks (%u so far)\n", job.kind == Job::kFull ? "a frame" : "the frame under a cursor move", job.fence,
                        gopfence::name(fLastFence), undrawn);
         }
-        baldurTrace(fTrace, kBaldurTraceUnfinished, uint32_t(job.content), job.refresh ? fNeedFence : job.fence,
+        baldurTrace(fTrace, kBaldurTraceUnfinished, uint32_t(job.content), job.fence,
                    (job.refresh ? 1u : 0u) | (bootBack ? 2u : 0u) | (preserved ? 4u : 0u) |
                    (uint32_t(fUnfinishedTotal) << 8));
         __atomic_store_n(&fUnfinished, true, __ATOMIC_RELEASE);
@@ -3166,6 +3218,7 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
             fDamageNothing++;
     }
     if (!*flipped && plan.count && compose(plan, job, base, cursor, o, onPanel, &copied)) {   // a refresh a swap cut short
+        fCompleteFrameContent = 0;
         fRefreshAborts++;
         gopcompose::abortedJob(fPanel, plan, onPanel);
         return;
@@ -3178,7 +3231,10 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
                plan.frameRect.x, plan.frameRect.y, plan.frameRect.w, plan.frameRect.h, fAuditX, fAuditY, fAuditShown, fAuditWanted,
                fAuditBad, fAuditCount, onPanel.x, onPanel.y, onPanel.w, onPanel.h);
         plan = gopcompose::planJob(fPanel, job, onPanel, whole, false);
-        if (compose(plan, job, base, cursor, o, onPanel, &copied)) return;
+        if (compose(plan, job, base, cursor, o, onPanel, &copied)) {
+            fCompleteFrameContent = 0;
+            return;
+        }
     }
     if (!*flipped && plan.full && plan.count)
         fLastFullCompose = jobStart;
@@ -3201,6 +3257,8 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     if (*flipped || (plan.count && plan.full))   // the panel shows the whole current state again
         __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
     gopcompose::commitJob(fPanel, plan, *flipped, onPanel);
+    if (fPanel.current)
+        fCompleteFrameContent = job.content;
     // One count per content generation, including a previously unfinished frame's successful retry.
     // Refresh copies, a reshow without a latch, dropped jobs and failed/partial copies do not count.
     if ((latched || copied) && job.content && job.content != fPresentedContent) {
@@ -3277,13 +3335,12 @@ bool NativeGopDisplay::gpuHoldSnapshot(DisplayHoldSnapshot *out)
 // Sm8750Gpu's display-hold wait (native_adreno_display_hold_wait) needs a bound in ms and has no "none": the 2 s the display's
 // fence wait used to have, until that wait takes a mach deadline with 0 for none as sm8750-gpu-fence-wait does.
 static constexpr uint32_t kDisplayHoldWaitMs = 2000;
-IOReturn NativeGopDisplay::waitGpuHold(uint64_t watermark, DisplayHoldWaitResult *out)
+IOReturn NativeGopDisplay::waitGpuHold(IOService *gpu, uint64_t watermark, DisplayHoldWaitResult *out)
 {
     if (!out)
         return kIOReturnBadArgument;
     *out = DisplayHoldWaitResult{};
     out->watermark = watermark;
-    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
     if (!gpu || !fGpuHoldSymbol || !watermark)
         return kIOReturnNotReady;
     return gpu->callPlatformFunction(fGpuHoldSymbol, false, reinterpret_cast<void *>(1),
@@ -3305,14 +3362,15 @@ void NativeGopDisplay::armGpuFenceDeadline(uint32_t fence)
                               reinterpret_cast<void *>(uintptr_t(deadlineAbs)), nullptr, nullptr);
 }
 
-// The copy thread: blocks until the GPU retired fence, lost it, or is not there (GopFence.h); no deadline of the display's own.
-gopfence::Outcome NativeGopDisplay::waitGpuFence(uint32_t fence)
+// The provider reports retirement, loss or timeout before the copy can read.
+gopfence::Outcome NativeGopDisplay::waitGpuFence(IOService *gpu, uint32_t fence)
 {
-    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
     if (!gpu || !fGpuWaitSymbol)
         return gopfence::Outcome::NotReady;
     const uint64_t start = mach_absolute_time();
-    const gopfence::Outcome outcome = gopfence::wait(fence, 0, [&](uint32_t f, uint64_t deadline, int32_t *status) {
+    uint64_t deadlineAbs = 0;
+    clock_interval_to_deadline(kDisplayHoldWaitMs, kMillisecondScale, &deadlineAbs);
+    const gopfence::Outcome outcome = gopfence::wait(fence, deadlineAbs, [&](uint32_t f, uint64_t deadline, int32_t *status) {
         return gpu->callPlatformFunction(fGpuWaitSymbol, false, reinterpret_cast<void *>(uintptr_t(f)),
                                          reinterpret_cast<void *>(uintptr_t(deadline)), status, nullptr);
     });
@@ -3328,14 +3386,30 @@ gopfence::Outcome NativeGopDisplay::waitGpuFence(uint32_t fence)
     return outcome;
 }
 
-// The copy thread, without waiting: whether the GPU retired fence. A GPU that does not answer has not.
-bool NativeGopDisplay::gpuRetired(uint32_t fence)
+bool NativeGopDisplay::waitJobSources(const Job &job, bool &covered)
 {
-    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
-    uint32_t submitted = 0, retired = 0;
-    if (!gpu || gpu->callPlatformFunction(fGpuFenceSymbol, false, &submitted, &retired, nullptr, nullptr) != kIOReturnSuccess)
-        return false;
-    return static_cast<int32_t>(retired - fence) >= 0;
+    return gopcompose::readable(job, [&](const void *provider, uint64_t hold) {
+        auto *gpu = static_cast<IOService *>(const_cast<void *>(provider));
+        DisplayHoldWaitResult result{};
+        if (waitGpuHold(gpu, hold, &result) != kIOReturnSuccess || result.timedOut ||
+            result.fenceCount > kDisplayHoldMaxRings)
+            return false;
+        bool ready = true;
+        for (unsigned i = 0; i < result.fenceCount; ++i) {
+            const auto &fence = result.fences[i];
+            if (fence.ring != 0 || fence.seqno > UINT32_MAX) {
+                ready = false;
+                continue;
+            }
+            const uint32_t sequence = static_cast<uint32_t>(fence.seqno);
+            if (sequence && !gopfence::drawable(waitGpuFence(gpu, sequence)))
+                ready = false;
+        }
+        return ready;
+    }, [&](const void *provider, uint32_t fence) {
+        auto *gpu = static_cast<IOService *>(const_cast<void *>(provider));
+        return gopfence::drawable(waitGpuFence(gpu, fence));
+    }, covered);
 }
 
 void NativeGopDisplay::copyThreadMain(void *owner, wait_result_t)
@@ -3385,58 +3459,24 @@ void NativeGopDisplay::copyLoop()
                 fAbSwitches++;
             }
         }
-        bool answered = false;   // a fence was waited for (the trace's bit 1)
-        bool retired = true;
         bool covered = false;
-        uint32_t tracedFence = job.fence;
-        bool tracedFenced = job.fenced;
-        if (job.holdWatermark) {
-            DisplayHoldWaitResult holdRes{};
-            const IOReturn holdStatus = waitGpuHold(job.holdWatermark, &holdRes);
-            if (holdStatus == kIOReturnSuccess) {
-                if (holdRes.fenceCount) {
-                    tracedFenced = true;
-                    for (uint32_t fi = 0; fi < holdRes.fenceCount; ++fi) {
-                        const uint32_t ringFence = static_cast<uint32_t>(holdRes.fences[fi].seqno);
-                        if (!ringFence)
-                            continue;
-                        tracedFence = ringFence;
-                        if (job.kind != Job::kNone && !gpuRetired(ringFence))
-                            armGpuFenceDeadline(ringFence);
-                        answered = true;
-                        if (!gopfence::drawable(waitGpuFence(ringFence)))
-                            retired = false;
-                    }
-                    if (answered && retired)
-                        covered = true;
-                }
-            } else if (holdStatus == kIOReturnTimeout || holdRes.timedOut) {
-                answered = true;
-                retired = false;
-                covered = false;
-            }
-        } else {
-            answered = job.fenced;
-            retired = !job.fenced || gopfence::drawable(waitGpuFence(job.fence));
-            covered = job.fenced && retired;
-        }
-        baldurTrace(fTrace, kBaldurTraceFenceDone, uint32_t(job.content), tracedFence,
-                   (retired ? 1u : 0u) | (answered ? 2u : 0u) | (tracedFenced ? 4u : 0u) | (job.refresh ? 8u : 0u));
+        const bool retired = waitJobSources(job, covered);
+        baldurTrace(fTrace, kBaldurTraceFenceDone, uint32_t(job.content), job.fence,
+                   (retired ? 1u : 0u) | (covered ? 2u : 0u) | (job.fenced ? 4u : 0u) | (job.refresh ? 8u : 0u));
         bool flipped = false;
         if (fShotEnabled)
             __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_ACQ_REL);
-        runJob(job, retired, covered, &flipped);
+        if (!fEntries.closed())
+            runJob(job, retired, covered, &flipped);
         if (fShotEnabled)
             __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&fLastFlipped, flipped, __ATOMIC_RELEASE);
+        releaseJob(job);
         IOLockLock(fCopyLock);
-        uint64_t done = 0;
-        const bool signal = gopcompose::finishJob(fBusy, &done, fWaitSerial);
-        fDoneSerial = done;
+        const bool signal = fCompletion.finish(fBusy, fWaitSerial);
         if (fModeSwitchPause)
             IOLockWakeup(fCopyLock, &fBusy, false);
         IOLockUnlock(fCopyLock);
-        releaseJob(job);
         if (signal && fJobDone)
             fJobDone->interruptOccurred(nullptr, nullptr, 0);
         IOLockLock(fCopyLock);
@@ -3768,7 +3808,9 @@ bool NativeGopDisplay::openSource(IOSurface *surface, gopcompose::RowSource *sou
     const uint32_t readFormat = lossless ? gopcompose::kFormatBGRA : format;
     bool usable = lossless || (base ? gopcompose::baseFormat(format) : format == gopcompose::kFormatBGRA);
     if (usable && (format == gopcompose::kFormatB3A8 || lossless)) {   // the colour plane ('b3a8': alpha is not shown)
-        usable = ioSurfacePlaneCount(surface) >= 1 && ioSurfacePlaneBytesPerElement(surface, 0) == 4;
+        const uint32_t planes = ioSurfacePlaneCount(surface);
+        usable = (lossless ? planes == 1 : planes >= 1) && ioSurfacePlaneBytesPerElement(surface, 0) == 4 &&
+                 ioSurfacePlaneWidth(surface, 0) >= width && ioSurfacePlaneHeight(surface, 0) >= height;
         if (usable) {
             offset = ioSurfacePlaneOffset(surface, 0);
             rowBytes = ioSurfacePlaneBytesPerRow(surface, 0);
@@ -3801,7 +3843,7 @@ struct NativeGopDisplay::BandWork {
     bool haveBase, haveCursor, sample, thumb, halfFloat;
     gopcompose::Overlay overlay;
     Rect onPanel, rect;
-    Job job;
+    const Job *job;
     BandResult *result;
     IOLock *doneLock;
     uint32_t *pending;
@@ -3816,6 +3858,9 @@ uint64_t NativeGopDisplay::beamNow()
 
 bool NativeGopDisplay::sampleBeam(gopbeam::ScanLine *line)
 {
+    gopcompose::Entry entry(fEntries);
+    if (!entry)
+        return false;
     if (!fBeam) {
         const uint64_t now = beamNow();
         if (now < fBeamLookupNext)
@@ -3830,9 +3875,12 @@ bool NativeGopDisplay::sampleBeam(gopbeam::ScanLine *line)
             return false;
     }
     const uintptr_t intf = fExternalDp ? gopbeam::kIntfDp : gopbeam::kIntfPanel;
-    return fBeam->callPlatformFunction(fBeamSymbol, false, line, reinterpret_cast<void *>(intf), nullptr, nullptr) ==
-               kIOReturnSuccess &&
-           gopbeam::usable(*line, uint32_t(fVideo.v_height));
+    const IOReturn status = fBeam->callPlatformFunction(fBeamSymbol, false, line, reinterpret_cast<void *>(intf), nullptr, nullptr);
+    if (status != kIOReturnSuccess) {
+        OSSafeReleaseNULL(fBeam);
+        return false;
+    }
+    return gopbeam::usable(*line, uint32_t(fVideo.v_height));
 }
 
 // Before a job's rows are written: where the beam is, how fast it moves (from the last sample; afresh over 200 us at first and
@@ -3945,13 +3993,13 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
             result->beamNs += waitForBeam(int32_t(end < r.bottom() ? end : r.bottom()));
             mark = mach_absolute_time();
         }
-        if (job.refresh && __atomic_load_n(&fAbortSerial, __ATOMIC_ACQUIRE) == job.serial) {
+        if (fEntries.closed() || (job.refresh && __atomic_load_n(&fAbortSerial, __ATOMIC_ACQUIRE) == job.serial)) {
             result->aborted = true;
             break;
         }
         uint32_t count = 0;
         if (scaled)
-            gopscale::row(line, scratch, y, r.x, static_cast<int32_t>(r.right()), base, geometry, xmap, scaleCache, *fTables);
+            gopscale::row(line, scratch, y, r.x, static_cast<int32_t>(r.right()), base, geometry, xmap, scaleCache, *fTables, fScanoutFormat);
         else
             count = gopcompose::readBaseSpan(line, scratch, y, r.x, static_cast<int32_t>(r.right()), haveBase ? &base : nullptr);
         uint64_t now = mach_absolute_time(), ns = 0;
@@ -3959,9 +4007,9 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
         result->readNs += ns;
         mark = now;
         if (!scaled)
-            gopcompose::convertBaseSpan(line, scratch, r.x, static_cast<int32_t>(r.right()), count, haveBase ? &base : nullptr, *fTables);
+            gopcompose::convertBaseSpan(line, scratch, r.x, static_cast<int32_t>(r.right()), count, haveBase ? &base : nullptr, *fTables, fScanoutFormat);
         if (haveCursor)
-            gopcompose::blendOverlayRow(line, overlayScratch, y, r.x, static_cast<int32_t>(r.right()), &cursor, o, onPanel);
+            gopcompose::blendOverlayRow(line, overlayScratch, y, r.x, static_cast<int32_t>(r.right()), &cursor, o, onPanel, fScanoutFormat);
         // Sampling is done once the bands have joined, from the complete scanout row below.
         // A worker's private line contains only its own rectangle; sampling the full panel here
         // counted the untouched part as black (and raced on the shared thumbnail buffers).
@@ -3969,7 +4017,14 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
         absolutetime_to_nanoseconds(now - mark, &ns);
         result->convertNs += ns;
         mark = now;
-        memcpy(fScanout + uint64_t(y) * fVideo.v_rowBytes + uint64_t(r.x) * 4, line + r.x, static_cast<size_t>(r.w) * 4);
+        uint8_t *target = fScanout + uint64_t(y) * fVideo.v_rowBytes + uint64_t(r.x) * 4;
+        if (fScanoutFormat == gopcompose::ScanoutFormat::Rgb10) {
+            auto *pixels = reinterpret_cast<volatile uint32_t *>(target);
+            for (int32_t x = 0; x < r.w; ++x)
+                pixels[x] = line[r.x + x];
+        } else {
+            memcpy(target, line + r.x, static_cast<size_t>(r.w) * 4);
+        }
         now = mach_absolute_time();
         absolutetime_to_nanoseconds(now - mark, &ns);
         result->writeNs += ns;
@@ -3987,7 +4042,7 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
 void NativeGopDisplay::copyBandThreadMain(void *arg, wait_result_t)
 {
     BandWork *w = static_cast<BandWork *>(arg);
-    w->owner->composeBand(*w->base, *w->cursor, w->haveBase, w->haveCursor, w->overlay, w->onPanel, w->rect, w->job,
+    w->owner->composeBand(*w->base, *w->cursor, w->haveBase, w->haveCursor, w->overlay, w->onPanel, w->rect, *w->job,
                           w->result, w->doneLock, w->pending);
     IOLockLock(w->doneLock);
     if (*w->pending)
@@ -4108,7 +4163,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
             works[bandCount].overlay = o;
             works[bandCount].onPanel = onPanel;
             works[bandCount].rect = {r.x, slice.y0, r.w, slice.y1 - slice.y0};
-            works[bandCount].job = job;
+            works[bandCount].job = &job;
             works[bandCount].result = &results[bandCount];
             ++bandCount;
         }
@@ -4119,7 +4174,10 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
             if (works[i].rect.y < top) top = works[i].rect.y;
             if (works[i].rect.bottom() > bottom) bottom = int32_t(works[i].rect.bottom());
         }
-        planPace(top, bottom, workerCount);
+        if (!job.serial)
+            fPace = {};
+        else
+            planPace(top, bottom, workerCount);
     }
     IOLock *bandLock = bandCount > 1 ? IOLockAlloc() : nullptr;
     uint32_t pending = 0;
@@ -4279,7 +4337,7 @@ void NativeGopDisplay::auditDamage(const gopcompose::Plan &plan, const gopcompos
             invalidateForRead(base.bytes + uint64_t(y) * base.rowBytes + uint64_t(x) * gopcompose::bytesPerPixel(base.format),
                               gopcompose::bytesPerPixel(base.format));
         const uint32_t count = gopcompose::readBaseSpan(fLine, fRow, y, x, x + 1, &base);
-        gopcompose::convertBaseSpan(fLine, fRow, x, x + 1, count, &base, *fTables);
+        gopcompose::convertBaseSpan(fLine, fRow, x, x + 1, count, &base, *fTables, fScanoutFormat);
         const uint32_t wanted = fLine[x];
         const uint32_t shown = reinterpret_cast<const volatile uint32_t *>(fScanout + uint64_t(y) * fVideo.v_rowBytes)[x];
         if (shown != wanted && !bad++) {
@@ -4306,7 +4364,7 @@ void NativeGopDisplay::sampleRow(const uint32_t *line, const uint8_t *source, un
     const uint64_t centreY = height / 2 / kSampleStep * kSampleStep, centreX = width / 2 / kSampleStep * kSampleStep;
     const uint64_t cellRow = y * kThumbRows / height;
     for (uint64_t x = 0; x < width; x += kSampleStep) {
-        const uint32_t pixel = line[x];
+        const uint32_t pixel = fScanoutFormat == gopcompose::ScanoutFormat::Rgb10 ? gopcompose::reduceRgb10(line[x]) : line[x];
         const uint32_t red = pixel >> 16 & 255, green = pixel >> 8 & 255, blue = pixel & 255;
         stats.samples++;
         stats.red += red;
@@ -4567,109 +4625,183 @@ bool NativeGopDisplay::createDisplayAttributes()
     return true;
 }
 
-void NativeGopDisplay::beginModeSwitch(bool onWorkLoop)
+void NativeGopDisplay::beginModeSwitch()
 {
+    if (fVBL)
+        fVBL->cancelTimeout();
     if (!fCopyLock)
         return;
-    Job dropped{};
-    bool hadDropped = false;
     IOLockLock(fCopyLock);
     fModeSwitchPause = true;
-    if (fSlot.busy) {
-        dropped = fSlot.job;
-        hadDropped = true;
-        if (dropped.serial > fDoneSerial)
-            fDoneSerial = dropped.serial;
-        fSlot = gopcompose::Slot();
+    const bool hadDropped = fSlot.busy;
+    const Job dropped = fSlot.job;
+    if (hadDropped) {
+        fSlot = {};
+        fCompletion.cancel(fBusy, dropped.serial);
     }
-    while (fBusy.serial != 0)
+    if (fBusy.refresh)
+        __atomic_store_n(&fAbortSerial, fBusy.serial, __ATOMIC_RELEASE);
+    while (fBusy.serial)
         IOLockSleep(fCopyLock, &fBusy, THREAD_UNINT);
     IOLockUnlock(fCopyLock);
     if (hadDropped)
         releaseJob(dropped);
-    if (onWorkLoop)
-        completeInFlight();
-    else if (fJobDone)
-        fJobDone->interruptOccurred(nullptr, nullptr, 0);
+    completeInFlight();
 }
 
-void NativeGopDisplay::endModeSwitch(bool clearScanout)
+void NativeGopDisplay::endModeSwitch()
 {
-    fPanel.current = false;
-    if (clearScanout)
-        clearExternalScanout(static_cast<uint32_t>(fVideo.v_rowBytes), static_cast<uint32_t>(fVideo.v_height));
-    if (!fCopyLock)
-        return;
     IOLockLock(fCopyLock);
     fModeSwitchPause = false;
     IOLockWakeup(fCopyLock, &fSlot, true);
     IOLockUnlock(fCopyLock);
 }
 
-bool NativeGopDisplay::publishExternalDisplayAttributes(const gopext::ExtMode &active)
+void NativeGopDisplay::releaseExternalLayers()
 {
-    uint64_t words[goprefresh::kWords] = {};
-    get_timing_attributes_gated(reinterpret_cast<IOMFB::RefreshTimingAttributes *>(words), false);
-    if (!iomfbSetDisplayRefreshProperties(this)) {
-        GOPLOG("external DP: IOMFBDisplayRefresh not published\n");
-        return false;
+    fPanel = {};
+    fCompleteFrameContent = 0;
+    fPipe.refreshLeft = 0;
+    fPipe.afterOff = true;
+    for (const void *surface : fPipe.layers.surface)
+        if (surface)
+            reinterpret_cast<const OSObject *>(surface)->release();
+    fPipe.layers = {};
+    for (auto &read : fPipe.reads)
+        read = {};
+    __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
+}
+
+struct NativeGopDisplay::ExternalProperties {
+    enum : unsigned {
+        Attributes, Transport, Colors, Timings, Source, Scaling, Layers, Width, Height, Timing, RefreshHz,
+        Mode, Connected, Format, Depth, Refresh, Count,
+    };
+    static constexpr const char *keys[Count] = {
+        "DisplayAttributes", "Transport", "ColorElements", "TimingElements", "IOMFBMaxSrcPixels", "IOMFBScalingLimits",
+        "IOMFBNumLayers", "DisplayWidth", "DisplayHeight", "DPTimingModeId", "NativeGopRefreshHz", "NativeGopExtMode",
+        "NativeGopExtConnected", "NativeGopExtFormat", "NativeGopExtBpc", "IOMFBDisplayRefresh",
+    };
+    const OSObject *next[Count]{};
+    OSObject *previous[Count]{};
+    gopdp::PropertyJournal<Count> journal;
+
+    ~ExternalProperties()
+    {
+        for (unsigned i = 0; i < Count; ++i) {
+            OSSafeReleaseNULL(next[i]);
+            OSSafeReleaseNULL(previous[i]);
+        }
     }
-    const uint32_t width = active.desc.hActive;
-    const uint32_t height = active.desc.vActive;
+    void snapshot(NativeGopDisplay &display)
+    {
+        for (unsigned i = 0; i < Count; ++i)
+            previous[i] = display.copyProperty(keys[i]);
+    }
+    bool install(NativeGopDisplay &display)
+    {
+        return journal.install([&](unsigned i) {
+            if (i == Refresh)
+                return iomfbSetDisplayRefreshProperties(&display);
+            return next[i] && display.setProperty(keys[i], next[i]);
+        });
+    }
+    bool restore(NativeGopDisplay &display)
+    {
+        return journal.restore([&](unsigned i) {
+            if (previous[i])
+                return display.setProperty(keys[i], previous[i]);
+            display.removeProperty(keys[i]);
+            return display.getProperty(keys[i]) == nullptr;
+        });
+    }
+};
+
+bool NativeGopDisplay::buildExternalProperties(ExternalProperties &properties, const gopext::ExtModeTable &table,
+                                               const gopext::ExtMode &active, const baldurdp::BaldurDpDisplayInfo &info,
+                                               uint8_t format, bool connected)
+{
+    const uint32_t width = active.desc.hActive, height = active.desc.vActive;
+    auto *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(8);
+    auto *chromaticity = OSDictionary::withCapacity(3), *whitePoint = point(20493, 21561);
+    auto *transport = OSDictionary::withCapacity(2), *sourceLimits = OSDictionary::withCapacity(7);
+    auto *scalingLimits = OSDictionary::withCapacity(2), *numLayers = OSDictionary::withCapacity(1);
+    auto *colors = OSArray::withCapacity(2), *timings = OSArray::withCapacity(table.count);
+    auto *pipeWidths = OSArray::withCapacity(4), *pipeHeights = OSArray::withCapacity(4);
+    OSObject *formats[2]{};
     bool done = false;
-    OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(8);
-    OSDictionary *chromaticity = OSDictionary::withCapacity(3), *whitePoint = point(20493, 21561);
-    OSDictionary *transport = OSDictionary::withCapacity(2), *sourceLimits = OSDictionary::withCapacity(5);
-    OSDictionary *scalingLimits = OSDictionary::withCapacity(2), *numLayers = OSDictionary::withCapacity(1);
-    const unsigned modeCount = fExtModes.count ? fExtModes.count : 1u;
-    OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(modeCount), *timingColors = OSArray::withCapacity(1);
-    OSObject *color = ioavColorWithCapabilities(2, 8, 0, 0, 0, 16, false, nullptr, nullptr, nullptr, nullptr);
     do {
-        if (!attributes || !product || !chromaticity || !whitePoint || !transport || !sourceLimits || !scalingLimits || !numLayers || !colors ||
-            !timings || !timingColors || !color)
+        if (!attributes || !product || !chromaticity || !whitePoint || !transport || !sourceLimits ||
+            !scalingLimits || !numLayers || !colors || !timings || !pipeWidths || !pipeHeights || !table.count)
             break;
-        at<uint64_t>(color, kElementID) = kColorID;
-        at<uint32_t>(color, kElementScore) = kColorID;
-        if (!colors->setObject(color) || !timingColors->setObject(color))
-            break;
-        bool timingsOk = true;
-        for (unsigned i = 0; i < fExtModes.count; ++i) {
-            const gopext::ExtMode &em = fExtModes.modes[i];
-            uint8_t data[80] = {};
-            gopext::fillIoavTimingData(em.desc, data);
-            OSObject *timing = ioavTimingWithData(data, 2, 4);
-            if (!timing) {
-                timingsOk = false;
+        uint8_t mask = 0;
+        for (unsigned i = 0; i < table.count; ++i)
+            mask |= table.modes[i].desc.formatMask;
+        bool colorsOk = true;
+        for (unsigned i = 0; i < 2; ++i) {
+            if (!(mask & (1u << i)))
+                continue;
+            formats[i] = ioavColorWithCapabilities(2, i == baldurdp::kRgb10 ? 10 : 8, 0, 0, 0, 16,
+                                                  false, nullptr, nullptr, nullptr, nullptr);
+            if (!formats[i]) {
+                colorsOk = false;
                 break;
             }
-            at<uint64_t>(timing, kElementID) = em.timingId;
-            at<uint32_t>(timing, kElementScore) = em.score;
-            ioavTimingSetColorElements(timing, timingColors);
-            const bool added = timings->setObject(timing);
-            timing->release();
+            const uint32_t id = i == baldurdp::kRgb10 ? gopext::kRgb10ColorId : gopext::kRgb8ColorId;
+            at<uint64_t>(formats[i], kElementID) = id;
+            at<uint32_t>(formats[i], kElementScore) = id;
+            if (!colors->setObject(formats[i])) {
+                colorsOk = false;
+                break;
+            }
+        }
+        if (!colorsOk)
+            break;
+        bool timingsOk = true;
+        for (unsigned i = 0; i < table.count; ++i) {
+            const auto &mode = table.modes[i];
+            uint8_t data[80]{};
+            gopext::fillIoavTimingData(mode.desc, data);
+            OSObject *timing = ioavTimingWithData(data, 2, 4);
+            OSArray *timingColors = OSArray::withCapacity(2);
+            bool added = timing && timingColors;
+            if (added) {
+                for (unsigned f = 0; f < 2 && added; ++f)
+                    if (gopext::supportsFormat(mode.desc, f))
+                        added = timingColors->setObject(formats[f]);
+                if (added) {
+                    at<uint64_t>(timing, kElementID) = mode.timingId;
+                    at<uint32_t>(timing, kElementScore) = mode.score;
+                    ioavTimingSetColorElements(timing, timingColors);
+                    added = timings->setObject(timing);
+                }
+            }
+            OSSafeReleaseNULL(timing);
+            OSSafeReleaseNULL(timingColors);
             if (!added) {
                 timingsOk = false;
                 break;
             }
         }
-        if (!timingsOk || !fExtModes.count)
+        if (!timingsOk)
             break;
-        const uint32_t serial = fExtSerial ? fExtSerial : ((width << 16) | height);
-        const uint32_t year = 1990u + fExtMfgYear;
-        const uint32_t week = fExtMfgWeek ? fExtMfgWeek : 1u;
-        if (!(appendString(product, "ManufacturerID", fExtMfgCode) &&
-              appendNumber(product, "LegacyManufacturerID", fExtMfgId) &&
-              appendNumber(product, "ProductID", fExtProductId, 32) &&
-              appendNumber(product, "SerialNumber", serial) &&
-              appendString(product, "ProductName", fExtProductName) &&
-              appendNumber(product, "WeekOfManufacture", week) &&
-              appendNumber(product, "YearOfManufacture", year)))
+        char manufacturer[4], name[32];
+        gopext::sanitizeMfgCode(info.mfgCode, manufacturer);
+        gopext::sanitizeProductName(info.productName, name);
+        const uint32_t widthMm = gopext::physicalSize(info.widthMm, gopext::kFallbackWidthMm);
+        const uint32_t heightMm = gopext::physicalSize(info.heightMm, gopext::kFallbackHeightMm);
+        if (!(appendString(product, "ManufacturerID", manufacturer) &&
+              appendNumber(product, "LegacyManufacturerID", info.mfgId ? info.mfgId : 0x1614u) &&
+              appendNumber(product, "ProductID", info.productId ? info.productId : 0x8751u) &&
+              appendNumber(product, "SerialNumber", info.serialNumber ? info.serialNumber : ((width << 16) | height)) &&
+              appendString(product, "ProductName", name) &&
+              appendNumber(product, "WeekOfManufacture", info.mfgWeek ? info.mfgWeek : 1u) &&
+              appendNumber(product, "YearOfManufacture", 1990u + (info.mfgYear ? info.mfgYear : 36u))))
             break;
         if (!(appendDictionary(chromaticity, "Red", point(41943, 21627)) &&
               appendDictionary(chromaticity, "Green", point(19661, 39322)) &&
-              appendDictionary(chromaticity, "Blue", point(9830, 3932))))
-            break;
-        if (!appendNumber(whitePoint, "Gamma", 144179))
+              appendDictionary(chromaticity, "Blue", point(9830, 3932)) &&
+              appendNumber(whitePoint, "Gamma", 144179)))
             break;
         if (!(attributes->setObject("SupportsPQEOTF", kOSBooleanFalse) &&
               attributes->setObject("ProductAttributes", product) &&
@@ -4678,11 +4810,11 @@ bool NativeGopDisplay::publishExternalDisplayAttributes(const gopext::ExtMode &a
               attributes->setObject("DefaultWhitePoint", whitePoint) &&
               attributes->setObject("SupportsStandby", kOSBooleanTrue) &&
               appendNumber(attributes, "ContinuousFrequencySupport", 3) &&
-              appendNumber(attributes, "MaxHorizontalImageSize", (fWidthMM + 5) / 10) &&
-              appendNumber(attributes, "MaxVerticalImageSize", (fHeightMM + 5) / 10) &&
+              appendNumber(attributes, "MaxHorizontalImageSize", (widthMm + 5) / 10) &&
+              appendNumber(attributes, "MaxVerticalImageSize", (heightMm + 5) / 10) &&
               appendNumber(attributes, "NativeFormatHorizontalPixels", width) &&
               appendNumber(attributes, "NativeFormatVerticalPixels", height) &&
-              appendNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(width) << 16) / height)))
+              appendNumber(attributes, "PreciseAspectRatio", (uint64_t(width) << 16) / height)))
             break;
         if (!(appendString(transport, "Upstream", "DisplayPort") && appendString(transport, "Downstream", "DisplayPort")))
             break;
@@ -4693,45 +4825,47 @@ bool NativeGopDisplay::publishExternalDisplayAttributes(const gopext::ExtMode &a
               appendNumber(sourceLimits, "MaxSrcRectTotal", maxSrcTotal) &&
               appendNumber(sourceLimits, "IOMFBMaxCompressedSizeInBytes", 0)))
             break;
-        OSArray *pipeWidths = OSArray::withCapacity(4), *pipeHeights = OSArray::withCapacity(4);
-        if (!pipeWidths || !pipeHeights) {
-            OSSafeReleaseNULL(pipeWidths);
-            OSSafeReleaseNULL(pipeHeights);
-            break;
-        }
         for (unsigned i = 0; i < 4; ++i) {
-            const uint32_t pw = i == 0 ? gopext::kMaxSrcPipeWidth : 0u;
-            const uint32_t ph = i == 0 ? gopext::kMaxSrcPipeHeight : 0u;
-            OSNumber *w = OSNumber::withNumber(pw, 32);
-            OSNumber *h = OSNumber::withNumber(ph, 32);
+            OSNumber *w = OSNumber::withNumber(i == 0 ? gopext::kMaxSrcPipeWidth : 0u, 32);
+            OSNumber *h = OSNumber::withNumber(i == 0 ? gopext::kMaxSrcPipeHeight : 0u, 32);
             if (w) pipeWidths->setObject(w);
             if (h) pipeHeights->setObject(h);
             OSSafeReleaseNULL(w);
             OSSafeReleaseNULL(h);
         }
-        const bool pipeLimits = pipeWidths->getCount() == 4 && pipeHeights->getCount() == 4 &&
-                                sourceLimits->setObject("MaxSrcRectWidthForPipe", pipeWidths) &&
-                                sourceLimits->setObject("MaxSrcRectHeightForPipe", pipeHeights);
-        OSSafeReleaseNULL(pipeWidths);
-        OSSafeReleaseNULL(pipeHeights);
-        if (!pipeLimits)
+        if (!(pipeWidths->getCount() == 4 && pipeHeights->getCount() == 4 &&
+              sourceLimits->setObject("MaxSrcRectWidthForPipe", pipeWidths) &&
+              sourceLimits->setObject("MaxSrcRectHeightForPipe", pipeHeights) &&
+              appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", 4) &&
+              appendNumber(scalingLimits, "RGBLayer_MaxScale", 4) &&
+              appendNumber(numLayers, "MaxNumLayers", 1u, 32)))
             break;
-        if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", 4) &&
-              appendNumber(scalingLimits, "RGBLayer_MaxScale", 4)))
-            break;
-        if (!appendNumber(numLayers, "MaxNumLayers", 1u, 32) || !setProperty("IOMFBNumLayers", numLayers))
-            break;
-        setProperty("IOMFBRGBMultiPlaneSupportKey", kOSBooleanFalse);
-        setProperty("IOMFBRGBSupportsCursorOnSCLregionKey", kOSBooleanFalse);
-        setProperty("IOMFBYUVSupportKey", kOSBooleanFalse);
-        setProperty("IOMFBYUV420UnSupported", kOSBooleanTrue);
-        setProperty("IOMFBYUVPackedUnSupported", kOSBooleanTrue);
-        setProperty("IOMFBUUID", "4E474F50-4449-5350-0000-000000008751");
-        setProperty("external", true);
-        setProperty("primary", 1ULL, 32);
-        done = setProperty("DisplayAttributes", attributes) && setProperty("Transport", transport) &&
-               setProperty("ColorElements", colors) && setProperty("TimingElements", timings) &&
-               setProperty("IOMFBMaxSrcPixels", sourceLimits) && setProperty("IOMFBScalingLimits", scalingLimits);
+        auto setObject = [&](unsigned index, const OSObject *value) {
+            value->retain();
+            properties.next[index] = value;
+        };
+        setObject(ExternalProperties::Attributes, attributes);
+        setObject(ExternalProperties::Transport, transport);
+        setObject(ExternalProperties::Colors, colors);
+        setObject(ExternalProperties::Timings, timings);
+        setObject(ExternalProperties::Source, sourceLimits);
+        setObject(ExternalProperties::Scaling, scalingLimits);
+        setObject(ExternalProperties::Layers, numLayers);
+        setObject(ExternalProperties::Connected, connected ? kOSBooleanTrue : kOSBooleanFalse);
+        properties.next[ExternalProperties::Width] = OSNumber::withNumber(width, 32);
+        properties.next[ExternalProperties::Height] = OSNumber::withNumber(height, 32);
+        properties.next[ExternalProperties::Timing] = OSNumber::withNumber(active.timingId, 32);
+        properties.next[ExternalProperties::RefreshHz] = OSNumber::withNumber(active.refreshHz, 32);
+        properties.next[ExternalProperties::Depth] = OSNumber::withNumber(connected ? (format == baldurdp::kRgb10 ? 10 : 8) : 0, 32);
+        properties.next[ExternalProperties::Format] =
+            OSString::withCString(connected ? (format == baldurdp::kRgb10 ? "ARGB2101010" : "BGRA8") : "disconnected");
+        char modeName[64];
+        snprintf(modeName, sizeof(modeName), "%ux%u@%uHz (%u modes)", width, height, active.refreshHz, table.count);
+        properties.next[ExternalProperties::Mode] = OSString::withCString(connected ? modeName : "disconnected");
+        done = true;
+        for (unsigned i = 0; i < ExternalProperties::Refresh; ++i)
+            if (!properties.next[i])
+                done = false;
     } while (false);
     OSSafeReleaseNULL(attributes);
     OSSafeReleaseNULL(product);
@@ -4743,190 +4877,377 @@ bool NativeGopDisplay::publishExternalDisplayAttributes(const gopext::ExtMode &a
     OSSafeReleaseNULL(numLayers);
     OSSafeReleaseNULL(colors);
     OSSafeReleaseNULL(timings);
-    OSSafeReleaseNULL(timingColors);
-    OSSafeReleaseNULL(color);
-    if (!done || set_digital_out_mode(kColorID, active.timingId) != kIOReturnSuccess) {
-        GOPLOG("external DP: publishExternalDisplayAttributes failed (%s)\n", done ? "set_digital_out_mode" : "property");
+    OSSafeReleaseNULL(pipeWidths);
+    OSSafeReleaseNULL(pipeHeights);
+    for (auto *&color : formats)
+        OSSafeReleaseNULL(color);
+    return done;
+}
+
+bool NativeGopDisplay::publishExternalPlaceholder()
+{
+    ExternalProperties properties;
+    const auto &mode = fExtModes.modes[0];
+    if (!buildExternalProperties(properties, fExtModes, mode, {}, baldurdp::kRgb8, false))
+        return false;
+    properties.snapshot(*this);
+    if (!properties.install(*this)) {
+        properties.restore(*this);
         return false;
     }
-    char modeDesc[64] = {};
-    snprintf(modeDesc, sizeof(modeDesc), "%ux%u@%uHz (%u modes)", width, height, active.refreshHz, fExtModes.count);
-    setProperty("NativeGopExtMode", modeDesc);
-    setProperty("NativeGopRefreshHz", uint64_t(active.refreshHz), 32);
+    at<uint32_t>(this, kDisplayWidth) = mode.desc.hActive;
+    at<uint32_t>(this, kDisplayHeight) = mode.desc.vActive;
+    fActiveTimingID = mode.timingId;
     return true;
 }
 
-void NativeGopDisplay::dpHotplugCallback(void *context, uint32_t generation, uint32_t connected)
+void NativeGopDisplay::dpHotplugCallback(void *context, uint32_t, uint32_t state)
 {
     auto *self = static_cast<NativeGopDisplay *>(context);
-    if (!self)
+    gopcompose::Entry entry(self->fEntries);
+    if (!entry)
         return;
-    __atomic_store_n(&self->fDpPendingGen, generation, __ATOMIC_RELEASE);
-    __atomic_store_n(&self->fDpPendingConn, connected, __ATOMIC_RELEASE);
-    if (self->fDpEvent)
-        self->fDpEvent->interruptOccurred(nullptr, nullptr, 0);
+    if (state == baldurdp::kStopped)
+        __atomic_store_n(&self->fDpStopped, true, __ATOMIC_RELEASE);
+    self->fDpEvent->interruptOccurred(nullptr, nullptr, 0);
 }
 
 void NativeGopDisplay::dpEventAction(OSObject *owner, IOInterruptEventSource *, int)
 {
     auto *self = static_cast<NativeGopDisplay *>(owner);
-    if (self)
+    gopcompose::Entry entry(self->fEntries);
+    if (entry)
         self->handleDpStateChange_gated();
 }
 
 void NativeGopDisplay::dpPollFired(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = static_cast<NativeGopDisplay *>(owner);
-    if (!self || self->fExtDpRegistered)
+    gopcompose::Entry entry(self->fEntries);
+    if (!entry || self->fExtDpRegistered)
         return;
     if (self->tryRegisterDpService()) {
         self->handleDpStateChange_gated();
         return;
     }
-    if (++self->fExtDpPollAttempts < 60 && self->fDpPollTimer)
-        self->fDpPollTimer->setTimeoutMS(500);
-    else
-        GOPLOG("external DP: Sm8750Dp display contract not available after %u checks; idling\n", self->fExtDpPollAttempts);
+    // Continue polling after an instance stops so a late replacement can bind
+    // with the port state retained by the provider.
+    if (++self->fExtDpPollAttempts == 60)
+        GOPLOG("external DP: waiting for a display contract provider\n");
+    self->fDpPollTimer->setTimeoutMS(500);
 }
 
 bool NativeGopDisplay::tryRegisterDpService()
 {
     if (fExtDpRegistered)
         return true;
-    if (!fDpRegisterSymbol || !fDpGetInfoSymbol || !fDpSetModeSymbol)
+    if (!fDpEvent || !fJobDone || !fDpRegisterSymbol || !fDpGetInfoSymbol || !fDpSetModeSymbol)
         return false;
-    if (!fDpService) {
-        OSDictionary *match = IOService::serviceMatching(baldurdp::kDpServiceClass);
-        IOService *dp = match ? IOService::copyMatchingService(match) : nullptr;
-        OSSafeReleaseNULL(match);
-        if (!dp)
-            return false;
-        fDpService = dp;
-    }
+    OSDictionary *match = IOService::serviceMatching(baldurdp::kDpServiceClass);
+    fDpService = match ? IOService::copyMatchingService(match) : nullptr;
+    OSSafeReleaseNULL(match);
+    if (!fDpService)
+        return false;
+    fExtWindow.ownerId = 0;
+    fExtWindow.flags = 0;
     const IOReturn rc = fDpService->callPlatformFunction(
-        fDpRegisterSymbol, false, reinterpret_cast<void *>(&NativeGopDisplay::dpHotplugCallback), this, nullptr, nullptr);
-    if (rc != kIOReturnSuccess)
+        fDpRegisterSymbol, false, &fExtWindow, reinterpret_cast<void *>(sizeof(fExtWindow)), nullptr, nullptr);
+    if (rc != kIOReturnSuccess || !fExtWindow.ownerId) {
+        OSSafeReleaseNULL(fDpService);
         return false;
+    }
+    fExtAllocationReleasable = false;
     fExtDpRegistered = true;
+    fExtDpPollAttempts = 0;
     if (fDpPollTimer)
         fDpPollTimer->cancelTimeout();
-    // Pre-register our dedicated external scanout base so the very first plug scans 0xfde20000 cleanly (no portrait flash).
-    baldurdp::BaldurDpModeRequest preReq{};
-    preReq.size = sizeof(preReq);
-    preReq.version = baldurdp::kContractVersion;
-    preReq.modeIndex = baldurdp::kKeepActiveMode;
-    preReq.fbIova = static_cast<uint32_t>(fExtBasePhys);
-    (void)fDpService->callPlatformFunction(fDpSetModeSymbol, false, &preReq, nullptr, nullptr, nullptr);
-    GOPLOG("external DP: subscribed to Sm8750Dp hotplug (scanout base %#llx, %llu MiB)\n", fExtBasePhys, fExtMaxBytes >> 20);
+    GOPLOG("external DP: registered window %#llx +%#llx, kind %u owner %u\n",
+           fExtBasePhys, fExtMaxBytes, fExtWindow.kind, fExtWindow.ownerId);
     return true;
+}
+
+bool NativeGopDisplay::unregisterDpService()
+{
+    if (!fExtDpRegistered)
+        return true;
+    auto registration = fExtWindow;
+    registration.callback = nullptr;
+    registration.context = nullptr;
+    registration.flags = 0;
+    const IOReturn rc = fDpService->callPlatformFunction(
+        fDpRegisterSymbol, false, &registration, reinterpret_cast<void *>(sizeof(registration)), nullptr, nullptr);
+    if (rc == kIOReturnSuccess && (registration.flags & baldurdp::kMayRelease))
+        fExtAllocationReleasable = true;
+    fExtWindow.ownerId = 0;
+    fExtDpRegistered = false;
+    return rc == kIOReturnSuccess;
 }
 
 void NativeGopDisplay::applyExtDisconnect_gated()
 {
-    if (!fExtConnected)
-        return;
+    const bool notify = fExtConnected;
+    const bool hadModes = fExtActiveDpMode != baldurdp::kKeepActiveMode;
     fExtConnected = false;
+    beginModeSwitch();
+    releaseExternalLayers();
     fExtActiveDpMode = baldurdp::kKeepActiveMode;
-    setProperty("NativeGopExtConnected", kOSBooleanFalse);
-    setProperty("NativeGopExtMode", "disconnected");
-    hotPlug_notify(0);
-    beginModeSwitch(true);
-    clearExternalScanout(static_cast<uint32_t>(fVideo.v_rowBytes), static_cast<uint32_t>(fVideo.v_height));
-    endModeSwitch(false);
-    // Drain any swaps still queued in kSwapQueue while fExtConnected == false and reconcile idle state.
+    fExtActiveFormat = baldurdp::kInvalidFormat;
+    fExtGeneration = 0;
+    fExtIdentity = {};
+    fExtModes = gopext::fallbackExtModes(fExtMaxBytes);
+    const auto &placeholder = fExtModes.modes[0];
+    fActiveTimingID = placeholder.timingId;
+    fVideo.v_width = placeholder.desc.hActive;
+    fVideo.v_height = placeholder.desc.vActive;
+    fVideo.v_rowBytes = placeholder.rowBytes;
+    fScanoutFormat = gopcompose::ScanoutFormat::Rgb8;
+    fWidthMM = gopext::kFallbackWidthMm;
+    fHeightMM = gopext::kFallbackHeightMm;
+    __atomic_store_n(&fRefreshHz, placeholder.refreshHz, __ATOMIC_RELEASE);
+    __atomic_store_n(&fCalibratedPeriodAbs, 0, __ATOMIC_RELEASE);
+    if (hadModes && (fEntries.closed() || !publishExternalPlaceholder())) {
+        removeProperty("TimingElements");
+        removeProperty("ColorElements");
+        removeProperty("DisplayAttributes");
+        removeProperty("DPTimingModeId");
+        removeProperty("IOMFBDisplayRefresh");
+        setProperty("NativeGopExtConnected", kOSBooleanFalse);
+        setProperty("NativeGopExtMode", "disconnected");
+        setProperty("NativeGopExtFormat", "disconnected");
+        setProperty("NativeGopExtBpc", 0ULL, 32);
+    }
+    if (notify)
+        hotPlug_notify(0);
+    // Complete remaining ready requests without admitting new copies or enabling VBL.
     swap_begin_gated();
     wakeSwapWaiters();
-    if (fVBL)
-        fVBL->cancelTimeout();
     fVblStopped = true;
     fVBLDue = 0;
-    GOPLOG("external DP: disconnected (hot plug 0, VBL stopped)\n");
 }
 
-void NativeGopDisplay::applyExtConnect_gated(const baldurdp::BaldurDpDisplayInfo &info)
+IOReturn NativeGopDisplay::switchExternalMode(const gopext::ExtModeTable &table, const gopext::ExtMode &mode,
+                                              const baldurdp::BaldurDpDisplayInfo &info, uint8_t format)
 {
-    const gopext::ExtModeTable nextModes = gopext::buildExtModes(info, fExtMaxBytes, kTimingID);
-    if (!nextModes.count) {
-        GOPLOG("external DP: none of %u EDID modes fit %llu-byte scanout window; staying unplugged\n",
-               info.modeCount, fExtMaxBytes);
-        applyExtDisconnect_gated();
-        return;
+    if (!fExtDpRegistered || !gopext::supportsFormat(mode.desc, format) ||
+        (format == baldurdp::kRgb10 && fExtWindow.kind != baldurdp::kReservedWindow) ||
+        !baldurdp::validFrame(fExtWindow, mode.desc.hActive, mode.desc.vActive, mode.rowBytes))
+        return kIOReturnBadArgument;
+    ExternalProperties properties;
+    if (!buildExternalProperties(properties, table, mode, info, format, true))
+        return kIOReturnNoResources;
+    properties.snapshot(*this);
+    baldurdp::BaldurDpModeRequest request{sizeof(request), baldurdp::kContractVersion, fExtWindow.ownerId,
+                                       info.generation, 0, mode.dpModeIndex, format};
+    baldurdp::Transaction transaction{};
+    const bool wasConnected = fExtConnected;
+    const bool sameGeneration = wasConnected && fExtGeneration == info.generation;
+    bool preserve = false;
+    bool sameSink = sameGeneration;
+    const bool sameGeometry = fVideo.v_width == mode.desc.hActive && fVideo.v_height == mode.desc.vActive &&
+                              fVideo.v_rowBytes == mode.rowBytes;
+    const auto target = format == baldurdp::kRgb10 ? gopcompose::ScanoutFormat::Rgb10 : gopcompose::ScanoutFormat::Rgb8;
+    IOReturn error = kIOReturnError;
+    uint32_t failureStage = 0;
+    const auto outcome = gopdp::runTransaction(
+        [&](uint32_t operation) {
+            if (fEntries.closed() && operation != baldurdp::kCommit && operation != baldurdp::kAbort &&
+                operation != baldurdp::kDiscard) {
+                if (!failureStage) {
+                    error = kIOReturnOffline;
+                    failureStage = operation;
+                }
+                return false;
+            }
+            const bool stoppingAbort = fEntries.closed() && operation == baldurdp::kAbort;
+            if (stoppingAbort)
+                operation = baldurdp::kDiscard;
+            request.operation = operation;
+            const IOReturn rc = fDpService->callPlatformFunction(
+                fDpSetModeSymbol, false, &request, reinterpret_cast<void *>(sizeof(request)),
+                &transaction, reinterpret_cast<void *>(sizeof(transaction)));
+            if (rc != kIOReturnSuccess && !failureStage) {
+                error = rc;
+                failureStage = operation;
+            }
+            return rc == kIOReturnSuccess && !stoppingAbort;
+        },
+        [&] { beginModeSwitch(); },
+        [&] {
+            if (fEntries.closed())
+                return gopdp::Pixels::Untouched;
+            preserve = wasConnected && sameGeometry && (transaction.flags & baldurdp::kMayPreserveFrame);
+            sameSink = sameSink || preserve;
+            if (preserve && target == fScanoutFormat)
+                return gopdp::Pixels::Untouched;
+            initDynamicScanout();
+            gopdp::replaceFrame(fScanout, mode.rowBytes, mode.desc.vActive, target, preserve);
+            __asm__ volatile("dsb sy" ::: "memory");
+            return gopdp::Pixels::Modified;
+        },
+        [&] {
+            fExtRefreshCandidate = &table;
+            const bool ok = properties.install(*this);
+            if (!ok) failureStage = baldurdp::kPublish;
+            fExtRefreshCandidate = nullptr;
+            return ok;
+        },
+        [&] { return properties.restore(*this); },
+        [&] {
+            // A retained IOSurface is readable only while this generation still
+            // holds the family's layer. Reconstruct only the complete old picture.
+            Job job;
+            fPipe.snapshot(job);
+            bool covered = false;
+            if (!sameGeneration || !fCompleteFrameContent || job.content != fCompleteFrameContent ||
+                !waitJobSources(job, covered))
+                return false;
+            job.kind = Job::kFull;
+            job.serial = 0;
+            gopcompose::Plan full;
+            full.count = 1;
+            full.full = true;
+            full.rect[0] = gopcompose::panelRect(fVideo.v_width, fVideo.v_height);
+            auto *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
+            auto *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
+            gopcompose::Overlay overlay;
+            overlayOf(cursor, job.x1, job.y1, &overlay);
+            const auto onPanel = gopcompose::overlayOnPanel(overlay, fVideo.v_width, fVideo.v_height);
+            bool copied = false;
+            return !compose(full, job, base, cursor, overlay, onPanel, &copied) && copied;
+        });
+    if (outcome != gopdp::Outcome::Committed) {
+        GOPLOG("external DP: mode %u format %u failed at stage %u (%#x, outcome %u)\n",
+               mode.dpModeIndex, format, failureStage, error, static_cast<unsigned>(outcome));
+        if (sameGeneration && (outcome == gopdp::Outcome::Restored || outcome == gopdp::Outcome::Rejected)) {
+            if (outcome == gopdp::Outcome::Restored) {
+                endModeSwitch();
+                if (fDisplayOn)
+                    swap_begin_gated();
+            }
+        } else {
+            applyExtDisconnect_gated();
+        }
+        return error;
     }
-    if (fExtConnected && info.generation == fExtGeneration)
-        return;
-    if (fExtConnected)
-        hotPlug_notify(0);
 
-    beginModeSwitch(true);
-    fExtModes = nextModes;
-    const gopext::ExtMode &initMode = fExtModes.modes[fExtModes.initialIdx];
-    fWidthMM = (info.widthMm >= 50u && info.widthMm <= 2000u) ? info.widthMm : gopext::kFallbackWidthMm;
-    fHeightMM = (info.heightMm >= 50u && info.heightMm <= 2000u) ? info.heightMm : gopext::kFallbackHeightMm;
-    fExtMfgId = info.mfgId ? info.mfgId : 0x1614u;
-    fExtProductId = info.productId ? info.productId : 0x8751u;
-    fExtSerial = info.serialNumber;
-    fExtMfgWeek = info.mfgWeek;
-    fExtMfgYear = info.mfgYear;
-    gopext::sanitizeMfgCode(info.mfgCode, fExtMfgCode);
-    gopext::sanitizeProductName(info.productName, fExtProductName);
-
-    fVideo.v_width = initMode.desc.hActive;
-    fVideo.v_height = initMode.desc.vActive;
-    fVideo.v_rowBytes = initMode.rowBytes;
+    fExtModes = table;
+    fExtIdentity = info;
+    fExtGeneration = info.generation;
+    fExtActiveDpMode = mode.dpModeIndex;
+    fExtActiveFormat = format;
+    fScanoutFormat = target;
+    fExtConnected = true;
+    fActiveTimingID = mode.timingId;
+    fVideo.v_width = mode.desc.hActive;
+    fVideo.v_height = mode.desc.vActive;
+    fVideo.v_rowBytes = mode.rowBytes;
     fVideo.v_depth = 32;
+    at<uint32_t>(this, kDisplayWidth) = mode.desc.hActive;
+    at<uint32_t>(this, kDisplayHeight) = mode.desc.vActive;
+    fWidthMM = gopext::physicalSize(info.widthMm, gopext::kFallbackWidthMm);
+    fHeightMM = gopext::physicalSize(info.heightMm, gopext::kFallbackHeightMm);
     fLastShape = 0;
-    __atomic_store_n(&fRefreshHz, initMode.refreshHz, __ATOMIC_RELEASE);
+    __atomic_store_n(&fRefreshHz, mode.refreshHz, __ATOMIC_RELEASE);
     __atomic_fetch_add(&fRefreshModeGen, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&fCalibratedPeriodAbs, 0, __ATOMIC_RELEASE);
-    clearExternalScanout(initMode.rowBytes, initMode.desc.vActive);
-
-    if (fDpService && fDpSetModeSymbol) {
-        baldurdp::BaldurDpModeRequest req{};
-        req.size = sizeof(req);
-        req.version = baldurdp::kContractVersion;
-        req.modeIndex = initMode.dpModeIndex;
-        req.fbIova = static_cast<uint32_t>(fExtBasePhys);
-        req.fbWidth = initMode.desc.hActive;
-        req.fbHeight = initMode.desc.vActive;
-        req.fbStride = initMode.rowBytes;
-        const IOReturn setRc = fDpService->callPlatformFunction(fDpSetModeSymbol, false, &req, nullptr, nullptr, nullptr);
-        if (setRc != kIOReturnSuccess)
-            GOPLOG("external DP: BaldurDpSetMode(idx=%u %ux%u) returned %#x\n",
-                   initMode.dpModeIndex, initMode.desc.hActive, initMode.desc.vActive, setRc);
+    if (!sameSink)
+        releaseExternalLayers();
+    fPanel.current = false;
+    fCompleteFrameContent = 0;
+    endModeSwitch();
+    if (sameSink && (!sameGeometry || !preserve)) {
+        Job redraw;
+        if (fPipe.forcedRefreshJob(&redraw))
+            queueRefresh(redraw);
     }
-    fExtActiveDpMode = initMode.dpModeIndex;
-    fExtGeneration = info.generation;
-    fExtConnected = true;
-    endModeSwitch(false);
+    if (!wasConnected || !sameGeneration)
+        hotPlug_notify(1);
+    if (fDisplayOn)
+        swap_begin_gated();
+    GOPLOG("external DP: mode %u gen %u %ux%u@%u Hz RGB%u stride %u\n", mode.dpModeIndex, info.generation,
+           mode.desc.hActive, mode.desc.vActive, mode.refreshHz, format == baldurdp::kRgb10 ? 10u : 8u, mode.rowBytes);
+    return kIOReturnSuccess;
+}
 
-    if (!publishExternalDisplayAttributes(initMode)) {
+void NativeGopDisplay::applyExtConnect_gated(const baldurdp::BaldurDpDisplayInfo &info, uint32_t preferredIndex)
+{
+    if (fExtConnected && info.generation == fExtGeneration)
+        return;
+    // Keep old timing IDs invalid even when the next service instance sees the same EDID.
+    static uint32_t nextTiming = kTimingID;
+    uint32_t first = __atomic_load_n(&nextTiming, __ATOMIC_RELAXED);
+    while (first <= UINT32_MAX - baldurdp::kMaxModes &&
+           !__atomic_compare_exchange_n(&nextTiming, &first, first + baldurdp::kMaxModes, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    if (first > UINT32_MAX - baldurdp::kMaxModes) {
         applyExtDisconnect_gated();
         return;
     }
-    setProperty("NativeGopExtConnected", kOSBooleanTrue);
-    hotPlug_notify(1);
-    // Resume VBL immediately on reconnect if WindowServer kept the display powered on across unplug/replug.
-    if (fDisplayOn && (fVblStopped || fVblIdle))
-        swap_begin_gated();
-    GOPLOG("external DP: connected \"%s\" (%s) gen=%u %ux%u@%uHz stride=%u (%u modes, hot plug 1)\n",
-           fExtProductName, fExtMfgCode, info.generation, initMode.desc.hActive, initMode.desc.vActive,
-           initMode.refreshHz, initMode.rowBytes, fExtModes.count);
+    const gopext::ExtModeTable table = gopext::buildExtModes(info, fExtMaxBytes, first);
+    if (!table.count) {
+        applyExtDisconnect_gated();
+        return;
+    }
+    unsigned selected = table.initialIdx;
+    for (unsigned i = 0; i < table.count; ++i)
+        if (table.modes[i].dpModeIndex == preferredIndex) {
+            selected = i;
+            break;
+        }
+    const auto &mode = table.modes[selected];
+    const uint8_t format = info.state == baldurdp::kActive && info.activeModeIdx == mode.dpModeIndex &&
+                           gopext::supportsFormat(mode.desc, info.activeFormat) ? info.activeFormat : mode.desc.preferredFormat;
+    if (switchExternalMode(table, mode, info, format) != kIOReturnSuccess && fExtConnected && info.generation != fExtGeneration)
+        applyExtDisconnect_gated();
 }
 
 void NativeGopDisplay::handleDpStateChange_gated()
 {
-    if (!fExternalDp || !fDpService || !fDpGetInfoSymbol)
+    if (!fExternalDp || !fExtDpRegistered)
         return;
+    if (__atomic_exchange_n(&fDpStopped, false, __ATOMIC_ACQ_REL)) {
+        applyExtDisconnect_gated();
+        fExtDpRegistered = false;
+        fExtWindow.ownerId = 0;
+        OSSafeReleaseNULL(fDpService);
+        if (fDpPollTimer)
+            fDpPollTimer->setTimeoutMS(500);
+        return;
+    }
     baldurdp::BaldurDpDisplayInfo info{};
     info.size = sizeof(info);
     info.version = baldurdp::kContractVersion;
-    const IOReturn rc = fDpService->callPlatformFunction(fDpGetInfoSymbol, false, &info, nullptr, nullptr, nullptr);
-    if (rc != kIOReturnSuccess)
+    uint32_t preferred = baldurdp::kKeepActiveMode;
+    const IOReturn rc = fDpService->callPlatformFunction(fDpGetInfoSymbol, false, &info,
+        reinterpret_cast<void *>(sizeof(info)), reinterpret_cast<void *>(uintptr_t(fExtWindow.ownerId)), &preferred);
+    if (rc == kIOReturnBusy)
         return;
-    if (!info.connected)
+    if (rc != kIOReturnSuccess || !gopext::validDisplayInfo(info) || info.state == baldurdp::kDisconnected) {
         applyExtDisconnect_gated();
-    else
-        applyExtConnect_gated(info);
+        return;
+    }
+    if (info.state == baldurdp::kPending || info.state == baldurdp::kActive)
+        applyExtConnect_gated(info, preferred);
+}
+
+IOReturn NativeGopDisplay::externalModeAction(OSObject *owner, void *colorId, void *timingId, void *, void *)
+{
+    auto *self = static_cast<NativeGopDisplay *>(owner);
+    if (self->fEntries.closed())
+        return kIOReturnOffline;
+    const uint32_t id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(timingId));
+    const auto format = gopext::colorFormat(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(colorId)));
+    const auto *mode = gopext::findExtModeByTimingId(self->fExtModes, id);
+    if (!mode || !gopext::supportsFormat(mode->desc, format))
+        return kIOReturnBadArgument;
+    if (!self->fExtConnected)
+        return mode->dpModeIndex == baldurdp::kKeepActiveMode ? kIOReturnSuccess : kIOReturnOffline;
+    if (self->fModeSwitchPause)
+        return kIOReturnBusy;
+    if (id == self->fActiveTimingID && format == self->fExtActiveFormat)
+        return kIOReturnSuccess;
+    // The mode lives in the current table, which is replaced only after this transaction commits.
+    return self->switchExternalMode(self->fExtModes, *mode, self->fExtIdentity, format);
 }
 
 // IOMobileFramebufferLegacy::get_timing_attributes_gated (27.3 slot 423): the family's own fills 1/60 s whatever the mode; this one
@@ -4936,7 +5257,8 @@ IOReturn NativeGopDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttri
     uint64_t *words = reinterpret_cast<uint64_t *>(attributes);
     auto nsToAbs = [](uint64_t ns) { uint64_t abs = 0; nanoseconds_to_absolutetime(ns, &abs); return abs; };
     if (fExternalDp) {
-        const gopext::RefreshBounds bounds = gopext::extRefreshBounds(fExtModes, fExtConnected);
+        const auto &table = fExtRefreshCandidate ? *fExtRefreshCandidate : fExtModes;
+        const gopext::RefreshBounds bounds = gopext::extRefreshBounds(table, fExtRefreshCandidate || fExtConnected);
         if (!words || !gopext::rangeRefreshAttributes(bounds.minHz, bounds.maxHz, nsToAbs, words))
             return 0;
         if (++fTimingAttributeCalls <= 6)
@@ -4955,56 +5277,18 @@ IOReturn NativeGopDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttri
 // The mode of a color and a timing element (the IDs published above); supports runtime switching across discrete refresh rates.
 IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned int timingID)
 {
+    gopcompose::Entry entry(fEntries);
+    if (!entry)
+        return kIOReturnOffline;
+    if (fExternalDp) {
+        auto *loop = getWorkLoop();
+        if (!loop)
+            return kIOReturnNotReady;
+        return loop->runAction(externalModeAction, this, reinterpret_cast<void *>(uintptr_t(colorID)),
+                               reinterpret_cast<void *>(uintptr_t(timingID)));
+    }
     if (colorID != kColorID)
         return kIOReturnBadArgument;
-    if (fExternalDp) {
-        const gopext::ExtMode *spec = gopext::findExtModeByTimingId(fExtModes, timingID);
-        if (!spec)
-            return kIOReturnBadArgument;
-        const bool geomChanged = spec->desc.hActive != fVideo.v_width || spec->desc.vActive != fVideo.v_height ||
-                                 spec->rowBytes != fVideo.v_rowBytes || spec->dpModeIndex != fExtActiveDpMode;
-        const uint32_t oldHz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
-        if (geomChanged || spec->refreshHz != oldHz) {
-            beginModeSwitch(false);
-            fVideo.v_width = spec->desc.hActive;
-            fVideo.v_height = spec->desc.vActive;
-            fVideo.v_rowBytes = spec->rowBytes;
-            fVideo.v_depth = 32;
-            fLastShape = 0;
-            __atomic_store_n(&fRefreshHz, spec->refreshHz, __ATOMIC_RELEASE);
-            __atomic_fetch_add(&fRefreshModeGen, 1u, __ATOMIC_RELEASE);
-            __atomic_store_n(&fCalibratedPeriodAbs, 0, __ATOMIC_RELEASE);
-            clearExternalScanout(spec->rowBytes, spec->desc.vActive);
-            if (fExtConnected && fDpService && fDpSetModeSymbol && spec->dpModeIndex != baldurdp::kKeepActiveMode) {
-                baldurdp::BaldurDpModeRequest req{};
-                req.size = sizeof(req);
-                req.version = baldurdp::kContractVersion;
-                req.modeIndex = spec->dpModeIndex;
-                req.fbIova = static_cast<uint32_t>(fExtBasePhys);
-                req.fbWidth = spec->desc.hActive;
-                req.fbHeight = spec->desc.vActive;
-                req.fbStride = spec->rowBytes;
-                const IOReturn setRc = fDpService->callPlatformFunction(fDpSetModeSymbol, false, &req, nullptr, nullptr, nullptr);
-                if (setRc == kIOReturnSuccess)
-                    fExtActiveDpMode = spec->dpModeIndex;
-                else
-                    GOPLOG("external DP: mode switch BaldurDpSetMode(idx=%u) returned %#x\n", spec->dpModeIndex, setRc);
-            }
-            endModeSwitch(false);
-            (void)iomfbSetDisplayRefreshProperties(this);
-            setProperty("NativeGopRefreshHz", uint64_t(spec->refreshHz), 32);
-            GOPLOG("external DP set_digital_out_mode: timingID=%u -> %ux%u@%uHz (dpIdx=%u)\n",
-                   timingID, spec->desc.hActive, spec->desc.vActive, spec->refreshHz, spec->dpModeIndex);
-        }
-        at<uint32_t>(this, kDisplayWidth) = spec->desc.hActive;
-        at<uint32_t>(this, kDisplayHeight) = spec->desc.vActive;
-        setProperty("DisplayWidth", uint64_t(spec->desc.hActive), 32);
-        setProperty("DisplayHeight", uint64_t(spec->desc.vActive), 32);
-        if (!setProperty("DPTimingModeId", timingID, 32))
-            return kIOReturnNoResources;
-        fActiveTimingID = timingID;
-        return kIOReturnSuccess;
-    }
     const goprefresh::RefreshMode *spec = goprefresh::findRefreshModeByTimingId(fRefreshModes, fRefreshModeCount, timingID);
     if (!spec)
         return kIOReturnBadArgument;

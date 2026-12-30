@@ -357,6 +357,9 @@ static void testFormat()
   CHECK(flippableBgra(a));
   const Format x = decodeFormat(0x000236ff, 0x03020001);   // XRGB8888: alpha byte ignored
   CHECK(std::strcmp(x.order, "BGRX") == 0 && !x.alpha && flippableBgra(x));
+  const Format dx = decodeFormat(0x000277ff, 0x03020001);
+  CHECK(dx.dx && dx.bpp == 4 && dx.bits[0] == 10 && dx.bits[1] == 10 && dx.bits[2] == 10 && dx.bits[3] == 2);
+  CHECK(std::strcmp(dx.order, "BGRA") == 0 && !flippableBgra(dx));
   const Format rgba = decodeFormat(0x000237ff, 0x03010002);   // memory R, G, B, A: not macOS's 'BGRA'
   CHECK(std::strcmp(rgba.order, "RGBA") == 0 && !flippableBgra(rgba));
   const Format ubwc = decodeFormat(0x800237ffu, 0x03020001);
@@ -580,7 +583,7 @@ static void testSmmu()
     CHECK(s.count == 1 && s.found[0].group == 5 && s.found[0].bank.read);
     CHECK(route(s) == Route::bankOff);
     CHECK(ttbr0Base(s.found[0].bank) == 0x9e000000ull && tcrT0sz(s.found[0].bank.tcr) == 32 && tcrGranuleKiB(32) == 4);
-    CHECK(m.bankLoads() == 7);
+    CHECK(m.bankLoads() == 8);
   }
   {
     Smmu m(0x1e5);   // translation on
@@ -608,7 +611,7 @@ static void testSmmu()
     Smmu m(0);
     m.regs[0x24] = 0xe0000053;            // 64 KiB pages: refused
     const SmmuSurvey s = surveySmmu(2, [&](uint32_t off) { return m.rd(off); });
-    CHECK(s.error != nullptr && route(s) == Route::unread && s.loads == 3);
+    CHECK(s.error != nullptr && route(s) == Route::unread && s.loads == 4);
   }
   CHECK(smrCovers(0x80020800, 0x802) && smrCovers(0x80020800, 0x800) && !smrCovers(0x80020800, 0x801));
   CHECK(std::strcmp(cbarType(0x0001f000), "stage 1, stage 2 bypass") == 0);

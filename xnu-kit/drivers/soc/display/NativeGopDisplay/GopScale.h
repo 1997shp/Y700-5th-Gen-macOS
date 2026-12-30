@@ -84,8 +84,14 @@ inline Axis axis(int32_t d, int32_t origin, int32_t length, int32_t start, int32
   return {lo, lo + 1, uint32_t(p & 255)};
 }
 
-inline uint32_t lerp(uint32_t a, uint32_t b, uint32_t w)
+inline uint32_t lerp(uint32_t a, uint32_t b, uint32_t w, gopcompose::ScanoutFormat target = gopcompose::ScanoutFormat::Rgb8)
 {
+  if (target == gopcompose::ScanoutFormat::Rgb10) {
+    const auto channel = [&](unsigned shift) {
+      return ((a >> shift & 1023) * (256 - w) + (b >> shift & 1023) * w + 128) >> 8;
+    };
+    return gopcompose::packRgb10(channel(20), channel(10), channel(0));
+  }
   const uint32_t rb = ((((a & 0x00ff00ffu) * (256 - w) + (b & 0x00ff00ffu) * w + 0x00800080u) >> 8) & 0x00ff00ffu);
   const uint32_t gg = ((((a & 0x0000ff00u) * (256 - w) + (b & 0x0000ff00u) * w + 0x00008000u) >> 8) & 0x0000ff00u);
   return 0xff000000u | rb | gg;
@@ -96,20 +102,21 @@ struct Rows {
   int32_t ya = -1, yb = -1;
 };
 
-inline void loadRow(uint32_t *out, void *raw, const RowSource &s, uint32_t y, const Tables &t)
+inline void loadRow(uint32_t *out, void *raw, const RowSource &s, uint32_t y, const Tables &t, gopcompose::ScanoutFormat target)
 {
   const size_t n = size_t(s.width) * gopcompose::bytesPerPixel(s.format);
   memcpy(raw, s.bytes + uint64_t(y) * s.rowBytes, n);
-  gopcompose::convertSpan(s.format, raw, out, s.width, t);
+  gopcompose::convertSpan(s.format, raw, out, s.width, t, target);
 }
 
 // xmap is indexed by panel x and prepared once per worker; raw holds s.width * 8 bytes.
 // Rows are retained across output rows so an upscaled source row is not re-read for each output row.
 inline void row(uint32_t *out, void *raw, int32_t y, int32_t x0, int32_t x1, const RowSource &s,
-                const BaseGeometry &g, const Axis *xmap, Rows &cache, const Tables &t)
+                const BaseGeometry &g, const Axis *xmap, Rows &cache, const Tables &t,
+                gopcompose::ScanoutFormat target = gopcompose::ScanoutFormat::Rgb8)
 {
   for (int32_t x = x0; x < x1; ++x)
-    out[x] = gopcompose::kBlack;
+    out[x] = gopcompose::black(target);
   if (y < g.destination.y || y >= g.destination.bottom())
     return;
   const int32_t left = int32_t(gopcompose::max64(x0, g.destination.x));
@@ -126,22 +133,22 @@ inline void row(uint32_t *out, void *raw, int32_t y, int32_t x0, int32_t x1, con
       cache.ya = cache.yb;
       cache.yb = q;
     } else {
-      loadRow(cache.a, raw, s, yy.lo, t);
+      loadRow(cache.a, raw, s, yy.lo, t, target);
       cache.ya = int32_t(yy.lo);
     }
   }
   const uint32_t *second = cache.a;
   if (yy.hi != yy.lo) {
     if (cache.yb != int32_t(yy.hi)) {
-      loadRow(cache.b, raw, s, yy.hi, t);
+      loadRow(cache.b, raw, s, yy.hi, t, target);
       cache.yb = int32_t(yy.hi);
     }
     second = cache.b;
   }
   for (int32_t x = left; x < right; ++x) {
     const Axis xx = xmap[x];
-    out[x] = lerp(lerp(cache.a[xx.lo], cache.a[xx.hi], xx.weight),
-                  lerp(second[xx.lo], second[xx.hi], xx.weight), yy.weight);
+    out[x] = lerp(lerp(cache.a[xx.lo], cache.a[xx.hi], xx.weight, target),
+                  lerp(second[xx.lo], second[xx.hi], xx.weight, target), yy.weight, target);
   }
 }
 

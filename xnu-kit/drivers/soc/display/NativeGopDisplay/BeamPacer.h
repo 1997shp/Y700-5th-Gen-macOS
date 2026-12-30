@@ -10,7 +10,7 @@
 
 namespace gopbeam {
 
-// What Sm8750Dp reads of an INTF timing engine ("BaldurDpScanLine", shared layout with drivers/soc/dp/BaldurDpDisplayContract.h).
+// What Sm8750Dp reads of an INTF timing engine through "BaldurDpScanLine".
 struct ScanLine {
   uint32_t valid = 0;
   uint32_t frame = 0;    // INTF_FRAME_COUNT

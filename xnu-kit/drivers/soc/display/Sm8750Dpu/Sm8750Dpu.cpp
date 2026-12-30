@@ -34,6 +34,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
+#include <BaldurDisplaySmmu.h>
 #include "DpuSurvey.h"
 #include "DpuAhbVote.h"
 #include "DpuColdLink.h"
@@ -142,15 +143,23 @@ uintptr_t pageVa(uint64_t pa)
   return gPages[gPageCount++].va;
 }
 
-uint32_t load(uint64_t pa)
+bool loadChecked(uint64_t pa, uint32_t &word)
 {
   const uintptr_t va = pageVa(pa);
   if (!va) {
     ++gMapFailures;
-    return 0xffffffffu;
+    return false;
   }
   ++gLoads;
-  return rd32(va + uintptr_t(pa & 0xfff));
+  word = rd32(va + uintptr_t(pa & 0xfff));
+  return true;
+}
+
+uint32_t load(uint64_t pa)
+{
+  uint32_t word = 0xffffffffu;
+  loadChecked(pa, word);
+  return word;
 }
 
 uint64_t load64(uint64_t pa) { return uint64_t(load(pa)) | uint64_t(load(pa + 4)) << 32; }
@@ -340,11 +349,11 @@ void reportPipes(const Survey &s)
       else if (!v.fromSplash[r])
         snprintf(where, sizeof where, " [not the splash]");
       const Format &f = v.fmt[r];
-      note("pipe %s rect %u: %ux%u @%u,%u -> %ux%u @%u,%u addr %08x stride %u format %08x unpack %08x '%s' %u%u%u%u %u B %s%s%s%s",
+      note("pipe %s rect %u: %ux%u @%u,%u -> %ux%u @%u,%u addr %08x stride %u format %08x unpack %08x '%s' %u%u%u%u %u B %s%s%s%s%s",
            kPipes[i].name, r, v.src[r].w, v.src[r].h, v.srcPos[r].w, v.srcPos[r].h, v.out[r].w, v.out[r].h, v.outPos[r].w,
            v.outPos[r].h, v.addr[r], v.stride[r], r ? p.format1 : p.format, r ? p.unpack1 : p.unpack, f.order, f.bits[2], f.bits[0],
            f.bits[1], f.bits[3], f.bpp, frameFormatName(f.frameFormat), f.alpha ? " alpha" : " opaque",
-           flippableBgra(f) ? " flippable" : "", where);
+           f.dx ? " DX" : "", flippableBgra(f) ? " flippable" : "", where);
     }
     note("pipe %s: multirect %08x (%s) op %08x/%08x src1 %08x src2 %08x src3 %08x ystride1 %08x const %08x fetch %08x ubwc %08x "
          "ubwc-err %08x qos %08x sw-status %08x",
@@ -801,9 +810,15 @@ void Sm8750Dpu::run()
   if (gArgs.smmu) {
     stage(3, gArgs.smmu >= 3 ? "SMMU streams 0x800-0x803, their bank and its translation of the splash (read only)"
                              : "SMMU streams 0x800-0x803 and their bank (read only)");
-    m = surveySmmu(gArgs.smmu, [](uint32_t off) { return load(kSmmu + off); });
+    baldur_display_smmu::Permit permit;
+    if (baldur_display_smmu::acquireRead(permit)) {
+      m = surveySmmuChecked(gArgs.smmu, [](uint32_t off, uint32_t &word) { return loadChecked(kSmmu + off, word); });
+    } else {
+      m.error = "the display SMMU is being changed";
+    }
     reportSmmu(m);
-    if (gArgs.smmu >= 3 && !m.error) reportWalk(m);
+    if (gArgs.smmu >= 3 && !m.error && permit.context != baldur_display_smmu::Context::unknown) reportWalk(m);
+    baldur_display_smmu::release(permit);
   }
   Refresh r;
   char summary[240] = "gate closed";
