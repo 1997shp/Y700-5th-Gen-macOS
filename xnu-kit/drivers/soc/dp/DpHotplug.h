@@ -8,10 +8,11 @@ namespace sm8750dp {
 
 enum class DpHotplugStatus : uint8_t {
   Disconnected, Active, InvalidPinLanes, EdidAuxError, BadEdid, TrainFailed, NoMode, StreamFailed,
-  NoSink, UnsupportedTopology,
+  NoSink, UnsupportedTopology, Pending,
 };
 
 constexpr uint32_t kDpSinkCount = 0x200;
+constexpr uint32_t kDpDownstreamPort0 = 0x080;
 constexpr size_t kDpHpdIrqBytes = 8; // DPCD 0x200–0x207
 constexpr size_t kDpEdidAuxChunk = 16;
 static_assert(kEdidBlockBytes % kDpEdidAuxChunk == 0);
@@ -42,9 +43,10 @@ inline bool parseDpHpdIrq(const uint8_t *bytes, size_t length, uint8_t revision,
 }
 
 // Io supplies the trainDpLink callbacks plus readEdid(offset, bytes, size),
-// startStream(link, timing) and teardown(). readEdid maps a linear EDID offset
-// to a complete I2C-over-AUX read; Ack promises the full chunk. teardown clears
-// adapter state after any attempted plug, including failed AUX probes and partially started streams.
+// startStream(link, timing) and teardown(). The engine's selectReceiverCaps()
+// publishes the selected snapshot and returns the training policy copy;
+// streamPolicy() controls mode admission. An ACK means a full AUX transfer.
+// teardown clears adapter state even after a partial plug or stream start.
 class DpHotplug {
  public:
   DpHotplug() = default;
@@ -52,10 +54,27 @@ class DpHotplug {
   DpHotplug &operator=(const DpHotplug &) = delete;
 
   DpHotplugStatus status() const { return status_; }
+  bool hasTrainedLink() const { return status_ == DpHotplugStatus::Active || status_ == DpHotplugStatus::Pending; }
   DpLink link() const { return link_; }
   const DpExternalModes &modes() const { return modes_; }
+  const DpReceiverCaps &receiverCaps() const { return caps_; }
+  size_t firstModeIndex() const { return firstModeIndex_; }
   // The service vector is diagnostic. This model handles topology and link status.
   const DpHpdIrq &lastIrq() const { return lastIrq_; }
+
+  bool setStreamActive(bool active)
+  {
+    if (!hasTrainedLink()) return false;
+    status_ = active ? DpHotplugStatus::Active : DpHotplugStatus::Pending;
+    return true;
+  }
+
+  template <typename Io>
+  bool healthyIrq(Io &io) const
+  {
+    DpHpdIrq irq;
+    return hasTrainedLink() && readIrq(io, irq) && isHealthy(irq);
+  }
 
   template <typename Io>
   DpHotplugStatus hpd(Io &io, bool high, bool irq, unsigned pinLanes)
@@ -68,13 +87,13 @@ class DpHotplug {
     if (pinLanes_ != pinLanes) lastIrq_ = {};
     if (status_ != DpHotplugStatus::Disconnected && pinLanes_ == pinLanes) {
       if (!irq) return status_;
-      if (status_ == DpHotplugStatus::Active && readIrq(io)) {
+      if (hasTrainedLink() && readIrq(io, lastIrq_)) {
         if (caps_.hasSinkCount() && lastIrq_.sinkCount != 1) {
           disconnect(io);
           pinLanes_ = pinLanes;
           return status_ = branchStatus(lastIrq_.sinkCount);
         }
-        if (lastIrq_.linkHealthy && !(caps_.hasSinkCount() && lastIrq_.downstreamChanged)) return status_;
+        if (isHealthy(lastIrq_)) return status_;
       }
     }
 
@@ -83,13 +102,14 @@ class DpHotplug {
     if (!validDpLaneCount(pinLanes)) return status_ = DpHotplugStatus::InvalidPinLanes;
 
     status_ = activate(io);
-    if (status_ != DpHotplugStatus::Active) io.teardown();
+    if (!hasTrainedLink()) io.teardown();
     return status_;
   }
 
  private:
   DpHotplugStatus status_ = DpHotplugStatus::Disconnected;
   unsigned pinLanes_ = 0;
+  size_t firstModeIndex_ = 0;
   DpLink link_{};
   DpExternalModes modes_{};
   DpReceiverCaps caps_{};
@@ -101,25 +121,55 @@ class DpHotplug {
     return sinks == 1 ? DpHotplugStatus::Active : DpHotplugStatus::UnsupportedTopology;
   }
 
+  static DpHotplugStatus streamStatus(bool started)
+  {
+    return started ? DpHotplugStatus::Active : DpHotplugStatus::StreamFailed;
+  }
+
+  static DpHotplugStatus streamStatus(DpHotplugStatus status) { return status; }
+
   template <typename Io>
   void disconnect(Io &io)
   {
-    const bool wasActive = status_ == DpHotplugStatus::Active;
+    const bool wasTrained = hasTrainedLink();
     link_ = {};
     modes_ = {};
     caps_ = {};
     status_ = DpHotplugStatus::Disconnected;
     pinLanes_ = 0;
-    if (wasActive) io.teardown();
+    firstModeIndex_ = 0;
+    if (wasTrained) io.teardown();
   }
 
   template <typename Io>
-  bool readIrq(Io &io)
+  bool readIrq(Io &io, DpHpdIrq &irq) const
   {
-    lastIrq_ = {};
+    irq = {};
     uint8_t bytes[kDpHpdIrqBytes]{};
     return io.auxRead(kDpSinkCount, bytes, sizeof bytes) == DpAuxStatus::Ack &&
-           parseDpHpdIrq(bytes, sizeof bytes, caps_.revision, link_.lanes, lastIrq_);
+           parseDpHpdIrq(bytes, sizeof bytes, caps_.revision, link_.lanes, irq);
+  }
+
+  bool isHealthy(const DpHpdIrq &irq) const
+  {
+    return irq.linkHealthy && (!caps_.hasSinkCount() || (irq.sinkCount == 1 && !irq.downstreamChanged));
+  }
+
+  template <typename Io>
+  static bool rgb10Topology(Io &io, const DpReceiverCaps &caps)
+  {
+    if (caps.formatConversion) return false;
+    if (caps.downstream == DpDownstreamPort::None) return true;
+    if (!caps.hasSinkCount() || caps.downstream != DpDownstreamPort::DisplayPort || caps.downstreamPorts != 1)
+      return false;
+
+    // A branch must report exactly one sink (checked before this read) and
+    // confirm it as native DP in DPCD DOWNSTREAM_PORT_0 (Linux drm_dp.h:391–409).
+    constexpr uint8_t typeMask = 7, nativeDp = 0;
+    uint8_t descriptor[4]{};
+    const size_t length = caps.detailedPortCaps ? sizeof descriptor : 1;
+    return io.auxRead(kDpDownstreamPort0, descriptor, length) == DpAuxStatus::Ack &&
+           (descriptor[0] & typeMask) == nativeDp;
   }
 
   template <typename Io>
@@ -128,12 +178,18 @@ class DpHotplug {
     DpReceiverCaps caps;
     DpAuxStatus aux;
     if (!dp_train_detail::readReceiverCaps(io, caps, aux)) return DpHotplugStatus::TrainFailed;
+    DpReceiverCaps trainCaps = caps;
+    if constexpr (requires { io.selectReceiverCaps(caps); }) trainCaps = io.selectReceiverCaps(caps);
+
     if (caps.hasSinkCount()) {
       uint8_t count = 0;
       if (io.auxRead(kDpSinkCount, &count, 1) != DpAuxStatus::Ack) return DpHotplugStatus::TrainFailed;
       const DpHotplugStatus topology = branchStatus(dpSinkCount(count, caps.revision));
       if (topology != DpHotplugStatus::Active) return topology;
     }
+    DpStreamPolicy policy;
+    if constexpr (requires { io.streamPolicy(); }) policy = io.streamPolicy();
+    if (policy.allowRgb10 && !policy.useTpg) policy.rgb10Topology &= rgb10Topology(io, caps);
 
     uint8_t bytes[kEdidMaxBytes]{};
     size_t length = kEdidBlockBytes;
@@ -154,16 +210,19 @@ class DpHotplug {
 
     EdidInfo edid;
     if (parseEdid(bytes, length, edid) != EdidStatus::Ok) return DpHotplugStatus::BadEdid;
-    const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps);
+    const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, trainCaps);
     if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
 
-    const DpExternalModes modes = buildDpExternalModes(edid, training.link, DpPixelFormat::Rgb8);
+    const DpExternalModes modes = buildDpExternalModes(edid, training.link, policy);
     if (!modes.count) return DpHotplugStatus::NoMode;
-    if (!io.startStream(training.link, modes.modes[0])) return DpHotplugStatus::StreamFailed;
+    const size_t first = modes.preferredModeIndex(policy.maxWidth);
+    const DpHotplugStatus started = streamStatus(io.startStream(training.link, modes.modes[first]));
+    if (started != DpHotplugStatus::Active && started != DpHotplugStatus::Pending) return DpHotplugStatus::StreamFailed;
     link_ = training.link;
     modes_ = modes;
     caps_ = caps;
-    return DpHotplugStatus::Active;
+    firstModeIndex_ = first;
+    return started;
   }
 };
 

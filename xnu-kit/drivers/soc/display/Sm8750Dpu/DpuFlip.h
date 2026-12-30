@@ -6,14 +6,15 @@
 //
 // Portable (host tests in tests/dpu_flip_host.cpp): the hardware is an Hw object (the kernel's is in DpuFlip.cpp):
 //   uint32_t rd(uint64_t pa); void wr(uint64_t pa, uint32_t v); void barrier()   MDSS/DPU registers (physical addresses)
-//   uint32_t smmuRd(uint32_t off); void smmuWr(uint32_t off, uint32_t v)        the apps SMMU (offsets from kSmmu)
+//   bool smmuRead(uint32_t off, uint32_t &word); bool smmuWr(uint32_t off, uint32_t v)   the apps SMMU (offsets from kSmmu)
+//   uint32_t smmuRd(uint32_t off); bool smmuReadPte(uint64_t pa, uint64_t &word)         diagnostics and boot table memory
 //   uint64_t nowUs(); void delayUs(uint32_t); void sleepMs(uint32_t)
 //   void vsyncArm(); bool waitVsync(uint32_t us)   the vsync wake-up (true: the interrupt woke it; polled: false after ~1 ms)
 //   void attachIrq()                                the MDSS SPI's handler (serviceIrq), once, after setup() found the line low
 //   bool irqLive(); void irqMiss(); void irqDelivered(); uint32_t takeIrqBits()   the SPI's state, the status bits its handler cleared
 //   uint64_t irqCount()                             the SPI's entries so far (for the summary)
 //   void clean(const void *p, size_t n)            the CPU caches over [p, p + n) to the point of coherency (the tables)
-//   bool allocTables(uint64_t **cpu, uint64_t *pa); bool allocGuard(uint64_t *pa)
+//   bool allocTables(uint64_t **cpu, uint64_t *pa); bool allocGuard(uint64_t *pa); void freeTables()
 //   uint64_t surfaceLength(const Sm8750DpuFlipRequest &)                         the memory's length
 //   bool surfaceMap(const Sm8750DpuFlipRequest &, uint64_t *pages, unsigned max, unsigned *count, void **cookie, const char **why)
 //                                                prepared (wired), listed as 4 KiB pages
@@ -33,6 +34,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <BaldurDisplaySmmu.h>
 #ifdef KERNEL
 #include <libkern/libkern.h>   // snprintf
 #else
@@ -706,20 +708,46 @@ class Flipper {
     return true;
   }
 
-  // Step 3 (and 4): the bank in place. smmuLevel: sm8750-dpu-smmu; identityVerified: the boot loader's tables (when translation is on)
-  // map the boot framebuffer to itself.
-  bool smmuStart(const SmmuSurvey &m, bool identityVerified)
+  // Step 3 (and 4): an in-place bank replacement, with the boot identity walk
+  // done under the same writer permit as the installation.
+  bool smmuStart(const SmmuSurvey &m, bool walkSplash)
   {
+    using namespace baldur_display_smmu;
+    WriteGuard change;
+    if (!change || change.permit.context != Context::boot) {
+      hw.note("smmu: the display context is in use or unavailable");
+      return false;
+    }
     SmmuIo io{hw};
-    const uint32_t idr0 = io.rd(smmu::kIdr0), idr2 = io.rd(smmu::kIdr2);
-    plan = smmu::planBank(m, idr0, idr2, identityVerified);
+    const SmmuSurvey live = contextSurvey();
+    if (!sameSmmuSurvey(m, live)) {
+      hw.note("smmu: the display context changed since the survey or could not be read");
+      return false;
+    }
+    const SmmuEntry *entry = uniqueSmmuRoute(live, kStreamDpu);
+    bool identity = false;
+    if (route(live) == Route::bankOn && walkSplash && entry) {
+      unsigned walks = 0;
+      uint64_t bad = 0;
+      identity = splashIdentity(entry->bank, [&](uint64_t pa) {
+        uint64_t word = 0;
+        return hw.smmuReadPte(pa, word) ? word : 0;
+      }, &walks, &bad);
+      if (!identity) hw.note("smmu: the boot splash did not map to itself at %#llx after %u walks", (unsigned long long)bad, walks);
+    }
+    plan = smmu::planBank(live, live.idr0, live.idr2, identity);
     if (!plan.ok) {
       hw.note("smmu: not taken: %s (route %s)", plan.why, routeName(plan.route));
+      return false;
+    }
+    if (!ownsDisplayBank(live)) {
+      hw.note("smmu: the bank is not reserved for both non-secure display streams");
       return false;
     }
     tables.stage = plan.stage;
     if (!hw.allocTables(&tables.cpu, &tables.pa) || !hw.allocGuard(&guardPa)) {
       hw.note("smmu: no memory for the tables (%u pages, physically contiguous) or the guard page", smmu::kTablePages);
+      releaseTables();
       return false;
     }
     smmu::buildTables(tables, [&](const void *p, size_t n) { hw.clean(p, n); });
@@ -727,26 +755,34 @@ class Flipper {
     const Walk window = smmu::lookup(tables, smmu::kWindowBase), low = smmu::lookup(tables, 0x1000);
     if (!splash.ok || splash.pa != kSplash || !end.ok || end.pa != kSplash + kSplashBytes - 4 || window.ok || low.ok) {
       hw.note("smmu: our own table does not translate as built: not taken");
+      releaseTables();
       return false;
     }
     found = smmu::readBank(io, plan.cb);
-    if ((found.sctlr & smmu::kSctlrM) != (route(m) == Route::bankOn ? smmu::kSctlrM : 0u)) {
-      hw.note("smmu: bank %u's SCTLR changed since the survey (now %08x): not taken", plan.bank, found.sctlr);
+    if (!entry || !smmu::sameBankRegs(found, smmu::bankRegs(entry->bank))) {
+      hw.note("smmu: bank %u changed since the survey: not taken", plan.bank);
+      releaseTables();
       return false;
     }
     hw.note("smmu: bank %u (group %u, %s, cbar %08x cba2r %08x) as found: sctlr %08x tcr %08x tcr2 %08x ttbr0 %08x%08x mair0 %08x; idr0 %08x "
             "idr2 %08x (output %u bits); our table at %#llx (%u pages): identity 0x80000000-0xffffffff, windows %#x + %u x 32 MiB",
             plan.bank, plan.group, plan.stage == smmu::Stage::s1 ? "stage 1" : "stage 2", plan.cbar, plan.cba2r, found.sctlr, found.tcr,
-            found.tcr2, found.ttbr0hi, found.ttbr0lo, found.mair0, idr0, idr2, smmu::kPaBits[plan.pasize], (unsigned long long)tables.pa,
+            found.tcr2, found.ttbr0hi, found.ttbr0lo, found.mair0, live.idr0, live.idr2, smmu::kPaBits[plan.pasize], (unsigned long long)tables.pa,
             smmu::kTablePages, smmu::kWindowBase, smmu::kSlots);
     const smmu::EnableResult r = smmu::enableBank(plan, found, tables.pa, 50000, io);
     const smmu::BankRegs now = smmu::readBank(io, plan.cb);
     if (!r.ok) {
       hw.note("smmu: translation NOT on: %s; fsr %08x far %08x%08x fsynr0 %08x after %u us; bank %s (sctlr %08x ttbr0 %08x%08x)", r.why, r.fsr,
               r.farHi, r.farLo, r.fsynr0, r.watchedUs, r.restored ? "back as found" : "NOT as found", now.sctlr, now.ttbr0hi, now.ttbr0lo);
+      if (r.restored) releaseTables();
+      else {
+        smmuOn = true;   // the bank might still reference our tables
+        change.permit.context = Context::unknown;
+      }
       return false;
     }
     smmuOn = true;
+    change.permit.context = Context::dpu;
     hw.note("smmu: translation on in place: sctlr %08x tcr %08x tcr2 %08x ttbr0 %08x%08x mair0 %08x; fsr 0 for %u us of the display's "
             "own fetches", now.sctlr, now.tcr, now.tcr2, now.ttbr0hi, now.ttbr0lo, now.mair0, r.watchedUs);
     return true;
@@ -754,12 +790,27 @@ class Flipper {
   bool smmuStop(const char *why)
   {
     if (!smmuOn) return true;
+    using namespace baldur_display_smmu;
+    WriteGuard change;
+    if (!change) {
+      hw.note("smmu: kept the display table (%s): the context is in use", why);
+      return false;
+    }
     SmmuIo io{hw};
-    const bool ok = smmu::restoreBank(plan, found, io);
+    const SmmuSurvey live = contextSurvey();
+    const bool owned = (change.permit.context == Context::dpu || change.permit.context == Context::unknown) &&
+                       ownsDisplayBank(live) &&
+                       smmu::sameBankRegs(smmu::bankRegs(uniqueSmmuRoute(live, kStreamDpu)->bank),
+                                          smmu::wantRegs(plan, found, tables.pa));
+    const bool ok = owned && smmu::restoreBank(plan, found, io);
     const smmu::BankRegs now = smmu::readBank(io, plan.cb);
     hw.note("smmu: translation back as found (%s): %s (sctlr %08x ttbr0 %08x%08x tcr %08x)", why, ok ? "done" : "readback DIFFERS",
             now.sctlr, now.ttbr0hi, now.ttbr0lo, now.tcr);
-    if (ok) smmuOn = false;
+    change.permit.context = ok ? Context::boot : Context::unknown;
+    if (ok) {
+      smmuOn = false;
+      releaseTables();
+    }
     return ok;
   }
 
@@ -883,8 +934,7 @@ class Flipper {
       revert((f3 & smmu::kFsrFaults) ? "an SMMU fault with the identity table" : "an underrun with the identity table");
       return false;
     }
-    smmuStop("step 3 done");
-    return true;
+    return smmuStop("step 3 done");
   }
 
   // The steps of cfg.level, in order; a failure stops them. Level 4 ends ready to serve.
@@ -1449,9 +1499,32 @@ class Flipper {
   struct SmmuIo {
     Hw &hw;
     uint32_t rd(uint32_t off) { return hw.smmuRd(off); }
-    void wr(uint32_t off, uint32_t v) { hw.smmuWr(off, v); }
+    bool read(uint32_t off, uint32_t &word) { return hw.smmuRead(off, word); }
+    bool wr(uint32_t off, uint32_t v) { return hw.smmuWr(off, v); }
     void delayUs(uint32_t us) { hw.delayUs(us); }
   };
+
+  SmmuSurvey contextSurvey()
+  {
+    return surveySmmuChecked(2, [&](uint32_t off, uint32_t &word) { return hw.smmuRead(off, word); });
+  }
+
+  bool ownsDisplayBank(const SmmuSurvey &s) const
+  {
+    if (!s.exclusiveDisplayBank(plan.bank)) return false;
+    const SmmuEntry *first = uniqueSmmuRoute(s, kStreamDpu), *second = uniqueSmmuRoute(s, kStreamDpu | kStreamDpuMask);
+    return first && second && first->group == plan.group && (s.pages + plan.bank) * 4096 == plan.cb &&
+           ((first->s2cr >> 16) & 3u) == 0 && ((second->s2cr >> 16) & 3u) == 0 &&
+           (first->s2cr & 0xffu) == plan.bank && (second->s2cr & 0xffu) == plan.bank &&
+           first->bank.read && first->bank.cbar == plan.cbar && first->bank.cba2r == plan.cba2r;
+  }
+
+  void releaseTables()
+  {
+    hw.freeTables();
+    tables = {};
+    guardPa = 0;
+  }
   static const char *routeName(Route r)
   {
     return r == Route::bankOff ? "bank-off" : r == Route::bankOn ? "bank-on" : r == Route::bypass ? "bypass" : r == Route::none ? "none"

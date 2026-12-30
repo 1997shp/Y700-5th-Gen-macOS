@@ -206,18 +206,24 @@ inline Walk lookup(const Tables &t, uint32_t iova)
 // ------------------------------------------------------------------------------------------------------------- the plan
 struct BankRegs {
   uint32_t sctlr = 0, tcr2 = 0, ttbr0lo = 0, ttbr0hi = 0, tcr = 0, mair0 = 0, mair1 = 0;
+  bool read = false;
 };
+inline BankRegs bankRegs(const SmmuBank &b)
+{
+  return {b.sctlr, b.tcr2, b.ttbr0lo, b.ttbr0hi, b.tcr, b.mair0, b.mair1, b.read};
+}
+inline bool sameBankRegs(const BankRegs &a, const BankRegs &b)
+{
+  return a.read && b.read && a.sctlr == b.sctlr && a.tcr2 == b.tcr2 && a.ttbr0lo == b.ttbr0lo &&
+         a.ttbr0hi == b.ttbr0hi && a.tcr == b.tcr && a.mair0 == b.mair0 && a.mair1 == b.mair1;
+}
 template <class Io>
 BankRegs readBank(Io &io, uint32_t cb)
 {
   BankRegs r;
-  r.sctlr = io.rd(cb + kSctlr);
-  r.tcr2 = io.rd(cb + kTcr2);
-  r.ttbr0lo = io.rd(cb + kTtbr0Lo);
-  r.ttbr0hi = io.rd(cb + kTtbr0Hi);
-  r.tcr = io.rd(cb + kTcr);
-  r.mair0 = io.rd(cb + kMair0);
-  r.mair1 = io.rd(cb + kMair1);
+  r.read = io.read(cb + kSctlr, r.sctlr) && io.read(cb + kTcr2, r.tcr2) &&
+           io.read(cb + kTtbr0Lo, r.ttbr0lo) && io.read(cb + kTtbr0Hi, r.ttbr0hi) &&
+           io.read(cb + kTcr, r.tcr) && io.read(cb + kMair0, r.mair0) && io.read(cb + kMair1, r.mair1);
   return r;
 }
 
@@ -314,10 +320,11 @@ inline BankRegs wantRegs(const BankPlan &p, const BankRegs &found, uint64_t tabl
 template <class Io>
 bool tlbSync(Io &io, uint32_t cb)
 {
-  io.wr(cb + kTlbiAll, 0xffffffffu);
-  io.wr(cb + kTlbSync, 0xffffffffu);
+  if (!io.wr(cb + kTlbiAll, 0xffffffffu) || !io.wr(cb + kTlbSync, 0xffffffffu)) return false;
   for (unsigned i = 0; i < 100000; ++i) {
-    if (!(io.rd(cb + kTlbStatus) & 1u)) return true;
+    uint32_t status = 0;
+    if (!io.read(cb + kTlbStatus, status)) return false;
+    if (!(status & 1u)) return true;
     io.delayUs(1);
   }
   return false;
@@ -332,11 +339,28 @@ struct EnableResult {
 
 // Clear a fault: a stalled transaction terminated (RESUME.TnR), the fault bits written back to clear them.
 template <class Io>
-void clearFault(Io &io, uint32_t cb)
+bool clearFault(Io &io, uint32_t cb)
 {
-  const uint32_t fsr = io.rd(cb + kFsr);
-  if (fsr & kFsrSs) io.wr(cb + kResume, 1);
-  if (fsr & kFsrFaults) io.wr(cb + kFsr, fsr & kFsrFaults);
+  uint32_t fsr = 0;
+  return io.read(cb + kFsr, fsr) &&
+         (!(fsr & kFsrSs) || io.wr(cb + kResume, 1)) &&
+         (!(fsr & kFsrFaults) || io.wr(cb + kFsr, fsr & kFsrFaults));
+}
+
+template <class Io>
+bool programBank(const BankPlan &p, const BankRegs &r, Io &io)
+{
+  const uint32_t cb = p.cb;
+  return io.wr(cb + kTtbr0Lo, r.ttbr0lo) && io.wr(cb + kTtbr0Hi, r.ttbr0hi) &&
+         (p.stage == Stage::s2 || (io.wr(cb + kTcr2, r.tcr2) && io.wr(cb + kMair0, r.mair0))) &&
+         io.wr(cb + kTcr, r.tcr);
+}
+
+template <class Io>
+bool disableBank(Io &io, uint32_t cb, uint32_t sctlr)
+{
+  uint32_t now = 0;
+  return io.wr(cb + kSctlr, sctlr & ~kSctlrM) && io.read(cb + kSctlr, now) && !(now & kSctlrM);
 }
 
 // Back as found: translation off first (the identity table and the boot loader's agree on the splash), the registers, the fault
@@ -345,19 +369,12 @@ template <class Io>
 bool restoreBank(const BankPlan &p, const BankRegs &found, Io &io)
 {
   const uint32_t cb = p.cb;
-  io.wr(cb + kSctlr, found.sctlr & ~kSctlrM);
-  clearFault(io, cb);
-  io.wr(cb + kTtbr0Lo, found.ttbr0lo);
-  io.wr(cb + kTtbr0Hi, found.ttbr0hi);
-  if (p.stage == Stage::s1) {
-    io.wr(cb + kTcr2, found.tcr2);
-    io.wr(cb + kMair0, found.mair0);
-  }
-  io.wr(cb + kTcr, found.tcr);
-  const bool synced = tlbSync(io, cb);
-  if (found.sctlr & kSctlrM) io.wr(cb + kSctlr, found.sctlr);
-  return synced && io.rd(cb + kTtbr0Lo) == found.ttbr0lo && io.rd(cb + kTcr) == found.tcr &&
-         (io.rd(cb + kSctlr) & kSctlrM) == (found.sctlr & kSctlrM);
+  BankRegs off = found;
+  off.sctlr &= ~kSctlrM;
+  return found.read && disableBank(io, cb, found.sctlr) && clearFault(io, cb) && programBank(p, found, io) &&
+         sameBankRegs(readBank(io, cb), off) && tlbSync(io, cb) &&
+         (!(found.sctlr & kSctlrM) || io.wr(cb + kSctlr, found.sctlr)) &&
+         sameBankRegs(readBank(io, cb), found);
 }
 
 // In place: (translation off if the boot loader's was on), our TTBR0/TCR/TCR2/MAIR, readback, fault cleared, TLB synced, then
@@ -375,24 +392,20 @@ EnableResult enableBank(const BankPlan &p, const BankRegs &found, uint64_t table
     return r;
   };
   if (found.sctlr & kSctlrM) {
-    io.wr(cb + kSctlr, found.sctlr & ~kSctlrM);
+    if (!disableBank(io, cb, found.sctlr)) return fail("SCTLR.M does not read back clear");
     if (!tlbSync(io, cb)) return fail("TLB sync timeout (translation off)");
   }
-  io.wr(cb + kTtbr0Lo, want.ttbr0lo);
-  io.wr(cb + kTtbr0Hi, want.ttbr0hi);
-  if (p.stage == Stage::s1) {
-    io.wr(cb + kTcr2, want.tcr2);
-    io.wr(cb + kMair0, want.mair0);
-  }
-  io.wr(cb + kTcr, want.tcr);
-  if (io.rd(cb + kTtbr0Lo) != want.ttbr0lo || io.rd(cb + kTtbr0Hi) != want.ttbr0hi || io.rd(cb + kTcr) != want.tcr)
+  BankRegs pending = want;
+  pending.sctlr = found.sctlr & ~kSctlrM;
+  if (!programBank(p, want, io) || !sameBankRegs(readBank(io, cb), pending))
     return fail("the bank ignores our writes (TTBR0/TCR readback)");
-  clearFault(io, cb);
+  if (!clearFault(io, cb)) return fail("could not clear the bank's faults");
   if (!tlbSync(io, cb)) return fail("TLB sync timeout");
-  io.wr(cb + kSctlr, want.sctlr);
-  if (!(io.rd(cb + kSctlr) & kSctlrM)) return fail("SCTLR.M does not read back set");
+  uint32_t sctlr = 0;
+  if (!io.wr(cb + kSctlr, want.sctlr) || !io.read(cb + kSctlr, sctlr) || sctlr != want.sctlr)
+    return fail("SCTLR.M does not read back set");
   for (; r.watchedUs < watchUs; r.watchedUs += 500) {
-    r.fsr = io.rd(cb + kFsr);
+    if (!io.read(cb + kFsr, r.fsr)) return fail("the bank's fault status could not be read");
     if (r.fsr & kFsrFaults) break;
     io.delayUs(500);
   }

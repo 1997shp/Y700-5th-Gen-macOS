@@ -11,7 +11,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include "BaldurDpDisplayContract.h"
+#include "BaldurDpDisplayInfo.h"
+#include "BaldurDpMapping.h"
+#include "BaldurDpScanout.h"
+#include "BaldurDpSession.h"
 #include "DpEdid.h"
 #include "DpExternalModes.h"
 #include "DpHotplug.h"
@@ -47,6 +50,7 @@ enum class EngineStatus : uint8_t {
   AuxEdidReady,
   StreamingTpg,
   StreamingDpu,
+  Pending,
 };
 
 inline const char *engineStatusName(EngineStatus s)
@@ -66,6 +70,7 @@ inline const char *engineStatusName(EngineStatus s)
     case EngineStatus::DpuConflict: return "dpu-panel-conflict";
     case EngineStatus::AuxEdidReady: return "aux-edid-ready";
     case EngineStatus::StreamingTpg: return "streaming-tpg";
+    case EngineStatus::Pending: return "pending";
     case EngineStatus::StreamingDpu: return "streaming-dpu";
   }
   return "?";
@@ -152,42 +157,6 @@ struct SurveySnapshot {
   Fsa4480Snapshot fsa{};
 };
 
-// Exact 16-bit MND RCG programming parameters for DISP_CC_MDSS_DPTX0_PIXEL0_CLK_SRC (0x8218).
-struct Pixel0Mnd {
-  bool valid = false;
-  uint16_t m = 0, n = 0;
-  uint32_t regM = 0, regN = 0, regD = 0;
-  uint32_t actualKhz = 0;
-  uint32_t mvid = 0, nvid = 0;
-};
-
-struct ScanoutConfig {
-  uint32_t fbIova = uint32_t(kDefaultSplashFb);
-  uint32_t fbWidth = 1904u;
-  uint32_t fbHeight = 3040u;
-  uint32_t fbStride = 7616u;
-};
-
-// Exact Qualcomm Transfer Unit register values matching Linux drm/msm/dp/dp_ctrl.c (_dp_ctrl_calc_tu).
-struct DpTuRegs {
-  bool valid = false;
-  uint8_t tuSizeMinus1 = 63;
-  uint8_t validBoundary = 0;
-  uint8_t validLowerBoundary = 0;
-  uint8_t upperBoundaryCount = 0;
-  uint8_t lowerBoundaryCount = 0;
-  uint16_t delayStartLink = 0;
-  bool boundaryModerationEn = false;
-
-  uint32_t regValidBoundary() const { return uint32_t(validBoundary) | (uint32_t(delayStartLink) << 16); }
-  uint32_t regTu() const { return uint32_t(tuSizeMinus1); }
-  uint32_t regValidBoundary2() const
-  {
-    return (boundaryModerationEn ? 1u : 0u) | (uint32_t(validLowerBoundary & 0x7fu) << 1) |
-           (uint32_t(upperBoundaryCount & 0xfu) << 16) | (uint32_t(lowerBoundaryCount & 0xfu) << 20);
-  }
-};
-
 // Persistent snapshot captured right after active stream bring-up (survives subsequent HDMI unplug).
 struct ActiveStreamSnapshot {
   bool valid = false;
@@ -209,6 +178,8 @@ struct ActiveStreamSnapshot {
   uint32_t dpMainlinkCtrl = 0, dpP0TimingEn = 0;
   uint32_t vbifRdLim0 = 0, vbifRdLim1 = 0, vbifMem0 = 0, vbifQosRp0 = 0;
   DisplaySmmuSnapshot smmu{};
+  uint8_t bpc = 0;
+  uint32_t srcFormat = 0;
   bool smmuRecovered = false;
 };
 
@@ -298,350 +269,6 @@ struct PhyDumpSnapshot {
   uint32_t dpAhbPhyCtrl = 0, dpAhbClkCtrl = 0, dpAhbClkActive = 0;
 };
 
-// Exact 32.32 fixed-point arithmetic (matching Linux drm_fixp_* without libgcc __divti3 calls in XNU).
-namespace fixp {
-inline uint64_t u128DivU64(uint64_t hi, uint64_t lo, uint64_t den)
-{
-  if (!den) return 0;
-  uint64_t rem = hi % den;
-  uint64_t q = 0;
-  for (int i = 63; i >= 0; --i) {
-    const uint64_t carry = rem >> 63;
-    rem = (rem << 1) | ((lo >> i) & 1ULL);
-    if (carry || rem >= den) {
-      rem -= den;
-      q |= (1ULL << i);
-    }
-  }
-  return q;
-}
-
-inline int64_t fromFrac(int64_t a, int64_t b)
-{
-  if (!b) return 0;
-  const bool neg = (a < 0) != (b < 0);
-  const uint64_t ua = a < 0 ? uint64_t(-a) : uint64_t(a);
-  const uint64_t ub = b < 0 ? uint64_t(-b) : uint64_t(b);
-  const uint64_t q = u128DivU64(ua >> 32, ua << 32, ub);
-  return neg ? -int64_t(q) : int64_t(q);
-}
-
-inline int64_t mul(int64_t a, int64_t b)
-{
-  const bool neg = (a < 0) != (b < 0);
-  const uint64_t ua = a < 0 ? uint64_t(-a) : uint64_t(a);
-  const uint64_t ub = b < 0 ? uint64_t(-b) : uint64_t(b);
-  const unsigned __int128 prod = (unsigned __int128)(ua) * (unsigned __int128)(ub);
-  const uint64_t res = uint64_t(prod >> 32);
-  return neg ? -int64_t(res) : int64_t(res);
-}
-
-inline int64_t div(int64_t a, int64_t b)
-{
-  if (!b) return 0;
-  const bool neg = (a < 0) != (b < 0);
-  const uint64_t ua = a < 0 ? uint64_t(-a) : uint64_t(a);
-  const uint64_t ub = b < 0 ? uint64_t(-b) : uint64_t(b);
-  const uint64_t q = u128DivU64(ua >> 32, ua << 32, ub);
-  return neg ? -int64_t(q) : int64_t(q);
-}
-
-inline int64_t toInt(int64_t fp) { return fp >= 0 ? (fp >> 32) : -((-fp) >> 32); }
-
-inline int64_t toIntCeil(int64_t fp)
-{
-  if (fp <= 0) return toInt(fp);
-  const uint64_t u = uint64_t(fp);
-  return int64_t((u >> 32) + ((u & 0xffffffffULL) ? 1ULL : 0ULL));
-}
-}  // namespace fixp
-
-// Port of Linux drm/msm/dp/dp_ctrl.c _dp_ctrl_calc_tu() for RGB888 SST (no floats, no heap allocation).
-inline DpTuRegs computeQualcommDpTu(const DpTiming &timing, DpLink link)
-{
-  DpTuRegs out{};
-  if (!timing.pixelKhz || !timing.hActive || !timing.hBlank || !link.rateKhz || !link.lanes) return out;
-
-  const int nlanes = int(link.lanes);
-  constexpr int bpp = 24;
-  const int64_t lclkFp = fixp::fromFrac(int64_t(link.rateKhz), 1000);
-  const int64_t pclkFp = fixp::fromFrac(int64_t(timing.pixelKhz), 1000);
-  const int64_t lwidthFp = fixp::fromFrac(int64_t(timing.hActive), 1);
-  const int64_t hbpFp = fixp::fromFrac(int64_t(timing.hBlank), 1);
-  const int64_t bppOver8Fp = fixp::fromFrac(bpp, 8);
-  const int64_t eightOverBppFp = fixp::fromFrac(8, bpp);
-  const int64_t lclkOverPclkFp = fixp::div(lclkFp, pclkFp);
-
-  int64_t ratioFp = fixp::div(fixp::div(fixp::mul(pclkFp, bppOver8Fp), fixp::fromFrac(nlanes, 1)), lclkFp);
-  const int64_t origRatioFp = ratioFp;
-  if (ratioFp <= 0 || ratioFp > fixp::fromFrac(1, 1)) return out;
-
-  const int64_t ratioInt = fixp::toInt(ratioFp);
-  if ((timing.hActive % link.lanes) != 0 && !ratioInt) {
-    ratioFp = fixp::mul(ratioFp, fixp::fromFrac(1001, 1000));
-    if (fixp::toInt(ratioFp) >= 1) ratioFp = fixp::fromFrac(1, 1);
-  }
-
-  // Legacy TU size selection (32..64) minimizing ceiling error.
-  int64_t bestLegacyErr = fixp::fromFrac(1000, 1);
-  int tuDesired = 64;
-  for (int ts = 32; ts <= 64; ++ts) {
-    const int64_t t2 = fixp::mul(ratioFp, fixp::fromFrac(ts, 1));
-    const int64_t nErr = fixp::fromFrac(fixp::toIntCeil(t2), 1) - t2;
-    if (nErr < bestLegacyErr) {
-      bestLegacyErr = nErr;
-      tuDesired = ts;
-    }
-  }
-
-  int validBoundary = int(fixp::toIntCeil(fixp::mul(ratioFp, fixp::fromFrac(tuDesired, 1))));
-  if (validBoundary <= 0 || validBoundary > 64) return out;
-
-  const int64_t nTusFp = fixp::div(fixp::mul(lwidthFp, bppOver8Fp), fixp::fromFrac(validBoundary, 1));
-  int nTus = int(fixp::toInt(nTusFp));
-  if ((uint64_t(nTusFp) & 0xffffffffULL) > 0xfffff000ULL) ++nTus;
-  const bool evenLegacy = (nTus % nlanes) == 0;
-
-  const int64_t extraBytesFp =
-      fixp::mul(fixp::fromFrac(nTus + 1, 1),
-                fixp::fromFrac(validBoundary, 1) - fixp::mul(origRatioFp, fixp::fromFrac(tuDesired, 1)));
-  const int64_t extraBytes = fixp::toInt(extraBytesFp) ? fixp::toIntCeil(extraBytesFp) : 0;
-  const int64_t extraPclkFp = fixp::mul(fixp::fromFrac(extraBytes, 1), eightOverBppFp);
-  const int64_t extraPclk = (extraBytes && extraPclkFp) ? fixp::toIntCeil(extraPclkFp) : fixp::toInt(extraPclkFp);
-  const int64_t extraLclkFp = fixp::mul(fixp::fromFrac(extraPclk, 1), lclkOverPclkFp);
-  const int extraLclk = extraLclkFp ? int(fixp::toIntCeil(extraLclkFp)) : 0;
-  const int extraBufMargin = int(fixp::toIntCeil(fixp::mul(fixp::fromFrac(4, 1), lclkOverPclkFp)));
-  int delayStart = extraLclk + (tuDesired - validBoundary) + extraBufMargin;
-
-  const int64_t hbpTimeFp = fixp::div(hbpFp - fixp::fromFrac(4, 1), pclkFp);
-  const int64_t hactTimeFp = fixp::div(lwidthFp, pclkFp);
-  const int64_t dsTimeFp = fixp::div(fixp::fromFrac(delayStart, 1), lclkFp);
-  const bool minHblankViolated = (hbpTimeFp < dsTimeFp) || (hactTimeFp < dsTimeFp);
-
-  const int64_t ratioByTuFp = fixp::mul(ratioFp, fixp::fromFrac(tuDesired, 1));
-  int64_t diffAbsFp = fixp::fromFrac(validBoundary, 1) - ratioByTuFp;
-  if (diffAbsFp < 0) diffAbsFp = -diffAbsFp;
-  if (!fixp::toInt(diffAbsFp) && diffAbsFp <= 0xffffLL) diffAbsFp = 0;
-
-  bool bmEn = false;
-  int upperCnt = 0, lowerCnt = 0;
-  bool evenBf = false;
-  const int nSymbols = int(fixp::toIntCeil(fixp::mul(lwidthFp, bppOver8Fp)));
-
-  // Brute-force boundary moderation search matching Linux DP_BRUTE_FORCE == 1.
-  if (diffAbsFp != 0 || minHblankViolated) {
-    for (int extraDelay = 4; extraDelay >= 1 && !bmEn; --extraDelay) {
-      const int eb = int(fixp::toIntCeil(fixp::mul(fixp::fromFrac(extraDelay, 1), lclkOverPclkFp)));
-      int64_t bestErr = fixp::fromFrac(1000, 1);
-      bool lowerErrSeen = false;
-      for (int ts = 32; ts <= 64; ++ts) {
-        const int64_t rByTsFp = fixp::mul(ratioFp, fixp::fromFrac(ts, 1));
-        const int64_t origRByTsFp = fixp::mul(origRatioFp, fixp::fromFrac(ts, 1));
-        const int nvb = int(fixp::toIntCeil(rByTsFp));
-        if (nvb <= 1) continue;
-        for (int u = 1; u <= 15; ++u) {
-          for (int l = 1; l <= 15; ++l) {
-            const int64_t avgFp = fixp::fromFrac(int64_t(u * nvb + l * (nvb - 1)), int64_t(u + l));
-            const int64_t nErrFp = avgFp - rByTsFp;
-            if (nErrFp < 0) continue;
-
-            const int64_t ntFp = fixp::div(fixp::mul(lwidthFp, bppOver8Fp), avgFp);
-            int nt = int(fixp::toInt(ntFp));
-            if ((uint64_t(ntFp) & 0xffffffffULL) > 0xfffff000ULL) ++nt;
-            const int ntPerLane = nt / nlanes;
-            if (ntPerLane <= 0) continue;
-
-            const int64_t remSymPlFp =
-                fixp::div(fixp::fromFrac(nSymbols, 1) - fixp::mul(fixp::fromFrac(nt, 1), avgFp),
-                          fixp::fromFrac(nlanes, 1));
-            const int paired = ntPerLane / (u + l);
-            const int remT = ntPerLane - paired * (u + l);
-            const int remU = remT > u ? u : remT;
-            const int remL = remT > u ? (remT - u) : 0;
-            const int64_t totValidFp =
-                fixp::fromFrac(int64_t(paired * (u * nvb + l * (nvb - 1)) + remU * nvb + remL * (nvb - 1)), 1);
-            int64_t effValidFp = 0;
-            if (remSymPlFp != 0) {
-              const int64_t lastPartialFp = fixp::div(remSymPlFp, fixp::fromFrac(ts, 1));
-              effValidFp = fixp::div(totValidFp + remSymPlFp, fixp::fromFrac(ntPerLane, 1) + lastPartialFp);
-            } else {
-              effValidFp = fixp::div(totValidFp, fixp::fromFrac(ntPerLane, 1));
-            }
-            const int64_t nnErrFp = effValidFp - rByTsFp;
-            if (nnErrFp < 0) continue;
-
-            const int ntIncl = int(fixp::toIntCeil(ntFp));
-            const int64_t t1Fp = fixp::mul(fixp::fromFrac(ntIncl, 1), avgFp - origRByTsFp);
-            const int64_t t1 = t1Fp > 0 ? fixp::toIntCeil(t1Fp) : 0;
-            const int64_t t2Fp = fixp::mul(fixp::fromFrac(u * nlanes, 1), fixp::fromFrac(nvb, 1) - origRByTsFp);
-            const int64_t t2 = t2Fp > 0 ? fixp::toIntCeil(t2Fp) : 0;
-            const int64_t epFp = fixp::mul(fixp::fromFrac(t1 + t2, 1), eightOverBppFp);
-            const int64_t ep = epFp > 0 ? fixp::toIntCeil(epFp) : 0;
-            const int64_t elFp = fixp::mul(fixp::fromFrac(ep, 1), lclkOverPclkFp);
-            const int el = elFp > 0 ? int(fixp::toIntCeil(elFp)) : 0;
-            const int dsTmp = el + (ts - nvb + 1) + eb;
-            const int64_t dsTmpTimeFp = fixp::div(fixp::fromFrac(dsTmp, 1), lclkFp);
-            const bool even = (nt % nlanes) == 0;
-
-            if ((even || (!evenBf && !evenLegacy)) && nnErrFp < bestErr &&
-                (nnErrFp < diffAbsFp || minHblankViolated) && (hbpTimeFp >= dsTmpTimeFp) && dsTmp <= 1023) {
-              bestErr = nnErrFp;
-              bmEn = true;
-              tuDesired = ts;
-              validBoundary = nvb;
-              upperCnt = u;
-              lowerCnt = l;
-              delayStart = dsTmp;
-              evenBf = true;
-            } else if (!lowerErrSeen && nnErrFp < diffAbsFp) {
-              lowerErrSeen = true;
-            }
-          }
-        }
-      }
-      if (!lowerErrSeen) break;
-    }
-  }
-
-  if (delayStart < 0) delayStart = 0;
-  if (delayStart > 1023) delayStart = 1023;
-  out.valid = true;
-  out.tuSizeMinus1 = uint8_t(tuDesired - 1);
-  out.validBoundary = uint8_t(validBoundary);
-  out.validLowerBoundary = bmEn ? uint8_t(validBoundary - 1) : 0u;
-  out.upperBoundaryCount = bmEn ? uint8_t(upperCnt) : 0u;
-  out.lowerBoundaryCount = bmEn ? uint8_t(lowerCnt) : 0u;
-  out.delayStartLink = uint16_t(delayStart);
-  out.boundaryModerationEn = bmEn;
-  return out;
-}
-
-// Continued-fraction best rational approximation num/den ~= target/parent with num,den <= maxDen.
-inline void bestRational16(uint64_t target, uint64_t parent, uint32_t maxDen, uint32_t &outNum, uint32_t &outDen)
-{
-  outNum = 0;
-  outDen = 1;
-  if (!target || !parent || !maxDen) return;
-  if (target >= parent) {
-    outNum = 1;
-    outDen = 1;
-    return;
-  }
-  uint64_t n0 = 0, d0 = 1, n1 = 1, d1 = 0;
-  uint64_t x = target, y = parent;
-  while (y) {
-    const uint64_t a = x / y;
-    const uint64_t n2 = a * n1 + n0;
-    const uint64_t d2 = a * d1 + d0;
-    if (n2 > maxDen || d2 > maxDen) {
-      uint64_t k = maxDen;
-      if (n1) {
-        const uint64_t kn = (maxDen - n0) / n1;
-        if (kn < k) k = kn;
-      }
-      if (d1) {
-        const uint64_t kd = (maxDen - d0) / d1;
-        if (kd < k) k = kd;
-      }
-      if (k) {
-        const uint64_t semiN = k * n1 + n0;
-        const uint64_t semiD = k * d1 + d0;
-        const uint64_t err1 = (n1 * parent > target * d1) ? (n1 * parent - target * d1) : (target * d1 - n1 * parent);
-        const uint64_t err2 = (semiN * parent > target * semiD) ? (semiN * parent - target * semiD)
-                                                                : (target * semiD - semiN * parent);
-        if (err2 * d1 < err1 * semiD) {
-          outNum = uint32_t(semiN);
-          outDen = uint32_t(semiD);
-          return;
-        }
-      }
-      break;
-    }
-    n0 = n1;
-    d0 = d1;
-    n1 = n2;
-    d1 = d2;
-    const uint64_t rem = x - a * y;
-    x = y;
-    y = rem;
-  }
-  outNum = uint32_t(n1);
-  outDen = uint32_t(d1 ? d1 : 1);
-}
-
-// Compute DISPCC PIXEL0 16-bit MND registers and DP MSA MVID/NVID (matching msm_dp_ctrl_config_msa).
-inline Pixel0Mnd computePixel0Mnd(uint32_t linkRateKhz, uint32_t modePixelKhz, bool wideBus)
-{
-  Pixel0Mnd out{};
-  if (!modePixelKhz) return out;
-
-  uint32_t vcoDivisor = 0;
-  switch (linkRateKhz) {
-    case kDpRbrKhz: vcoDivisor = 2; break;
-    case kDpHbrKhz: vcoDivisor = 2; break;
-    case kDpHbr2Khz: vcoDivisor = 4; break;
-    case kDpHbr3Khz: vcoDivisor = 6; break;
-    default: return out;
-  }
-  const uint32_t parentKhz = uint32_t((uint64_t(linkRateKhz) * 10u) / vcoDivisor);
-  const uint32_t targetPclkKhz = wideBus ? (modePixelKhz >> 1) : modePixelKhz;
-  if (!targetPclkKhz || targetPclkKhz > parentKhz) return out;
-
-  // DISPCC PIXEL0 RCG MND for targetPclkKhz / parentKhz.
-  uint32_t pNum = 0, pDen = 1;
-  bestRational16(targetPclkKhz, parentKhz, 0xffffu, pNum, pDen);
-  if (!pNum || !pDen) return out;
-
-  out.m = uint16_t(pNum);
-  out.n = uint16_t(pDen);
-  out.regM = uint32_t(pNum) & 0xffffu;
-  out.regN = uint32_t(~(pDen - pNum)) & 0xffffu;
-  out.regD = uint32_t(~pDen) & 0xffffu;
-  out.actualKhz = uint32_t((uint64_t(parentKhz) * pNum) / pDen);
-
-  // Derive DP MSA MVID / NVID directly from the actual DISPCC PIXEL0 MND fraction (pNum/pDen) so
-  // MVID/NVID matches the live hardware pixel clock / link clock ratio with 0 ppm quantization drift.
-  uint32_t mNum = pNum;
-  uint32_t mDen = pDen;
-  if (wideBus) {
-    if ((mDen & 1u) == 0u) mDen >>= 1;
-    else mNum *= 2u;
-  }
-  uint32_t mvid = mNum * 5u;
-  uint32_t nvid = mDen;
-  if (nvid < kDpNvid) {
-    const uint32_t mult = kDpNvid / nvid;
-    mvid *= mult;
-    nvid *= mult;
-  }
-  if (linkRateKhz == kDpHbr2Khz) nvid *= 2u;
-  if (linkRateKhz == kDpHbr3Khz) nvid *= 3u;
-  out.mvid = mvid;
-  out.nvid = nvid;
-  out.valid = true;
-  return out;
-}
-
-// Convert DpExternalTiming back to DpTiming for MSA/TU calculations.
-inline DpTiming externalToTiming(const DpExternalTiming &ext)
-{
-  DpTiming t{};
-  t.pixelKhz = ext.pixelHz / 1000u;
-  t.hActive = uint16_t(ext.horizontal.active);
-  t.hBlank = uint16_t(ext.horizontal.total - ext.horizontal.active);
-  t.hSyncOffset = uint16_t(ext.horizontal.frontPorch);
-  t.hSyncWidth = uint16_t(ext.horizontal.syncWidth);
-  t.vActive = uint16_t(ext.vertical.active);
-  t.vBlank = uint16_t(ext.vertical.total - ext.vertical.active);
-  t.vSyncOffset = uint16_t(ext.vertical.frontPorch);
-  t.vSyncWidth = uint16_t(ext.vertical.syncWidth);
-  t.hSyncPositive = ext.horizontal.positiveSync;
-  t.vSyncPositive = ext.vertical.positiveSync;
-  t.separateSync = true;
-  t.interlaced = false;
-  return t;
-}
-
 template <typename Hal>
 class BaldurDpEngine {
  public:
@@ -653,13 +280,6 @@ class BaldurDpEngine {
   void setTpg(bool enable) { tpg_ = enable; }
   void setMaxWidth(uint32_t maxW) { maxWidth_ = maxW; }
   void setScanoutConfig(const ScanoutConfig &cfg) { scanout_ = cfg; }
-  bool applyScanoutConfig(const ScanoutConfig &cfg)
-  {
-    scanout_ = cfg;
-    if (!dpuActive_) return true;
-    return updateDpu13ScanoutLive();
-  }
-
   EngineLevel level() const { return level_; }
   bool tpgEnabled() const { return tpg_; }
   uint32_t maxWidth() const { return maxWidth_; }
@@ -693,49 +313,163 @@ class BaldurDpEngine {
   uint8_t lastPhyStage() const { return lastPhyStage_; }
   uint8_t lastStreamStage() const { return lastStreamStage_; }
 
-  bool populateDisplayInfo(BaldurDpDisplayInfo &out) const
+  void setManaged(bool enable) { managed_ = enable; }
+  void setRgb10(bool enable) { rgb10_ = enable; }
+  bool rgb10Enabled() const { return rgb10_ && managed_ && !useTpg(); }
+  bool quarantined() const { return quarantined_; }
+  bool ownerMatches(uint32_t id) const { return id && window_.ownerId == id; }
+  bool busy() const { return tx_.active(); }
+  bool publishing() const { return tx_.publishing(); }
+  uint32_t eventSequence() const { return tx_.ticket.eventSequence; }
+  bool healthyIrq()
   {
-    if (out.size < sizeof(BaldurDpDisplayInfo) || out.version != kBaldurDpDisplayContractVersion) return false;
-    fillDisplayInfo(out, generation_, isStreaming(), activeModeIndex_, modes_, edid_, edidRaw_, edidBytes_);
+    EngineSink sink(*this);
+    return hotplug_.healthyIrq(sink);
+  }
+  uint8_t displayState() const
+  {
+    if (quarantined_) return baldurdp::kDisconnected;
+    if (status_ == EngineStatus::Pending || (busy() && tx_.stage != ModeTransaction::Stage::Prepared))
+      return baldurdp::kPending;
+    return isStreaming() ? baldurdp::kActive : baldurdp::kDisconnected;
+  }
+  uint8_t activeFormat() const
+  {
+    return displayState() == baldurdp::kActive ? uint8_t(plan_.format) : baldurdp::kInvalidFormat;
+  }
+  uint32_t preferredIndex() const
+  {
+    if (sameSink()) {
+      for (size_t i = 0; i < modes_.count; ++i)
+        if (modes_.modes[i] == content_.mode && allowedFormats(modes_.modes[i])) return uint32_t(i);
+    }
+    return uint32_t(modes_.preferredModeIndex(maxWidth_));
+  }
+
+  bool registerDisplay(baldurdp::Registration &r, uintptr_t length, uint32_t serviceId, uint32_t ownerId)
+  {
+    if (!validMessage(&r, length) || !r.callback || !r.context || !serviceId || !ownerId || r.ownerId ||
+        r.reserved || r.flags || window_.ownerId || !baldurdp::validWindow(r) || quarantined_ ||
+        level_ != EngineLevel::DpuScanout || useTpg()) return false;
+    serviceId_ = serviceId;
+    r.ownerId = ownerId;
+    window_ = r;
+    windowFetched_ = false;
+    managed_ = true;
     return true;
   }
 
-  // Apply an external display mode and/or scanout buffer request without dropping the trained DP link.
-  // Returns false with notReady=true if a mode switch was requested while disconnected.
-  bool applyModeRequest(const BaldurDpModeRequest &req, bool &notReady)
+  bool unregisterDisplay(baldurdp::Registration &r, uintptr_t length)
   {
-    notReady = false;
-    if (req.size < sizeof(BaldurDpModeRequest) || req.version != kBaldurDpDisplayContractVersion) return false;
+    if (!validMessage(&r, length) || r.callback || !ownerMatches(r.ownerId) || busy()) return false;
+    if (dpuActive_ && plan_.registered) {
+      if (!stopStreamKeepLink()) quarantine();
+      else markPending();
+    }
+    r.flags = !windowFetched_ && !quarantined_ ? baldurdp::kMayRelease : 0u;
+    if (windowFetched_ && window_.kind == baldurdp::kDynamicWindow) quarantine();
+    window_ = {};
+    content_ = {};
+    if (!dpuActive_ && !quarantined_) releaseMapping();
+    return true;
+  }
 
-    const bool keepMode = (req.modeIndex == kBaldurDpKeepActiveMode);
-    if (!keepMode) {
-      if (!isStreaming()) {
-        notReady = true;
+  bool populateDisplayInfo(baldurdp::BaldurDpDisplayInfo &out, uintptr_t length, uint32_t ownerId) const
+  {
+    if (!validMessage(&out, length) || !ownerMatches(ownerId)) return false;
+    fillDisplayInfo(out, generation_, displayState(), activeFormat(), activeModeIndex_, modes_, edid_, edidRaw_, edidBytes_);
+    for (uint32_t i = 0; i < out.modeCount; ++i) {
+      auto &m = out.modes[i];
+      m.formatMask = allowedFormats(modes_.modes[i]);
+      m.preferredFormat = (m.formatMask & 2u) ? baldurdp::kRgb10 : baldurdp::kRgb8;
+    }
+    return true;
+  }
+
+  // A registered window fixes base and capacity. A mode request names only a
+  // trained timing and its exact pixel layout, never an arbitrary DMA address.
+  bool applyModeRequest(const baldurdp::BaldurDpModeRequest &req, uintptr_t length,
+                        baldurdp::Transaction &ticket, uintptr_t ticketLength, const PortQueue &events)
+  {
+    using namespace baldurdp;
+    using Stage = ModeTransaction::Stage;
+    if (!validMessage(&req, length) || ticketLength != sizeof(ticket) || !ownerMatches(req.ownerId) ||
+        req.generation != generation_ || req.modeIndex >= modes_.count || req.format > kRgb10) return false;
+    const auto &mode = modes_.modes[req.modeIndex];
+    const auto format = DpPixelFormat(req.format);
+    if (req.operation == kPrepare) {
+      const uint32_t seq = events.sequence();
+      if (busy() || ticket.serviceId || ticket.ownerId || ticket.generation || ticket.serial ||
+          ticket.eventSequence || ticket.flags || !events.permits(seq) || !hotplug_.hasTrainedLink() ||
+          !linkPowered_ || quarantined_ || !(allowedFormats(mode) & dpFormatMask(format))) return false;
+      ScanoutPlan candidate{};
+      if (!prepareCandidate(mode, format, candidate) || !events.permits(seq)) {
+        if (!dpuActive_) releaseMapping();
         return false;
       }
-      if (req.modeIndex >= modes_.count) return false;
+      previous_ = {plan_, activeModeIndex_, dpuActive_};
+      const bool keep = sameSink() && content_.mode.horizontal.active == mode.horizontal.active &&
+                        content_.mode.vertical.active == mode.vertical.active;
+      if (!++serial_) ++serial_;
+      ticket = {serviceId_, req.ownerId, generation_, seq, serial_, keep ? kMayPreserveFrame : 0u};
+      tx_ = {Stage::Prepared, ticket, req.modeIndex, req.format};
+      return true;
     }
-
-    DpExternalTiming targetMode{};
-    if (!keepMode) {
-      targetMode = modes_.modes[req.modeIndex];
-    } else if (isStreaming()) {
-      targetMode = activeMode_;
+    if (!tx_.matches(req, ticket)) return false;
+    const bool ordered = publishing() || events.permits(ticket.eventSequence);
+    if (req.operation == kAbort || req.operation == kDiscard)
+      return finishFailure(ordered && req.operation == kAbort);
+    if (!ordered || quarantined_) return false;
+    if (req.operation == kQuiesce) {
+      // On an unsuccessful Apply, a second Quiesce protects reconstruction of
+      // the old pixels. It never replaces the original rollback snapshot.
+      ScanoutPlan candidate{};
+      if (!prepareCandidate(mode, format, candidate)) return false;
+      const bool live = tx_.stage == Stage::Prepared && dpuActive_ && !plan_.registered &&
+                        activeMode_ == mode && plan_.sameLayout(candidate) && plan_.disjoint(candidate);
+      if (dpuActive_ && !live && !stopStreamKeepLink()) return quarantine();
+      liveHandoff_ = live;
+      tx_.stage = Stage::Quiesced;
+      markPending();
+      return ordered && (events.permits(ticket.eventSequence) || publishing());
     }
-
-    ScanoutConfig nextScan = scanout_;
-    if (req.fbIova) nextScan.fbIova = req.fbIova;
-    if (req.fbWidth) nextScan.fbWidth = req.fbWidth;
-    else if (targetMode.horizontal.active) nextScan.fbWidth = targetMode.horizontal.active;
-    if (req.fbHeight) nextScan.fbHeight = req.fbHeight;
-    else if (targetMode.vertical.active) nextScan.fbHeight = targetMode.vertical.active;
-    if (req.fbStride) nextScan.fbStride = req.fbStride;
-    else if (nextScan.fbWidth) nextScan.fbStride = nextScan.fbWidth * 4u;
-
-    if (keepMode || (isStreaming() && req.modeIndex == activeModeIndex_)) {
-      return applyScanoutConfig(nextScan);
+    if (req.operation == kApply) {
+      if (tx_.stage != Stage::Quiesced || !baldur_display_smmu::current(permit_)) return false;
+      scanout_ = scanoutFor(mode);
+      registeredSource_ = true;
+      tx_.stage = Stage::Applied;
+      const bool ok = liveHandoff_ ? updateDpu13ScanoutLive(mode, format) :
+                                     startVideoStream(activeLink_, mode, format);
+      status_ = EngineStatus::Pending;
+      candidateReady_ = ok;
+      return ok && events.permits(ticket.eventSequence);
     }
-    return switchStreamMode(req.modeIndex, nextScan);
+    if (req.operation == kPublish) {
+      if (tx_.stage != Stage::Applied || !candidateReady_ || !activeScanoutValid() ||
+          !events.permits(ticket.eventSequence)) return false;
+      tx_.stage = Stage::Publishing;
+      return true;
+    }
+    if (req.operation != kCommit || !publishing() || !activeScanoutValid()) return false;
+    commitActive(req.modeIndex);
+    content_.mode = mode;
+    content_.length = edidBytes_;
+    content_.format = format;
+    memcpy(content_.edid, edidRaw_, edidBytes_);
+    return true;
+  }
+
+  void forceDisconnect()
+  {
+    const bool visible = hotplug_.hasTrainedLink() || busy();
+    tx_ = {};
+    content_ = {};
+    EngineSink sink(*this);
+    if (hotplug_.hasTrainedLink()) hotplug_.hpd(sink, false, false, 0);
+    teardownHardware(true);
+    clearReceiver();
+    status_ = EngineStatus::Idle;
+    if (visible) ++generation_;
   }
 
   // Read live clock/GDSC state without performing a single write.
@@ -858,10 +592,11 @@ class BaldurDpEngine {
   EngineStatus handlePortEvent(const PortEvent &ev)
   {
     if (!ev.valid || ev.port != 0) return status_;
-    const bool wasStreaming = isStreaming();
+    const bool wasStreaming = displayState() != baldurdp::kDisconnected;
     const uint32_t prevStarts = streamStartCount_;
     const PortStep step = portStep(port_, ev);
 
+    if (quarantined_) return status_ = EngineStatus::StreamFailed;
     if (level_ == EngineLevel::Disabled) return EngineStatus::Idle;
     if (level_ == EngineLevel::Survey) {
       survey();
@@ -870,13 +605,15 @@ class BaldurDpEngine {
 
     // Unplug, DP altmode exit, or pin change: tear down cleanly first.
     const bool leavingDp = !port_.dp || !port_.hpd || (step.changes & (kChDpExit | kChDetach | kChHpdDown));
-    const bool pinOrOrientChanged = (step.changes & (kChPin | kChOrientation)) != 0;
+    const bool pinOrOrientChanged = (step.changes & (kChPin | kChOrientation | kChMux)) != 0;
+    if (leavingDp || pinOrOrientChanged) content_ = {};
     if (leavingDp) {
       teardownHardware(true);
       if (level_ >= EngineLevel::LinkStream) {
         EngineSink sink(*this);
         hotplug_.hpd(sink, false, false, 0);
       }
+      clearReceiver();
       status_ = EngineStatus::Idle;
       if (wasStreaming) ++generation_;
       return status_;
@@ -890,7 +627,8 @@ class BaldurDpEngine {
     }
 
     const PinInfo pin = pinInfo(port_.pin);
-    if (!pin.supported || port_.orientation > 1 || ((pin.lanes == 4) != (port_.mux == kMuxDp4))) {
+    if (!pin.supported || port_.orientation > 1 || port_.mux != (pin.lanes == 4 ? kMuxDp4 : kMuxUsb3Dp)) {
+      clearReceiver();
       status_ = EngineStatus::UnsupportedPin;
       if (wasStreaming) ++generation_;
       return status_;
@@ -924,17 +662,17 @@ class BaldurDpEngine {
       lastPhyStage_ = 0;
       lastStreamStage_ = 0;
       hp = hotplug_.hpd(sink, true, attempt == 0 ? isIrq : false, pin.lanes);
-      if (hp == DpHotplugStatus::Active) break;
+      if (hp == DpHotplugStatus::Active || hp == DpHotplugStatus::Pending) break;
       // Auto-retry TrainFailed on non-IRQ plug when QMP PLL itself locked cleanly (lastPhyStage_ == 0).
       // Downgrade EQ pattern TPS4 -> TPS3 -> TPS2 if CR passed and EQ failed (matches stock dp_ctrl_on).
       if (hp != DpHotplugStatus::TrainFailed || isIrq || lastPhyStage_ != 0) break;
       uint8_t nextEqFallback = trainDiag_.eqFallback;
       unsigned maxRetries = 1u;
       if (trainDiag_.sawEq) {
-        if (caps_.eqPattern == DpTrainingPattern::Tps4 && nextEqFallback == 0u) {
+        if (caps_.eqPattern == DpTrainingPattern::Tps4 && caps_.tps3 && nextEqFallback == 0u) {
           nextEqFallback = 3u;
           maxRetries = 2u;
-        } else if (caps_.eqPattern == DpTrainingPattern::Tps3 && nextEqFallback != 2u) {
+        } else if (caps_.eqPattern != DpTrainingPattern::Tps2 && nextEqFallback != 2u) {
           nextEqFallback = 2u;
           maxRetries = 2u;
         }
@@ -957,7 +695,8 @@ class BaldurDpEngine {
     inTrainRetry_ = false;
     lastHotplugStatus_ = hp;
     lastEdidStatus_ = edidBytes_ ? parseEdid(edidRaw_, edidBytes_, edid_) : EdidStatus::InvalidSize;
-    if (hp != DpHotplugStatus::Active) {
+    if (hp != DpHotplugStatus::Active && hp != DpHotplugStatus::Pending) {
+      clearReceiver();
       teardownHardware(true);
       // Reset DpHotplug to Disconnected so a subsequent HPD=1 retries cleanly instead of staying stuck in TrainFailed.
       hotplug_.hpd(sink, false, false, 0);
@@ -977,16 +716,9 @@ class BaldurDpEngine {
     if (!wasStreaming || streamStartCount_ != prevStarts) {
       activeLink_ = hotplug_.link();
       modes_ = hotplug_.modes();
-      activeModeIndex_ = 0;
-      if (modes_.count) activeMode_ = modes_.modes[0];
-      if (maxWidth_ > 0 && modes_.count > 1 && activeMode_.horizontal.active > maxWidth_) {
-        for (size_t i = 1; i < modes_.count; ++i) {
-          if (modes_.modes[i].horizontal.active <= maxWidth_) {
-            (void)switchStreamMode(uint32_t(i), scanout_);
-            break;
-          }
-        }
-      }
+      activeModeIndex_ = hp == DpHotplugStatus::Pending ? baldurdp::kKeepActiveMode : hotplug_.firstModeIndex();
+      activeMode_ = hp == DpHotplugStatus::Pending ? DpExternalTiming{} : modes_.modes[activeModeIndex_];
+      if (!sameSink()) content_ = {};
       ++generation_;
     }
     return status_;
@@ -996,7 +728,10 @@ class BaldurDpEngine {
   void teardownHardware(bool restoreFsaToUsb)
   {
     if (!hal_) return;
-    disableDpu13Scanout();
+    if (quarantined_ || !disableDpu13Scanout()) {
+      quarantine();
+      return;
+    }
 
     const ClockGates g = readClockGates();
     if (g.canAccessDpP0()) {
@@ -1017,18 +752,15 @@ class BaldurDpEngine {
 
     if (g.canAccessDpLink()) {
       if (linkPowered_) {
-        // Only send PUSH_IDLE while link clocks are confirmed active (patch 0051 TZ safety rule).
-        hal_->wrDpLink(kLinkStateCtrl, kStatePushIdle);
-        for (unsigned i = 0; i < 100; ++i) {
-          if (hal_->rdDpAhb(kAhbIntrStatus2) & kIntr2IdlePatternSent) break;
-          hal_->delayUs(100);
-        }
+        if (!pushIdle() && xinPending_) { quarantine(); return; }
       }
       hal_->wrDpLink(kLinkStateCtrl, 0u);
       const uint32_t ml = hal_->rdDpLink(kLinkMainlinkCtrl);
       hal_->wrDpLink(kLinkMainlinkCtrl, ml & ~kMainlinkEnable);
     }
 
+    if (xinPending_ && (!g.canAccessDpLink() || !releaseExperimentalXins())) { quarantine(); return; }
+    releaseMapping();
     if (g.canAccessDpCore()) {
       const uint32_t auxCtrl = hal_->rdDpAux(kAuxCtrl);
       hal_->wrDpAux(kAuxCtrl, auxCtrl & ~kAuxCtrlEnable);
@@ -1089,7 +821,7 @@ class BaldurDpEngine {
     trainedPhyLanes_ = 0;
     activeLink_ = {};
     activeMode_ = {};
-    activeModeIndex_ = 0;
+    activeModeIndex_ = baldurdp::kKeepActiveMode;
   }
 
   // Hardware DP AUX transaction (native or I2C-over-AUX) with live clock-gate enforcement.
@@ -1143,6 +875,9 @@ class BaldurDpEngine {
     }
     hal_->wrDpAhb(kAhbIntrStatus, intr << kIntrStatus1AckShift);
 
+    // A DONE indication can accompany WRONG_DATA_CNT. In either case GO
+    // belongs to this transaction and must not be inherited by the next one.
+    hal_->wrDpAux(kAuxTransCtrl, trans & ~kAuxTransGo);
     if (intr & kIntrAuxError) {
       clearAuxPhyInterrupts();
       return DpAuxStatus::IoError;
@@ -1156,25 +891,24 @@ class BaldurDpEngine {
     if (!native && (intr & kIntrI2cDefer)) {
       return (intr & kIntrAuxXferDone) ? DpAuxStatus::Nack : DpAuxStatus::Defer;
     }
+    if (intr & kIntrWrongDataCnt) return DpAuxStatus::ShortTransfer;
     if (!(intr & kIntrAuxXferDone)) return DpAuxStatus::IoError;
 
     if (!isRead) return DpAuxStatus::Ack;
 
-    // Drain reply FIFO.
-    const uint32_t tc = hal_->rdDpAux(kAuxTransCtrl);
-    hal_->wrDpAux(kAuxTransCtrl, tc & ~kAuxTransGo);
+    // Validate the whole indexed response before publishing even its first byte.
+    uint8_t reply[128];
     hal_->wrDpAux(kAuxDataReg, kAuxDataIndexWrite | kAuxDataRead);
-    (void)hal_->rdDpAux(kAuxDataReg); // discard dummy header word
-
-    size_t got = 0;
+    (void)hal_->rdDpAux(kAuxDataReg); // dummy header word
+    bool complete = true;
     for (size_t i = 0; i < size; ++i) {
       const uint32_t word = hal_->rdDpAux(kAuxDataReg);
-      buf[i] = uint8_t((word >> kAuxDataShift) & 0xffu);
-      const uint32_t idx = (word >> kAuxDataIndexShift) & 0xffu;
-      if (idx != i) break;
-      ++got;
+      if (((word >> kAuxDataIndexShift) & 0xffu) != i) complete = false;
+      reply[i] = uint8_t((word >> kAuxDataShift) & 0xffu);
     }
-    return got == size ? DpAuxStatus::Ack : DpAuxStatus::ShortTransfer;
+    if (!complete) return DpAuxStatus::ShortTransfer;
+    memcpy(buf, reply, size);
+    return DpAuxStatus::Ack;
   }
 
   // Read one 16-byte EDID chunk via E-DDC I2C-over-AUX (segment 0x30 when offset >= 256, address 0x50).
@@ -1194,6 +928,183 @@ class BaldurDpEngine {
   }
 
  private:
+  bool useTpg() const { return tpg_ || level_ == EngineLevel::LinkStream; }
+  uint32_t liveMdpClock() const
+  {
+    if (!hal_ || !readClockGates().mdssGdscOn()) return 0;
+    return decodeMdpClkKhz(hal_->rdDispCc(kCcPll0LVal), hal_->rdDispCc(kCcPll0AlphaVal),
+                           hal_->rdDispCc(kCcPll0UserCtl), hal_->rdDispCc(kCcMdpRcg + kRcgCfg));
+  }
+
+  void clearReceiver()
+  {
+    caps_ = {};
+    edid_ = {};
+    edidBytes_ = 0;
+    modes_ = {};
+  }
+
+  bool sameSink() const
+  {
+    return content_.length && content_.length == edidBytes_ &&
+           !memcmp(content_.edid, edidRaw_, edidBytes_);
+  }
+
+  uint8_t allowedFormats(const DpExternalTiming &mode) const
+  {
+    const uint32_t w = mode.horizontal.active, h = mode.vertical.active;
+    if (!baldurdp::validFrame(window_, w, h, baldurdp::alignedStride(w))) return 0;
+    return window_.kind == baldurdp::kReservedWindow && rgb10Enabled() ?
+        mode.formatMask : uint8_t(mode.formatMask & dpFormatMask(DpPixelFormat::Rgb8));
+  }
+
+  ScanoutConfig scanoutFor(const DpExternalTiming &mode) const
+  {
+    return {uint32_t(window_.base), mode.horizontal.active, mode.vertical.active,
+            baldurdp::alignedStride(mode.horizontal.active)};
+  }
+
+  bool accessible() const
+  {
+    if (!hal_ || !hal_->displayAccessible()) return false;
+    const ClockGates g = readClockGates();
+    return g.canAccessMdss() && g.mdssMdpOn();
+  }
+
+  bool quarantine()
+  {
+    quarantined_ = true;
+    status_ = EngineStatus::StreamFailed;
+    return false;
+  }
+
+  void releaseMapping()
+  {
+    if (quarantined_ || dpuActive_) return;
+    baldur_display_smmu::release(permit_);
+    mapping_ = {};
+  }
+
+  bool validateMapping(const ScanoutPlan &plan, DpMappingProof &out)
+  {
+    using namespace baldur_display_smmu;
+    if (quarantined_ || !accessible()) return false;
+    if (permit_.kind == Permit::Kind::none && !acquireRead(permit_)) return false;
+    if (!proveDpMapping(*hal_, permit_, plan.fb.fbIova, uint64_t(plan.fb.fbIova) + plan.bytes, out)) return false;
+    for (const auto &entry : out.routes.streams)
+      if (entry.bank.fsr & kSmmuFsrFaults) return false;
+    return true;
+  }
+
+  bool makePlan(const DpExternalTiming &mode, DpPixelFormat format, bool dual,
+                ScanoutConfig fb, bool registered, ScanoutPlan &result)
+  {
+    if (!accessible() || quarantined_) return false;
+    const auto info = dpPixelFormatInfo(format);
+    result = {};
+    result.fb = fb;
+    result.dual = dual;
+    result.format = format;
+    result.registered = registered;
+    result.srcFormat = info.srcFormat;
+    result.unpack = info.unpack;
+    const uint64_t size = uint64_t(fb.fbStride) * fb.fbHeight;
+    if (registered) {
+      if (!(allowedFormats(mode) & dpFormatMask(format)) || fb.fbIova != window_.base ||
+          !baldurdp::validFrame(window_, fb.fbWidth, fb.fbHeight, fb.fbStride)) return false;
+      result.bytes = window_.kind == baldurdp::kReservedWindow ? window_.bytes : size;
+      result.experimental = format == DpPixelFormat::Rgb10 ||
+          (window_.kind == baldurdp::kReservedWindow && sameSink() && content_.format == DpPixelFormat::Rgb10);
+    } else {
+      if (format != DpPixelFormat::Rgb8) return false;
+      if (fb.fbIova == kDefaultSplashFb) {
+        const uint32_t addr = hal_->rdMdss(kVig0Rec0 + kRecSrc0Addr);
+        const uint32_t stride = hal_->rdMdss(kVig0Rec0 + kRecYStride0) & 0xffffu;
+        result.srcFormat = hal_->rdMdss(kVig0Rec0 + kRecSrcFormat);
+        result.unpack = hal_->rdMdss(kVig0Rec0 + kRecUnpackPattern);
+        if (addr < kSplashRegionBase || addr >= kSplashRegionEnd || (addr & 63u) ||
+            (result.srcFormat != 0x000236ffu && result.srcFormat != info.srcFormat) ||
+            result.unpack != info.unpack) return false;
+        result.fb.fbIova = addr;
+        result.fb.fbStride = stride;
+      }
+      const uint64_t base = result.fb.fbIova;
+      result.bytes = uint64_t(result.fb.fbStride) * result.fb.fbHeight;
+      if (base == baldurdp::kReservedBase && result.bytes <= baldurdp::kReservedBytes)
+        result.bytes = baldurdp::kReservedBytes;
+      else if (base < kSplashRegionBase || base >= kSplashRegionEnd || result.bytes > kSplashRegionEnd - base ||
+               (base & 63u)) return false;
+    }
+    return result.layout(mode.horizontal.active, mode.vertical.active);
+  }
+
+  bool prepareCandidate(const DpExternalTiming &mode, DpPixelFormat format, ScanoutPlan &next)
+  {
+    DpStreamParameters stream{};
+    DpMappingProof proof{};
+    return computeDpStream(mode, activeLink_, format, false, liveMdpClock(), stream) &&
+           makePlan(mode, format, stream.dualLm, scanoutFor(mode), true, next) &&
+           validateMapping(next, proof) && routeAvailable(*hal_, dpuActive_ ? &plan_ : nullptr, next);
+  }
+
+  bool prepareScanout(const DpExternalTiming &mode, DpPixelFormat format, bool dual)
+  {
+    ScanoutPlan next{};
+    if (!makePlan(mode, format, dual, scanout_, registeredSource_, next) ||
+        !validateMapping(next, mapping_)) return false;
+    if (!routeAvailable(*hal_, nullptr, next)) {
+      status_ = EngineStatus::DpuConflict;
+      return false;
+    }
+    plan_ = next;
+    return true;
+  }
+
+  void markPending()
+  {
+    status_ = EngineStatus::Pending;
+    activeMode_ = {};
+    activeModeIndex_ = baldurdp::kKeepActiveMode;
+    hotplug_.setStreamActive(false);
+    lastHotplugStatus_ = hotplug_.status();
+  }
+
+  void commitActive(uint32_t index)
+  {
+    tx_ = {};
+    candidateReady_ = false;
+    activeModeIndex_ = index;
+    activeMode_ = modes_.modes[index];
+    lastActive_ = candidate_;
+    status_ = EngineStatus::StreamingDpu;
+    hotplug_.setStreamActive(true);
+    lastHotplugStatus_ = hotplug_.status();
+  }
+
+  bool finishFailure(bool canRestore)
+  {
+    if (canRestore && !quarantined_) {
+      if (tx_.stage == ModeTransaction::Stage::Prepared) {
+        tx_ = {};
+        if (!dpuActive_) releaseMapping();
+        return true;
+      }
+      if (dpuActive_ && !stopStreamKeepLink()) quarantine();
+      if (!quarantined_ && previous_.active && previous_.index < modes_.count && linkPowered_) {
+        const auto &old = modes_.modes[previous_.index];
+        scanout_ = previous_.plan.fb;
+        registeredSource_ = previous_.plan.registered;
+        if ((old.formatMask & dpFormatMask(previous_.plan.format)) &&
+            startVideoStream(activeLink_, old, previous_.plan.format)) {
+          commitActive(previous_.index);
+          return true;
+        }
+      }
+    }
+    forceDisconnect();
+    return false;
+  }
+
   // Adapter connecting BaldurDpEngine hardware operations into the verified DpHotplug state machine.
   struct EngineSink {
     BaldurDpEngine &eng;
@@ -1201,6 +1112,7 @@ class BaldurDpEngine {
 
     DpAuxStatus auxRead(uint32_t address, uint8_t *bytes, size_t size)
     {
+      if (address == 0) eng.clearReceiver();
       if (address == 0 && !eng.inTrainRetry_ && eng.trainDiag_.attempts > 0u) {
         eng.trainDiag_ = {};
       }
@@ -1214,20 +1126,7 @@ class BaldurDpEngine {
         eng.trainDiag_.lastAuxStatus = uint8_t(st);
         return st;
       }
-      if (size == kDpReceiverCapBytes && (address == 0x0000u || address == 0x2200u)) {
-        if (eng.trainDiag_.eqFallback == 3u) {
-          bytes[3] &= static_cast<uint8_t>(~0x80u); // downgrade TPS4 -> TPS3 (or TPS2)
-        } else if (eng.trainDiag_.eqFallback == 2u) {
-          bytes[3] &= static_cast<uint8_t>(~0x80u);
-          bytes[2] &= static_cast<uint8_t>(~0x40u); // force TPS2
-        }
-        DpReceiverCaps parsed{};
-        if (parseDpReceiverCaps(bytes, size, parsed)) eng.caps_ = parsed;
-        const bool hasExt = (address == 0x0000u) && ((bytes[14] & 0x80u) != 0u);
-        if (!hasExt && !eng.sinkD0Woken_ && eng.caps_.revision >= 0x11u) {
-          eng.wakeSinkD0();
-        }
-      } else if (address == 0x0202u && size == 6u) {
+      if (address == 0x0202u && size == 6u) {
         if (!eng.trainDiag_.hasFirstStatus) {
           memcpy(eng.trainDiag_.firstStatus, bytes, 6u);
           eng.trainDiag_.hasFirstStatus = true;
@@ -1287,7 +1186,37 @@ class BaldurDpEngine {
       eng.setTrainingPattern(pattern);
     }
     void delayUs(unsigned us) { eng.hal_->delayUs(us); }
-    bool startStream(DpLink link, const DpExternalTiming &mode) { return eng.startVideoStream(link, mode); }
+    DpReceiverCaps selectReceiverCaps(const DpReceiverCaps &caps)
+    {
+      eng.caps_ = caps;
+      if (caps.revision >= 0x11u && !eng.sinkD0Woken_) eng.wakeSinkD0();
+      auto effective = caps;
+      if (eng.trainDiag_.eqFallback == 3u && caps.eqPattern == DpTrainingPattern::Tps4)
+        effective.eqPattern = caps.tps3 ? DpTrainingPattern::Tps3 : DpTrainingPattern::Tps2;
+      if (eng.trainDiag_.eqFallback == 2u) effective.eqPattern = DpTrainingPattern::Tps2;
+      return effective;
+    }
+    DpStreamPolicy streamPolicy() const
+    {
+      DpStreamPolicy policy{};
+      policy.useTpg = eng.useTpg();
+      policy.allowRgb10 = eng.rgb10_ && eng.managed_ && !policy.useTpg;
+      policy.mdpClkKhz = eng.liveMdpClock();
+      policy.maxWidth = eng.maxWidth_;
+      return policy;
+    }
+    DpHotplugStatus startStream(DpLink link, const DpExternalTiming &mode)
+    {
+      if (eng.managed_ && !eng.useTpg()) {
+        // An IOAV producer may register after training. Never scan its
+        // window before it has drained jobs and prepared the pixel layout.
+        eng.status_ = EngineStatus::Pending;
+        ++eng.streamStartCount_;
+        return DpHotplugStatus::Pending;
+      }
+      return eng.startVideoStream(link, mode, DpPixelFormat::Rgb8) ?
+          DpHotplugStatus::Active : DpHotplugStatus::StreamFailed;
+    }
     void teardown() { eng.teardownHardware(false); }
   };
 
@@ -1633,25 +1562,15 @@ class BaldurDpEngine {
       return status_;
     }
 
-    uint8_t rawCaps[kDpReceiverCapBytes] = {};
-    if (dpAuxTransfer(true, true, 0x0000u, rawCaps, sizeof(rawCaps)) != DpAuxStatus::Ack) {
+    EngineSink sink(*this);
+    DpReceiverCaps selected{};
+    DpAuxStatus reply{};
+    if (!dp_train_detail::readReceiverCaps(sink, selected, reply)) {
       teardownHardware(true);
       status_ = EngineStatus::AuxError;
       return status_;
     }
-    if (!parseDpReceiverCaps(rawCaps, sizeof(rawCaps), caps_)) {
-      teardownHardware(true);
-      status_ = EngineStatus::AuxError;
-      return status_;
-    }
-    if (caps_.extendedCapsPresent) {
-      uint8_t extCaps[kDpReceiverCapBytes] = {};
-      if (dpAuxTransfer(true, true, 0x2200u, extCaps, sizeof(extCaps)) == DpAuxStatus::Ack) {
-        DpReceiverCaps parsedExt{};
-        if (parseDpReceiverCaps(extCaps, sizeof(extCaps), parsedExt)) caps_ = parsedExt;
-      }
-    }
-    wakeSinkD0();
+    sink.selectReceiverCaps(selected);
 
     // Read base EDID block (128 bytes) + advertised extension blocks (up to kEdidMaxBlocks).
     memset(edidRaw_, 0, sizeof(edidRaw_));
@@ -1979,26 +1898,22 @@ class BaldurDpEngine {
   }
 
   // Configure DISPCC PIXEL0 MND, DP mainlink MSA/TU, and launch TPG (Level 3) or DPU 13.0 INTF0 (Level 4).
-  bool startVideoStream(DpLink link, const DpExternalTiming &mode)
+  bool startVideoStream(DpLink link, const DpExternalTiming &mode, DpPixelFormat format)
   {
-    const DpTiming timing = externalToTiming(mode);
-    DpMsaTu msa{};
-    if (!computeDpMsaTu(timing, link, msa)) { lastStreamStage_ = 1; return false; }
-
-    const DpTuRegs tu = computeQualcommDpTu(timing, link);
-    if (!tu.valid) { lastStreamStage_ = 1; return false; }
-
-    const bool useTpg = tpg_ || (level_ == EngineLevel::LinkStream);
-    // Kaanapali DP0 sets wide_bus_supported = true (2ppc) for all even-timed DPU modes (matches Linux patch 0051
-    // and halves DISPCC DPTX0_PIXEL0 frequency, e.g. 320.77 MHz -> 160.385 MHz for 3440x1440@60).
-    // DP P0 internal TPG runs at 1 pixel per clock.
-    const bool evenHoriz =
-        ((mode.horizontal.active | mode.horizontal.backPorch | mode.horizontal.frontPorch | mode.horizontal.syncWidth) &
-         1u) == 0u;
-    const bool wideBus = !useTpg && evenHoriz;
-
-    const Pixel0Mnd mnd = computePixel0Mnd(link.rateKhz, timing.pixelKhz, wideBus);
-    if (!mnd.valid) { lastStreamStage_ = 2; return false; }
+    DpStreamParameters stream{};
+    const bool useTpg = this->useTpg();
+    if (!computeDpStream(mode, link, format, useTpg, liveMdpClock(), stream)) {
+      lastStreamStage_ = 1;
+      return false;
+    }
+    const auto &msa = stream.msa;
+    const auto &mnd = stream.mnd;
+    const auto &tu = stream.tu;
+    const bool wideBus = stream.wideBus;
+    if (!useTpg && !prepareScanout(mode, format, stream.dualLm)) {
+      lastStreamStage_ = 2;
+      return false;
+    }
 
     // Enable DISPCC DPTX0 PIXEL0 clock sourced from DP0_PHY_PLL_VCO_DIV_CLK (parent map 5: src 2).
     const bool useMnd = mnd.m < mnd.n;
@@ -2011,10 +1926,10 @@ class BaldurDpEngine {
 
     if (!readClockGates().canAccessDpP0()) { lastStreamStage_ = 3; return false; }
 
-    // Program DP Link stream configuration (8 bpc RGB, synchronous clock).
+    // CFG[9:8] is independent of ASSR (bit 10). MSA uses the same format.
     uint32_t cfg = hal_->rdDpLink(kLinkConfigCtrl);
     cfg &= ~(0x3u << kCfgBpcShift);
-    cfg |= (1u << kCfgBpcShift); // 8 bpc code = 1
+    cfg |= uint32_t(dpPixelFormatInfo(format).cfgBpc) << kCfgBpcShift;
     hal_->wrDpLink(kLinkConfigCtrl, cfg);
 
     const uint32_t misc = uint32_t(msa.misc0) | kMisc0SyncClk | (uint32_t(msa.misc1) << 8);
@@ -2056,170 +1971,194 @@ class BaldurDpEngine {
     hal_->wrDpLink(kLinkValidBoundary2, validBoundary2);
 
     if (useTpg) {
-      hal_->wrDpLink(kLinkStateCtrl, kStateSendVideo);
+      if (!sendVideo()) { lastStreamStage_ = 5; return false; }
       programDpP0Tpg(mode);
       tpgActive_ = true;
       wideBusActive_ = false;
       lastStreamStage_ = 0;
       ++streamStartCount_;
       status_ = EngineStatus::StreamingTpg;
-      captureActiveSnapshot(link, mode, dpTu, validBoundary, validBoundary2, true);
-      return true;
+      return captureActiveSnapshot(link, mode, dpTu, validBoundary, validBoundary2, true);
     }
 
     // Enable DPU 13.0 INTF0 video timing engine FIRST, then assert DP SEND_VIDEO and poll READY_FOR_VIDEO.
-    if (!enableDpu13Scanout(mode, wideBus)) {
+    if (!enableDpu13Scanout(mode, wideBus, stream.dualLm)) {
       hal_->wrDpLink(kLinkStateCtrl, 0u);
       lastStreamStage_ = 4;
       return false;
     }
 
-    hal_->wrDpLink(kLinkStateCtrl, kStateSendVideo);
-    for (unsigned poll = 0; poll < 50; ++poll) {
-      if (hal_->rdDpLink(kLinkMainlinkReady) & kMainlinkReadyForVideo) break;
-      hal_->delayUs(1000);
+    if (!sendVideo()) {
+      lastStreamStage_ = 5;
+      return false;
     }
-
     wideBusActive_ = wideBus;
+    if (!captureActiveSnapshot(link, mode, dpTu, validBoundary, validBoundary2, false)) {
+      lastStreamStage_ = 6;
+      return false;
+    }
     lastStreamStage_ = 0;
     ++streamStartCount_;
     status_ = EngineStatus::StreamingDpu;
-    captureActiveSnapshot(link, mode, dpTu, validBoundary, validBoundary2, false);
     return true;
   }
 
-  // Stop only the active video stream (DPU/TPG + SEND_VIDEO + PIXEL0) while keeping the trained QMP PHY
-  // and DP link clocks running so a live mode switch completes without link re-training.
-  void stopStreamKeepLink()
+  // DP_INTR_STATUS2 is latched. A previous stream's READY or IDLE
+  // indication must not satisfy a later SEND_VIDEO or PUSH_IDLE.
+  bool linkTransition(uint32_t command, uint32_t event, unsigned polls, unsigned us)
   {
-    disableDpu13Scanout();
-    const ClockGates g = readClockGates();
-    if (g.canAccessDpP0()) {
-      hal_->wrDpP0(kP0TpgMain, 0u);
-      hal_->wrDpP0(kP0BistEnable, 0u);
-      // Clear only TPG/BIST bit 0; preserve BIT(8) (kP0TimingEngineDpuEn) matching stock msm_drm.ko.
-      const uint32_t te = hal_->rdDpP0(kP0TimingEngineEn);
-      hal_->wrDpP0(kP0TimingEngineEn, te & ~1u);
-    }
-    tpgActive_ = false;
-    if (g.canAccessDpLink() && linkPowered_) {
-      hal_->wrDpLink(kLinkStateCtrl, kStatePushIdle);
-      for (unsigned i = 0; i < 100; ++i) {
-        if (hal_->rdDpAhb(kAhbIntrStatus2) & kIntr2IdlePatternSent) break;
-        hal_->delayUs(100);
+    if (!hal_->displayAccessible() || !readClockGates().canAccessDpLink()) return false;
+    hal_->wrDpAhb(kAhbIntrStatus2, event << 1);
+    if (hal_->rdDpAhb(kAhbIntrStatus2) & event) return false;
+    hal_->wrDpLink(kLinkStateCtrl, command);
+    for (unsigned i = 0; i < polls; ++i) {
+      if (!hal_->displayAccessible() || !readClockGates().canAccessDpLink()) return false;
+      if ((hal_->rdDpAhb(kAhbIntrStatus2) & event) &&
+          (command != kStateSendVideo || (hal_->rdDpLink(kLinkMainlinkReady) & kMainlinkReadyForVideo))) {
+        hal_->wrDpAhb(kAhbIntrStatus2, event << 1);
+        return true;
       }
-      hal_->wrDpLink(kLinkStateCtrl, 0u);
+      hal_->delayUs(us);
     }
-    if (g.mdssGdscOn() && enabledPixel0Clk_) {
-      phyDump_.pixel0RcgParkOk = parkDispRcgToTcxo(kCcDpPixel0Rcg);
-      disableDispCbcr(kCcDpPixel0);
-      enabledPixel0Clk_ = false;
-    }
-  }
-
-  bool switchStreamMode(uint32_t modeIndex, const ScanoutConfig &nextScan)
-  {
-    if (!hal_ || !linkPowered_ || modeIndex >= modes_.count) return false;
-    const ScanoutConfig prevScan = scanout_;
-    const uint32_t prevIdx = activeModeIndex_;
-    const DpExternalTiming prevMode = activeMode_;
-
-    stopStreamKeepLink();
-    scanout_ = nextScan;
-    activeModeIndex_ = modeIndex;
-    activeMode_ = modes_.modes[modeIndex];
-    if (startVideoStream(activeLink_, activeMode_)) return true;
-
-    // Best-effort rollback to previous mode on failure.
-    scanout_ = prevScan;
-    activeModeIndex_ = prevIdx;
-    activeMode_ = prevMode;
-    (void)startVideoStream(activeLink_, activeMode_);
     return false;
   }
 
-  // Strictly read-only probe of apps-smmu@15000000 MDSS SID 0x800/0x802 context bank.
+  bool sendVideo() { return linkTransition(kStateSendVideo, kIntr2ReadyForVideo, 50, 1000); }
+  bool pushIdle() { return linkTransition(kStatePushIdle, kIntr2IdlePatternSent, 100, 100); }
+
+  // Retain the mapping from Prepare through CPU writes, Apply, and rollback.
+  // Drain CTL and INTF before parking PIXEL0 or changing the source layout.
+  bool stopStreamKeepLink()
+  {
+    if (quarantined_ || !disableDpu13Scanout() || !linkPowered_ || !pushIdle()) return quarantine();
+    hal_->wrDpLink(kLinkStateCtrl, 0u);
+    if (!releaseExperimentalXins()) return quarantine();
+    if (enabledPixel0Clk_) {
+      if (!readClockGates().canAccessDpP0()) return quarantine();
+      const uint32_t te = hal_->rdDpP0(kP0TimingEngineEn);
+      hal_->wrDpP0(kP0TimingEngineEn, te & ~1u);
+      phyDump_.pixel0RcgParkOk = parkDispRcgToTcxo(kCcDpPixel0Rcg);
+      if (!phyDump_.pixel0RcgParkOk) return quarantine();
+      disableDispCbcr(kCcDpPixel0);
+      enabledPixel0Clk_ = false;
+    }
+    return true;
+  }
+
+  bool releaseExperimentalXins()
+  {
+    if (!xinPending_) return true;
+    if (!haltAndRelease(*hal_, plan_.dual, [&] { return accessible(); })) return false;
+    xinPending_ = false;
+    return true;
+  }
+
+  // Use the same checked SID selection for diagnostics and DMA admission.
   DisplaySmmuSnapshot probeDisplaySmmu() const
   {
     DisplaySmmuSnapshot out{};
-    if (!hal_ || !hal_->hasSmmu()) return out;
-    const uint32_t idr0 = hal_->rdSmmu(kSmmuIdr0);
-    const uint32_t idr1 = hal_->rdSmmu(kSmmuIdr1);
-    uint32_t groups = idr0 & 0xffu;
-    if (groups > 128u) groups = 128u;
-    const uint32_t banks = idr1 & 0xffu;
-    const uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
-    if ((idr1 >> 31) || !groups || !banks || banks > 128u || pages > 128u ||
-        uint64_t(pages + banks) * 4096ULL > kAppsSmmuBytes) {
-      return out;
-    }
-
-    uint32_t matches = 0;
-    for (uint32_t i = 0; i < groups; ++i) {
-      const uint32_t smr = hal_->rdSmmu(kSmmuSmrBase + i * 4u);
-      if (!(smr >> 31)) continue;
-      if (((kDisplaySmmuSid ^ smr) & ~(smr >> 16) & 0x7fffu) != 0u) continue;
-      ++matches;
-      if (matches == 1u) {
-        out.valid = true;
-        out.smrIdx = i;
-        out.smr = smr;
-        out.s2cr = hal_->rdSmmu(kSmmuS2crBase + i * 4u);
-      }
-    }
-    out.unique = (matches == 1u);
-    if (!out.valid) return out;
-    if (((out.s2cr >> 16) & 3u) != 0u) return out; // bypass/fault S2CR has no CB
-    const uint32_t bank = out.s2cr & 0xffu;
-    if (bank >= banks) return out;
-    out.bank = bank;
-    out.cbar = hal_->rdSmmu(kSmmuCbarBase + bank * 4u);
-    out.cba2r = hal_->rdSmmu(kSmmuCba2rBase + bank * 4u);
-    const uint32_t cbOff = (pages + bank) * 4096u;
-    if (cbOff + 0x1000u > kAppsSmmuBytes) return out;
-    out.cbOff = cbOff;
-    out.sctlr = hal_->rdSmmu(cbOff + kSmmuCbSctlr);
-    out.tcr = hal_->rdSmmu(cbOff + kSmmuCbTcr);
-    const uint32_t ttLo = hal_->rdSmmu(cbOff + kSmmuCbTtbr0Lo);
-    const uint32_t ttHi = hal_->rdSmmu(cbOff + kSmmuCbTtbr0Hi);
-    out.ttbr0 = (uint64_t(ttHi & 0xffffu) << 32) | ttLo;
-    out.fsr = hal_->rdSmmu(cbOff + kSmmuCbFsr);
-    const uint32_t farLo = hal_->rdSmmu(cbOff + kSmmuCbFarLo);
-    const uint32_t farHi = hal_->rdSmmu(cbOff + kSmmuCbFarHi);
-    out.far = (uint64_t(farHi) << 32) | farLo;
+    DpMappingRoutes routes{};
+    if (!hal_ || !hal_->hasSmmu() || !readDpMappingRoutes(*hal_, routes)) return out;
+    const auto &entry = routes.streams[0];
+    out.valid = out.unique = true;
+    out.smrIdx = entry.group;
+    out.smr = entry.smr;
+    out.s2cr = entry.s2cr;
+    if (!entry.bank.read) return out;
+    out.bank = entry.s2cr & 0xffu;
+    out.cbOff = routes.cbOffset(0);
+    out.cbar = entry.bank.cbar;
+    out.cba2r = entry.bank.cba2r;
+    out.sctlr = entry.bank.sctlr;
+    out.tcr = entry.bank.tcr;
+    out.ttbr0 = (uint64_t(entry.bank.ttbr0hi & 0xffffu) << 32) | entry.bank.ttbr0lo;
+    out.fsr = entry.bank.fsr;
+    uint32_t lo = 0, hi = 0;
+    if (!hal_->readSmmu(out.cbOff + kSmmuCbFarLo, lo) || !hal_->readSmmu(out.cbOff + kSmmuCbFarHi, hi)) return {};
+    out.far = (uint64_t(hi) << 32) | lo;
     out.cbRead = true;
     return out;
   }
 
-  // If ABL enabled Stage-1 translation on MDSS CB with a partial splash_region table (e.g. 32 MiB up to
-  // 0xfe800000) and our external scanout inside [0xfc800000, 0xff300000) faults in FSR, atomically switch
-  // that Stage-1-only bank to identity bypass (matching SM8550/SM8750/SM8845 ABLs) and unstall any pending DMA.
-  // Performs ZERO SMMU writes if CB is already in bypass or has no splash_region fault.
+  bool activeScanoutValid()
+  {
+    if (!dpuActive_ || !accessible() || !readClockGates().canAccessDpP0() ||
+        !baldur_display_smmu::current(permit_) || mapping_.generation != permit_.generation ||
+        !routeAvailable(*hal_, &plan_, plan_) || !plan_.latched(*hal_) ||
+        !(hal_->rdMdss(kIntf0 + kIntfStatus) & 1u) ||
+        !(hal_->rdDpLink(kLinkMainlinkReady) & kMainlinkReadyForVideo)) return false;
+    DpMappingRoutes current{};
+    if (!readDpMappingRoutes(*hal_, current) || !sameDpMappingRoutes(mapping_.routes, current)) return false;
+    for (const auto &entry : current.streams)
+      if (entry.bank.fsr & kSmmuFsrFaults) return false;
+    return true;
+  }
+
+  bool soleSplashUser(const DpMappingRoutes &routes) const
+  {
+    if (!routes.exclusiveDisplayBank(3) || !accessible()) return false;
+    for (const auto &entry : routes.streams) {
+      if ((entry.s2cr & 0x300ffu) != 3u || !entry.bank.read ||
+          ((entry.bank.cbar >> 16) & 3u) != 1u || !(entry.bank.sctlr & kSmmuSctlrM)) return false;
+    }
+    // A display-wide context is never changed while the panel or a different
+    // DPU client is fetching, even if DP is the only software reader.
+    for (unsigned n = 0; n < 6u; ++n) {
+      if (n == 1u) continue;
+      const uint32_t base = kCtl0 + n * kCtlStride;
+      if (hal_->rdMdss(base + kCtlIntfActive) || hal_->rdMdss(base + kCtlPipeActive) ||
+          hal_->rdMdss(base + kCtlFetchActive) || hal_->rdMdss(base + kCtlWbActive) ||
+          hal_->rdMdss(base + kCtlCwbActive) || hal_->rdMdss(base + kCtlFlush)) return false;
+    }
+    for (unsigned n = 1; n < 4; ++n)
+      if (hal_->rdMdss(kIntf0 + n * (kIntf1 - kIntf0) + kIntfTimingEn) & 1u) return false;
+    return routeAvailable(*hal_, &plan_, plan_);
+  }
+
+  // The existing ABL splash-only recovery is restricted to a new translation
+  // fault in a previously proven range. The RGB10 route is always read-only.
   bool recoverSplashSmmuFaultIfNeeded(ActiveStreamSnapshot &snap)
   {
-    if (!hal_ || !hal_->hasSmmu() || !dpuActive_) return false;
-    if (scanout_.fbIova < kSplashRegionBase || scanout_.fbIova >= kSplashRegionEnd) return false;
-    const DisplaySmmuSnapshot &sm = snap.smmu;
-    if (!sm.valid || !sm.unique || !sm.cbRead) return false;
-    if (((sm.s2cr >> 16) & 3u) != 0u || ((sm.cbar >> 16) & 3u) != 1u) return false;
-    if ((sm.sctlr & kSmmuSctlrM) == 0u) return false;
-    if ((sm.fsr & kSmmuFsrFaults) == 0u) return false;
-    if (sm.far < kSplashRegionBase || sm.far >= kSplashRegionEnd) return false;
-
-    const uint32_t cb = sm.cbOff;
-    // Switch MDSS CB from partial Stage-1 identity map to Stage-1 bypass (clear M + CFCFG); NEVER touch SMR/S2CR/CB0.
-    // Terminate any stalled transaction (RESUME=1) BEFORE W1C FSR, and write non-zero to TLBIALL/TLBSYNC (Gunyah trap).
-    hal_->wrSmmu(cb + kSmmuCbSctlr, sm.sctlr & ~(kSmmuSctlrM | kSmmuSctlrCfcfg));
-    if (sm.fsr & kSmmuFsrSs) hal_->wrSmmu(cb + kSmmuCbResume, 1u);
-    hal_->wrSmmu(cb + kSmmuCbFsr, sm.fsr & kSmmuFsrFaults);
-    hal_->wrSmmu(cb + kSmmuCbTlbiAll, 0xffffffffu);
-    hal_->wrSmmu(cb + kSmmuCbTlbSync, 0xffffffffu);
-    for (unsigned i = 0; i < 100; ++i) {
-      if ((hal_->rdSmmu(cb + kSmmuCbTlbStatus) & 1u) == 0u) break;
-      hal_->delayUs(5);
-    }
-    snap.smmuRecovered = true;
-    return true;
+    using namespace baldur_display_smmu;
+    const auto &sm = snap.smmu;
+    if (plan_.experimental || plan_.format != DpPixelFormat::Rgb8 || !sm.cbRead || sm.bank != 3u ||
+        permit_.context != Context::boot || !mapping_.valid || mapping_.begin < kSplashRegionBase ||
+        mapping_.end > kSplashRegionEnd || sm.far < mapping_.begin || sm.far >= mapping_.end ||
+        (sm.fsr & kSmmuFsrFaults) != (kSmmuFsrSs | (1u << 1)) ||
+        !soleSplashUser(mapping_.routes) || !upgrade(permit_)) return false;
+    const auto recover = [&]() {
+      DpMappingRoutes now{};
+      if (!readDpMappingRoutes(*hal_, now) || !sameDpMappingRoutes(mapping_.routes, now) || !soleSplashUser(now))
+        return false;
+      const auto live = probeDisplaySmmu();
+      if (!live.cbRead || live.cbOff != sm.cbOff || live.far != sm.far || live.fsr != sm.fsr) return false;
+      const uint32_t cb = sm.cbOff;
+      // ABL CB3 stall termination precedes FSR W1C. Gunyah requires nonzero
+      // TLBIALL/TLBSYNC stores. No SMR, S2CR or other bank is modified.
+      hal_->wrSmmu(cb + kSmmuCbSctlr, sm.sctlr & ~(kSmmuSctlrM | kSmmuSctlrCfcfg));
+      hal_->wrSmmu(cb + kSmmuCbResume, 1u);
+      hal_->wrSmmu(cb + kSmmuCbFsr, sm.fsr & kSmmuFsrFaults);
+      hal_->wrSmmu(cb + kSmmuCbTlbiAll, 0xffffffffu);
+      hal_->wrSmmu(cb + kSmmuCbTlbSync, 0xffffffffu);
+      for (unsigned i = 0; i < 100; ++i) {
+        uint32_t status = 0;
+        if (!hal_->readSmmu(cb + kSmmuCbTlbStatus, status)) return false;
+        if (!(status & 1u)) {
+          DpMappingRoutes post{};
+          if (!readDpMappingRoutes(*hal_, post)) return false;
+          for (auto &entry : now.streams) entry.bank.sctlr &= ~(kSmmuSctlrM | kSmmuSctlrCfcfg);
+          return sameDpMappingRoutes(now, post);
+        }
+        hal_->delayUs(5);
+      }
+      return false;
+    };
+    const bool ok = recover();
+    downgrade(permit_);
+    if (!ok || !validateMapping(plan_, mapping_)) return false;
+    refreshActiveTelemetry(snap);
+    snap.smmuRecovered = snap.intf0FrameDelta && !snap.intf0Underrun && activeScanoutValid();
+    return snap.smmuRecovered;
   }
 
   void refreshActiveTelemetry(ActiveStreamSnapshot &snap)
@@ -2238,11 +2177,12 @@ class BaldurDpEngine {
     if (g.canAccessDpP0()) {
       snap.dpP0TimingEn = hal_->rdDpP0(kP0TimingEngineEn);
     }
-    if (g.canAccessMdss()) {
+    if (!snap.tpg && g.canAccessMdss()) {
       // Clear ONLY INTF0 underrun/vsync status bits (24/25) — NEVER touch built-in panel INTF1/INTF2 bits (26..29).
       hal_->wrMdss(kMdpTopIntrClear, kMdpTopIntrIntf0Underrun | kMdpTopIntrIntf0Vsync);
       const uint32_t fc1 = hal_->rdMdss(kIntf0 + kIntfFrameCount);
       hal_->delayUs(50000); // 50 ms live frame-rate & underrun verification (~3 frames @ 60 Hz)
+      if (!accessible()) { snap.valid = false; return; }
       const uint32_t fc2 = hal_->rdMdss(kIntf0 + kIntfFrameCount);
       const uint32_t topIntr = hal_->rdMdss(kMdpTopIntrStatus);
       snap.dpPhySel = hal_->rdMdss(kMdpTopDpPhyIntfSel);
@@ -2273,7 +2213,7 @@ class BaldurDpEngine {
     snap.smmu = probeDisplaySmmu();
   }
 
-  void captureActiveSnapshot(DpLink link, const DpExternalTiming &mode,
+  bool captureActiveSnapshot(DpLink link, const DpExternalTiming &mode,
                              uint32_t dpTu, uint32_t validBoundary, uint32_t validBoundary2, bool tpg)
   {
     ActiveStreamSnapshot snap{};
@@ -2293,11 +2233,19 @@ class BaldurDpEngine {
     snap.tuReg = dpTu;
     snap.vbReg = validBoundary;
     snap.vb2Reg = validBoundary2;
+    snap.bpc = tpg ? 8u : dpPixelFormatInfo(plan_.format).bpc;
+    snap.srcFormat = tpg ? 0u : plan_.srcFormat;
     refreshActiveTelemetry(snap);
-    if (recoverSplashSmmuFaultIfNeeded(snap)) {
-      refreshActiveTelemetry(snap);
+    if (!snap.valid || !snap.mainlinkReady) return false;
+    if (!tpg) {
+      if (snap.smmu.fsr & kSmmuFsrFaults) {
+        if (!recoverSplashSmmuFaultIfNeeded(snap)) return quarantine();
+      }
+      if (!snap.intf0FrameDelta || snap.intf0Underrun || !activeScanoutValid()) return false;
     }
-    lastActive_ = snap;
+    if (busy()) candidate_ = snap;
+    else lastActive_ = snap;
+    return true;
   }
 
   void programDpP0Tpg(const DpExternalTiming &mode)
@@ -2398,7 +2346,7 @@ class BaldurDpEngine {
     hal_->wrMdss(recBase + kRecSrc0Addr, fbIova);
     hal_->wrMdss(recBase + kRecYStride0, stride);
     hal_->wrMdss(recBase + kRecYStride1, 0u);
-    hal_->wrMdss(recBase + kRecCdpCntl, kRecCdpPreload64Enable);
+    hal_->wrMdss(recBase + kRecCdpCntl, plan_.experimental ? 0u : kRecCdpPreload64Enable);
     hal_->wrMdss(recBase + kRecDecimation, 0u);
     hal_->wrMdss(recBase + kRecUbwcErrorStatus, 1u << 31);
   }
@@ -2420,116 +2368,46 @@ class BaldurDpEngine {
     }
   }
 
-  void programDpu13PipesAndMixers(uint32_t outW, uint32_t outH, bool dualLm,
-                                  uint32_t &fetchPipeMask, uint32_t &layerMask, uint32_t &pipeAndLmFlush)
+  bool programDpu13PipesAndMixers(uint32_t outW, uint32_t outH)
   {
-    // Read-only probe of live built-in panel VIG0 (MDSS +0x2c000 / +0x2d000) to adopt exact DPU 13.0 pixel
-    // format/unpack, QoS LUTs, and verified splash fallback address/stride.
-    const uint32_t liveFmt = hal_->rdMdss(kVig0Rec0 + kRecSrcFormat);
-    const uint32_t liveUnpack = hal_->rdMdss(kVig0Rec0 + kRecUnpackPattern);
-    const uint32_t liveAddr = hal_->rdMdss(kVig0Rec0 + kRecSrc0Addr);
-    const uint32_t liveStride = hal_->rdMdss(kVig0Rec0 + kRecYStride0) & 0xffffu;
-    const uint32_t liveDangerLut = hal_->rdMdss(kVig0 + kSsppCmnDangerLut);
-    const uint32_t liveSafeLut = hal_->rdMdss(kVig0 + kSsppCmnSafeLut);
-    const uint32_t liveCreq0 = hal_->rdMdss(kVig0 + kSsppCmnCreqLut0);
-    const uint32_t liveCreq1 = hal_->rdMdss(kVig0 + kSsppCmnCreqLut1);
-    const uint32_t liveQosCtrl = hal_->rdMdss(kVig0 + kSsppCmnQosCtrl);
-
-    const uint32_t fbW = scanout_.fbWidth ? scanout_.fbWidth : 1904u;
-    const uint32_t fbH = scanout_.fbHeight ? scanout_.fbHeight : 3040u;
-    const uint32_t srcW = fbW < outW ? fbW : outW;
-    const uint32_t srcH = fbH < outH ? fbH : outH;
-    const uint32_t outX = (outW - srcW) / 2u;
-    const uint32_t outY = (outH - srcH) / 2u;
-    const bool usingDefaultSplash = (scanout_.fbIova == uint32_t(kDefaultSplashFb));
-    const uint32_t fbIova = (usingDefaultSplash && liveAddr) ? liveAddr : scanout_.fbIova;
-    const uint32_t stride = (usingDefaultSplash && scanout_.fbStride == 7616u && liveStride >= srcW * 4u)
-                                ? liveStride
-                                : (scanout_.fbStride ? scanout_.fbStride : (fbW * 4u));
-
-    constexpr uint32_t kDpuFmtXrgb8888 = 0x000237ffu;
-    constexpr uint32_t kDpuUnpackBgra = 0x03020001u;
-    const uint32_t fmt = liveFmt ? liveFmt : kDpuFmtXrgb8888;
-    const uint32_t unpack = liveUnpack ? liveUnpack : kDpuUnpackBgra;
-
-    fetchPipeMask = 0u;
-    layerMask = 0u;
-    pipeAndLmFlush = 0u;
-
-    if (!dualLm) {
-      programDmaRec0(kDma0, kDma0Rec0, fmt, unpack, fbW, fbH, srcW, srcH, 0u, 0u, outX, outY, fbIova, stride,
-                     liveDangerLut, liveSafeLut, liveCreq0, liveCreq1, liveQosCtrl);
-      // Stage 0: DMA0 (pipe_type=0 << 6 | rec=0 << 4 | id=0 = 0x00, second slot 0xc0 unused -> 0xc000).
-      programLayerMixerV12(kLm2, outW, outH, false, 0x0000c000u);
-      hal_->wrMdss(kMerge3d1 + kMerge3dMode, 0u);
-      hal_->wrMdss(kMerge3d1 + kMerge3dMux, 0u);
-
-      fetchPipeMask = 1u << 0; // DMA0
-      layerMask = 1u << 2;     // LM2
-      pipeAndLmFlush = (1u << 11) | (1u << 8); // DMA0 | LM2
-    } else {
-      const uint32_t halfW = outW >> 1;
-      const uint32_t leftW = (outX < halfW) ? ((outX + srcW <= halfW) ? srcW : (halfW - outX)) : 0u;
-      const uint32_t rightW = srcW - leftW;
-      const uint32_t rightLocalX = (outX > halfW) ? (outX - halfW) : 0u;
-      // On DPU 13.0 with LM3 LM_OP_MODE=BIT(31) (SPLIT_LEFT_RIGHT / source-split pair LM2+LM3), LM3
-      // subtracts LM2.width (halfW) from staged pipe OUT_XY.x, so DMA1 takes combined CRTC X = halfW + rightLocalX.
-      const uint32_t rightOutX = halfW + rightLocalX;
-
-      if (leftW) {
-        programDmaRec0(kDma0, kDma0Rec0, fmt, unpack, fbW, fbH, leftW, srcH, 0u, 0u, outX, outY, fbIova, stride,
-                       liveDangerLut, liveSafeLut, liveCreq0, liveCreq1, liveQosCtrl);
-        fetchPipeMask |= 1u << 0; // DMA0
-        pipeAndLmFlush |= 1u << 11; // DMA0
-      }
-      if (rightW) {
-        programDmaRec0(kDma1, kDma1Rec0, fmt, unpack, fbW, fbH, rightW, srcH, leftW, 0u, rightOutX, outY, fbIova,
-                       stride, liveDangerLut, liveSafeLut, liveCreq0, liveCreq1, liveQosCtrl);
-        fetchPipeMask |= 1u << 1; // DMA1
-        pipeAndLmFlush |= 1u << 12; // DMA1
-      }
-
-      // LM2 (left half, DMA0 = 0x00) and LM3 (right half, SPLIT_LEFT_RIGHT bit 31, DMA1 = 0x01).
-      programLayerMixerV12(kLm2, halfW, outH, false, leftW ? 0x0000c000u : kLmSrcSelResetV12);
-      programLayerMixerV12(kLm3, halfW, outH, true, rightW ? 0x0000c001u : kLmSrcSelResetV12);
-
-      // MERGE_3D_1 merges PINGPONG_2 (LM2) + PINGPONG_3 (LM3) in horizontal row-interleave mode -> INTF0.
+    // Only QoS is inherited. The registered GOP producer owns pixel packing.
+    const uint32_t danger = hal_->rdMdss(kVig0 + kSsppCmnDangerLut);
+    const uint32_t safe = hal_->rdMdss(kVig0 + kSsppCmnSafeLut);
+    const uint32_t creq0 = hal_->rdMdss(kVig0 + kSsppCmnCreqLut0);
+    const uint32_t creq1 = hal_->rdMdss(kVig0 + kSsppCmnCreqLut1);
+    const uint32_t qos = hal_->rdMdss(kVig0 + kSsppCmnQosCtrl);
+    const auto &fb = plan_.fb;
+    for (unsigned i = 0; i < (plan_.dual ? 2u : 1u); ++i) {
+      const auto &p = plan_.pipes[i];
+      const uint32_t rec = i ? kDma1Rec0 : kDma0Rec0;
+      programDmaRec0(i ? kDma1 : kDma0, rec, plan_.srcFormat, plan_.unpack, fb.fbWidth, fb.fbHeight,
+                     p.width, p.height, p.srcX, 0, p.outX, p.outY, fb.fbIova, fb.fbStride,
+                     danger, safe, creq0, creq1, qos);
+      if (plan_.experimental && hal_->rdMdss(rec + kRecCdpCntl)) return false;
+      programLayerMixerV12(i ? kLm3 : kLm2, plan_.dual ? outW / 2 : outW, outH, i != 0, 0xc000u | i);
+    }
+    if (plan_.dual) {
       hal_->wrMdss(kMerge3d1 + kMerge3dMux, 0u);
       hal_->wrMdss(kMerge3d1 + kMerge3dMode, kMerge3dModeHRowInt);
-
-      layerMask = (1u << 2) | (1u << 3);         // LM2 | LM3
-      pipeAndLmFlush |= (1u << 8) | (1u << 9) | (1u << 23); // LM2 | LM3 | MERGE_3D
-    }
-  }
-
-  // Flicker-free live scanout buffer update (e.g. switching from 0xfc800000 fallback to 0xfde20000
-  // native external framebuffer) without stopping INTF0 or dropping the DP link.
-  bool updateDpu13ScanoutLive()
-  {
-    if (!hal_ || !dpuActive_ || !activeMode_.horizontal.active || !activeMode_.vertical.active) return false;
-    const ClockGates g = readClockGates();
-    if (!g.canAccessMdss() || !g.mdssMdpOn()) return false;
-
-    const uint32_t outW = activeMode_.horizontal.active;
-    const uint32_t outH = activeMode_.vertical.active;
-    uint32_t fetchPipeMask = 0u, layerMask = 0u, pipeAndLmFlush = 0u;
-    programDpu13PipesAndMixers(outW, outH, dualLmActive_, fetchPipeMask, layerMask, pipeAndLmFlush);
-
-    hal_->wrMdss(kCtl1 + kCtlFetchActive, fetchPipeMask);
-    hal_->wrMdss(kCtl1 + kCtlPipeActive, fetchPipeMask);
-    hal_->wrMdss(kCtl1 + kCtlLayerActive, layerMask);
-    if (dualLmActive_) hal_->wrMdss(kCtl1 + kCtlMerge3dFlush, 1u << 1);
-    hal_->wrMdss(kCtl1 + kCtlFlush, (1u << 17) | pipeAndLmFlush);
-
-    lastActive_.fbIova = scanout_.fbIova;
-    lastActive_.fbW = scanout_.fbWidth;
-    lastActive_.fbH = scanout_.fbHeight;
-    lastActive_.fbStride = scanout_.fbStride;
-    refreshActiveTelemetry(lastActive_);
-    if (recoverSplashSmmuFaultIfNeeded(lastActive_)) {
-      refreshActiveTelemetry(lastActive_);
     }
     return true;
+  }
+
+  // Only an address change between disjoint, identically laid-out windows
+  // can bypass a full stop. The original splash stays physically reserved.
+  bool updateDpu13ScanoutLive(const DpExternalTiming &mode, DpPixelFormat format)
+  {
+    ScanoutPlan next{};
+    if (!prepareCandidate(mode, format, next) || !plan_.sameLayout(next) || !plan_.disjoint(next) ||
+        !validateMapping(next, mapping_)) return false;
+    plan_ = next;
+    const uint32_t frame = hal_->rdMdss(kIntf0 + kIntfFrameCount);
+    hal_->wrMdss(kDma0Rec0 + kRecSrc0Addr, plan_.fb.fbIova);
+    if (plan_.dual) hal_->wrMdss(kDma1Rec0 + kRecSrc0Addr, plan_.fb.fbIova);
+    windowFetched_ = true;
+    hal_->wrMdss(kCtl1 + kCtlFlush, (1u << 17) | (plan_.dmaMask() << 11));
+    return captureActiveSnapshot(activeLink_, mode, lastActive_.tuReg, lastActive_.vbReg, lastActive_.vb2Reg, false) &&
+           candidate_.intf0FrameCount != frame;
   }
 
   // Level 4: DPU 13.0 external DP SST scanout path via CTL1 -> INTF0.
@@ -2540,7 +2418,7 @@ class BaldurDpEngine {
   //     2560x1440 @ 120/144/165/170/185 Hz = 483..734 MHz on a 532 MHz MDP clock), avoiding
   //     continuous INTF0 underrun (solid red screen).
   // Strictly verifies built-in panel CTL0 does NOT claim INTF0, DMA0, or (if dual-LM) DMA1 before any write!
-  bool enableDpu13Scanout(const DpExternalTiming &mode, bool wideBus)
+  bool enableDpu13Scanout(const DpExternalTiming &mode, bool wideBus, bool dualLm)
   {
     const ClockGates g = readClockGates();
     if (!g.canAccessMdss() || !g.mdssMdpOn()) {
@@ -2550,25 +2428,12 @@ class BaldurDpEngine {
 
     const uint32_t outW = mode.horizontal.active;
     const uint32_t outH = mode.vertical.active;
-    const uint32_t mdpClkKhz = survey_.mdpClkKhz;
-    const uint32_t singleLmMaxKhz = mdpClkKhz ? (mdpClkKhz * 9u / 10u) : 450000u;
-    const uint32_t modePixelKhz = mode.pixelHz / 1000u;
-    const bool dualLm = ((outW > kDpuMaxSingleLmWidth) || (modePixelKhz > singleLmMaxKhz)) && ((outW & 1u) == 0u);
-    const uint32_t requiredDmaMask = dualLm ? ((1u << 0) | (1u << 1)) : (1u << 0);
-
-    // Panel isolation invariant: CTL0 owns INTF1/INTF2 + VIG0/VIG1; refuse if CTL0 touches INTF0 or our DMA pipes.
-    const uint32_t ctl0Intf = hal_->rdMdss(kCtl0 + kCtlIntfActive);
-    const uint32_t ctl0Pipes = hal_->rdMdss(kCtl0 + kCtlPipeActive);
-    if ((ctl0Intf & (1u << kIntfDp)) || (ctl0Pipes & requiredDmaMask)) {
+    if (!baldur_display_smmu::current(permit_) || !routeAvailable(*hal_, nullptr, plan_)) {
       status_ = EngineStatus::DpuConflict;
       return false;
     }
-
-    // 1. Preserve hardware reset MDP_DP_PHY_INTF_SEL if already configured (Linux dpu_kms only writes it on SC8180X);
-    //    if zero, program INTF0 <-> DP_PHY_0 (0x41).
-    if (hal_->rdMdss(kMdpTopDpPhyIntfSel) == 0u) {
-      hal_->wrMdss(kMdpTopDpPhyIntfSel, kMdpDpPhyIntfSelDp0);
-    }
+    const uint32_t phy = hal_->rdMdss(kMdpTopDpPhyIntfSel);
+    if (!(phy & kDp0RouteMask)) hal_->wrMdss(kMdpTopDpPhyIntfSel, phy | kMdpDpPhyIntfSelDp0);
 
     // 2. Program VBIF RT QoS/OT/memtype for DMA0 (XIN 1) and DMA1 (XIN 5) so 165 Hz built-in panel VIG0/VIG1
     //    (XIN 0/4) cannot starve external DP DMA fetches on DDR, and size PINGPONG_2/3 latency FIFOs (DPU 13.0).
@@ -2581,9 +2446,8 @@ class BaldurDpEngine {
     if (dualLm) hal_->wrMdss(kPp3 + kPpPpbFifoSize, ppbFifo);
 
     // 3. Program DMA SSPP(s) and Layer Mixer(s) (LM2 alone or LM2 + LM3 + MERGE_3D_1).
-    uint32_t fetchPipeMask = 0u, layerMask = 0u, pipeAndLmFlush = 0u;
-    programDpu13PipesAndMixers(outW, outH, dualLm, fetchPipeMask, layerMask, pipeAndLmFlush);
-    const uint32_t flushMask = (1u << 17) | (1u << 30) | (1u << 31) | pipeAndLmFlush; // CTL | PERIPH | INTF | pipes/LMs
+    if (!programDpu13PipesAndMixers(outW, outH)) return false;
+    const uint32_t flushMask = (1u << 17) | (1u << 30) | (1u << 31) | plan_.flushMask();
 
     // 4. Program INTF0 (MDSS +0x18e000, DP video mode timing engine matching dpu_encoder_phys_vid + dpu_hw_intf).
     uint32_t intfW = outW;
@@ -2634,7 +2498,9 @@ class BaldurDpEngine {
     hal_->wrMdss(kIntf0 + kIntfUnderflowColor, 0xff0000ffu);
     hal_->wrMdss(kIntf0 + kIntfHsyncSkew, 0u);
     hal_->wrMdss(kIntf0 + kIntfPolarityCtl, pol);
-    hal_->wrMdss(kIntf0 + kIntfPanelFormat, 0x213fu); // RGB888 (bpc=3 for R/G/B, 0x21 << 8)
+    // dpu_hw_intf.c:212–222 keeps the RGB interface code; the REC DX
+    // bit selects 10-bit components and DP CFG/MISC carry the wire depth.
+    hal_->wrMdss(kIntf0 + kIntfPanelFormat, dpPixelFormatInfo(plan_.format).panelFormat);
     hal_->wrMdss(kIntf0 + kIntfProgFetchStart, 0u);
     hal_->wrMdss(kIntf0 + kIntfConfig, 0u);
     // Match mainline tb323fu-linux dpu_hw_intf.c and live ABL i1_cfg2 (0x1111, BIT(28)=0): DATA_HCTL_EN | WIDEBUS.
@@ -2643,15 +2509,16 @@ class BaldurDpEngine {
 
     // 5. Commit CTL1 (MDSS +0x21000) video mode: flush BEFORE enabling INTF0 timing engine (dpu_encoder_phys_vid.c).
     hal_->wrMdss(kCtl1 + kCtlTop, 0xf0000000u);
-    hal_->wrMdss(kCtl1 + kCtlWbActive, 0u);
-    hal_->wrMdss(kCtl1 + kCtlDscActive, 0u);
     hal_->wrMdss(kCtl1 + kCtlIntfActive, 1u << kIntfDp);
-    hal_->wrMdss(kCtl1 + kCtlCdmActive, 0u);
     hal_->wrMdss(kCtl1 + kCtlMerge3dActive, dualLm ? (1u << 1) : 0u);
     hal_->wrMdss(kCtl1 + kCtlIntfMaster, 1u << kIntfDp);
-    hal_->wrMdss(kCtl1 + kCtlFetchActive, fetchPipeMask);
-    hal_->wrMdss(kCtl1 + kCtlPipeActive, fetchPipeMask);
-    hal_->wrMdss(kCtl1 + kCtlLayerActive, layerMask);
+    // Record ownership before a CTL write can expose the first fetch.
+    dualLmActive_ = dualLm;
+    dpuActive_ = true;
+    windowFetched_ |= plan_.registered;
+    hal_->wrMdss(kCtl1 + kCtlFetchActive, plan_.dmaMask());
+    hal_->wrMdss(kCtl1 + kCtlPipeActive, plan_.dmaMask());
+    hal_->wrMdss(kCtl1 + kCtlLayerActive, plan_.layerMask());
     if (dualLm) hal_->wrMdss(kCtl1 + kCtlMerge3dFlush, 1u << 1);
     hal_->wrMdss(kCtl1 + kCtlIntfFlush, 1u << kIntfDp);
     hal_->wrMdss(kCtl1 + kCtlPeriphFlush, 1u << kIntfDp);
@@ -2659,41 +2526,81 @@ class BaldurDpEngine {
     hal_->wrMdss(kIntf0 + kIntfTimingEn, 1u);
     hal_->wrMdss(kIntf0 + kIntfTimingAlignCtrl, kIntfTimingAlignVideo);
 
-    dualLmActive_ = dualLm;
-    dpuActive_ = true;
     return true;
   }
 
-  void disableDpu13Scanout()
+  bool disableDpu13Scanout()
   {
-    if (!dpuActive_ || !hal_) return;
-    const ClockGates g = readClockGates();
-    if (g.canAccessMdss()) {
-      hal_->wrMdss(kIntf0 + kIntfTimingAlignCtrl, 0u);
-      hal_->wrMdss(kIntf0 + kIntfTimingEn, 0u);
-      hal_->wrMdss(kIntf0 + kIntfMux, kIntfMuxNone);
-      hal_->wrMdss(kLm2 + kLmStage0 + kLmFgSrcSel, kLmSrcSelResetV12);
-      if (dualLmActive_) {
-        hal_->wrMdss(kLm3 + kLmStage0 + kLmFgSrcSel, kLmSrcSelResetV12);
-        hal_->wrMdss(kMerge3d1 + kMerge3dMode, 0u);
-        hal_->wrMdss(kMerge3d1 + kMerge3dMux, 0u);
+    if (!dpuActive_) return true;
+    if (!accessible() || !baldur_display_smmu::current(permit_) || !routeAvailable(*hal_, &plan_, plan_))
+      return false;
+    const uint32_t frame = hal_->rdMdss(kIntf0 + kIntfFrameCount);
+    hal_->wrMdss(kCtl1 + kCtlFetchActive, 0u);
+    hal_->wrMdss(kCtl1 + kCtlPipeActive, 0u);
+    hal_->wrMdss(kCtl1 + kCtlLayerActive, 0u);
+    hal_->wrMdss(kCtl1 + kCtlFlush, (1u << 17) | plan_.flushMask());
+    // Two 24 Hz frames allow the CTL latch; another two periods cover the
+    // timing stop boundary and status deassertion (INTF_STATUS bit 0).
+    const auto wait = [&](unsigned ms, auto done) {
+      for (unsigned i = 0; i < ms; ++i) {
+        if (!accessible()) return false;
+        if (done()) return true;
+        hal_->delayUs(1000);
       }
-      hal_->wrMdss(kCtl1 + kCtlMerge3dActive, 0u);
-      hal_->wrMdss(kCtl1 + kCtlIntfActive, 0u);
-      hal_->wrMdss(kCtl1 + kCtlIntfMaster, 0u);
-      hal_->wrMdss(kCtl1 + kCtlFetchActive, 0u);
-      hal_->wrMdss(kCtl1 + kCtlPipeActive, 0u);
-      hal_->wrMdss(kCtl1 + kCtlLayerActive, 0u);
-      if (dualLmActive_) hal_->wrMdss(kCtl1 + kCtlMerge3dFlush, 1u << 1);
-      hal_->wrMdss(kCtl1 + kCtlIntfFlush, 1u << kIntfDp);
-      hal_->wrMdss(kCtl1 + kCtlPeriphFlush, 1u << kIntfDp);
-      hal_->wrMdss(kCtl1 + kCtlFlush, (1u << 17) | (1u << 30) | (1u << 31) | (dualLmActive_ ? (1u << 23) : 0u));
+      return false;
+    };
+    if (!wait(84, [&] {
+          return !hal_->rdMdss(kCtl1 + kCtlFlush) && hal_->rdMdss(kIntf0 + kIntfFrameCount) != frame &&
+                 !hal_->rdMdss(kCtl1 + kCtlFetchActive) && !hal_->rdMdss(kCtl1 + kCtlPipeActive) &&
+                 !hal_->rdMdss(kCtl1 + kCtlLayerActive);
+        })) return false;
+    hal_->wrMdss(kIntf0 + kIntfTimingAlignCtrl, 0u);
+    hal_->wrMdss(kIntf0 + kIntfTimingEn, 0u);
+    if (!wait(168, [&] {
+          return !(hal_->rdMdss(kIntf0 + kIntfStatus) & 1u) && !hal_->rdMdss(kIntf0 + kIntfTimingEn);
+        })) return false;
+    const uint32_t mux = hal_->rdMdss(kIntf0 + kIntfMux);
+    if ((mux & kIntfMuxMask) != kIntfMuxPp2) return false;
+    hal_->wrMdss(kIntf0 + kIntfMux, (mux & ~kIntfMuxMask) | kIntfMuxNone);
+    hal_->wrMdss(kLm2 + kLmStage0 + kLmFgSrcSel, kLmSrcSelResetV12);
+    if (dualLmActive_) {
+      hal_->wrMdss(kLm3 + kLmStage0 + kLmFgSrcSel, kLmSrcSelResetV12);
+      hal_->wrMdss(kMerge3d1 + kMerge3dMode, 0u);
+      hal_->wrMdss(kMerge3d1 + kMerge3dMux, 0u);
+      hal_->wrMdss(kCtl1 + kCtlMerge3dFlush, 1u << 1);
     }
-    dualLmActive_ = false;
-    wideBusActive_ = false;
-    dpuActive_ = false;
+    hal_->wrMdss(kCtl1 + kCtlMerge3dActive, 0u);
+    hal_->wrMdss(kCtl1 + kCtlIntfActive, 0u);
+    hal_->wrMdss(kCtl1 + kCtlIntfMaster, 0u);
+    hal_->wrMdss(kCtl1 + kCtlIntfFlush, 1u << kIntfDp);
+    hal_->wrMdss(kCtl1 + kCtlPeriphFlush, 1u << kIntfDp);
+    hal_->wrMdss(kCtl1 + kCtlFlush, (1u << 17) | (1u << 30) | (1u << 31) | (dualLmActive_ ? (1u << 23) : 0u));
+    if (!wait(84, [&] { return !hal_->rdMdss(kCtl1 + kCtlFlush); })) return false;
+    xinPending_ = plan_.experimental;
+    dualLmActive_ = wideBusActive_ = dpuActive_ = false;
+    return true;
   }
 
+  bool xinPending_ = false, managed_ = false, rgb10_ = false, registeredSource_ = false, windowFetched_ = false;
+  bool quarantined_ = false, candidateReady_ = false, liveHandoff_ = false;
+  uint32_t serviceId_ = 0, serial_ = 0;
+  baldurdp::Registration window_{};
+  ModeTransaction tx_{};
+  ScanoutPlan plan_{};
+  DpMappingProof mapping_{};
+  baldur_display_smmu::Permit permit_{};
+  ActiveStreamSnapshot candidate_{};
+  struct {
+    ScanoutPlan plan{};
+    uint32_t index = 0;
+    bool active = false;
+  } previous_{};
+  struct {
+    DpExternalTiming mode{};
+    DpPixelFormat format = DpPixelFormat::Rgb8;
+    uint32_t length = 0;
+    uint8_t edid[kEdidMaxBytes]{};
+  } content_{};
   Hal *hal_ = nullptr;
   EngineLevel level_ = EngineLevel::Disabled;
   bool tpg_ = false;

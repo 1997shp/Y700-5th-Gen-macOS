@@ -84,7 +84,7 @@ struct SmmuModel {
   uint32_t cb() const { return (pages + bank) * 4096; }
   explicit SmmuModel(uint32_t sctlr = 0xe0)
   {
-    regs[0x20] = 0x6000007f;               // S1TS, S2TS, 127 groups
+    regs[0x20] = 0x6800007f;               // S1TS, S2TS, stream matching, 127 groups
     regs[0x24] = 0x60000053;               // 128 pages, 83 banks
     regs[0x28] = 0x00001055;               // PTFS 4 KiB, OAS 48, IAS 48
     regs[0x800 + 4 * 1] = 0x80000060;      // UFS
@@ -444,7 +444,20 @@ struct HostHw {
   }
   void barrier() { if (traceClean) cleanEvents.emplace_back("barrier"); }
   uint32_t smmuRd(uint32_t off) { return smmu.rd(off); }
-  void smmuWr(uint32_t off, uint32_t v) { smmu.wr(off, v); }
+  bool smmuRead(uint32_t off, uint32_t &word) { word = smmu.rd(off); return true; }
+  bool smmuWr(uint32_t off, uint32_t v) { smmu.wr(off, v); return true; }
+  bool smmuReadPte(uint64_t pa, uint64_t &word)
+  {
+    if (ram.contains(pa)) {
+      word = ram.load64(pa);
+      return true;
+    }
+    if (!smmu.boot) return false;
+    const auto entry = smmu.boot->mem.find(pa);
+    if (entry == smmu.boot->mem.end()) return false;
+    word = entry->second;
+    return true;
+  }
   uint64_t lastVsyncAbs() const { return vsyncAbs; }
   uint64_t lastVsyncSeq() const { return vsyncSeq; }
   template <class Fn>
@@ -527,6 +540,11 @@ struct HostHw {
   {
     *pa = 0x8c2000000ull;
     return true;
+  }
+  void freeTables()
+  {
+    ram.cpu.clear();
+    ram.dram.clear();
   }
   uint64_t surfaceLength(const Sm8750DpuFlipRequest &r) { return static_cast<FakeSurface *>(r.surface)->length; }
   bool surfaceMap(const Sm8750DpuFlipRequest &r, uint64_t *pages, unsigned max, unsigned *count, void **cookie, const char **why)
@@ -612,6 +630,10 @@ struct Rig {
   std::vector<uint64_t> pageList = std::vector<uint64_t>(sm::kSlotPages);
   explicit Rig(int variant = 0, uint32_t sctlr = 0xe0) : smmu(sctlr)
   {
+    // Each rig has its own physical hardware and starts at ABL's state.
+    baldur_display_smmu::WriteGuard boot;
+    CHECK(bool(boot));
+    boot.permit.context = baldur_display_smmu::Context::boot;
     f.pages = pageList.data();
     smmu.ram = &ram;
     dpu.smmu = &smmu;
@@ -796,7 +818,8 @@ struct Io {
   SmmuModel &m;
   HostHw *hw = nullptr;
   uint32_t rd(uint32_t off) { return m.rd(off); }
-  void wr(uint32_t off, uint32_t v) { m.wr(off, v); }
+  bool read(uint32_t off, uint32_t &word) { word = m.rd(off); return true; }
+  bool wr(uint32_t off, uint32_t v) { m.wr(off, v); return true; }
   void delayUs(uint32_t us)
   {
     if (hw) hw->advance(us);

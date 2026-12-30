@@ -24,7 +24,8 @@
 //   - the fixed refresh contract (GopRefresh.h): the 32.32 periods against the family's own constants (60 Hz
 //     0x04444444, 24 Hz 0x0aaaaaaa), 120 Hz min = max = 0x02222222 and 8333333 ns, the accepted range, and the VBL tick's absolute
 //     deadlines (phase kept across mid-period re-arms, missed ticks skipped without a burst, a fresh grid after a long stall).
-//   c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. gop_host.cpp -o /tmp/gop_host && /tmp/gop_host
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -37,6 +38,8 @@
 #include "../CopyRows.h"
 #include "GopCompose.h"
 #include "GopFence.h"
+#include "GopScale.h"
+#include "GopDpTransaction.h"
 #include "GopRefresh.h"
 #include "GopExtDisplay.h"
 #include "GopShotDiagnostics.h"
@@ -777,7 +780,8 @@ static void testRefresh()
   w.mask = 1;   // layer 0 off: a full job (black), the countdown ends
   pipe.refreshLeft = 7;
   job = pipe.swapJob(w, false, 0, false, &ch);
-  CHECK(job.kind == Job::kFull && !job.base && pipe.refreshLeft == 0 && !pipe.refreshJob(&r) && !pipe.forcedRefreshJob(&r));
+  CHECK(job.kind == Job::kFull && !job.base && pipe.refreshLeft == 0 && !pipe.refreshJob(&r));
+  CHECK(pipe.forcedRefreshJob(&r) && r.overlay == &k && r.forced);
 }
 
 // --------------------------------------------------------------------------------------------------------------------- damage
@@ -2363,6 +2367,27 @@ void testExternalDpContract()
     CHECK(win.phys == 0xfde20000ULL);
     CHECK(win.size == 0x014e0000ULL);
     CHECK(!rangesOverlap(win.phys, win.size, 0xfc800000ULL, 7616ULL * 3040ULL));
+    const ExtScanoutWindow nested = computeExtScanout(kSplashBase, kSplashEnd - kSplashBase, kSplashBase, 13568ULL * 2400ULL);
+    CHECK(nested.valid && nested.phys == 0xfe710000ULL && nested.size == 0x00bf0000ULL);
+    CHECK(!computeExtScanout(kSplashBase, kSplashEnd - kSplashBase, kSplashBase, 13568ULL * 2400ULL, 0xee000000, 0).valid);
+    CHECK(!computeExtScanout(kSplashBase, kSplashEnd - kSplashBase, kSplashBase, 13568ULL * 2400ULL, 0xee000004, kReservedBytes).valid);
+    for (const uint64_t primaryBytes : {7616ULL * 3040, 13568ULL * 2400}) {
+        constexpr uint64_t frameBytes = 15360ULL * 2160;
+        // Both RAM profiles reserve the same range outside the primary write area.
+        auto fixed = computeExtScanout(kSplashBase, kSplashEnd - kSplashBase, kSplashBase, primaryBytes, kReservedBase, kReservedBytes);
+        Registration registration{sizeof(registration), kContractVersion, 0, fixed.kind, fixed.phys, fixed.size,
+                                  kSplashBase, primaryBytes, nullptr, nullptr, 0, 0};
+        CHECK(fixed.valid && fixed.kind == kReservedWindow && fixed.size - frameBytes == 376832);
+        CHECK(validFrame(registration, 3840, 2160, 15360));
+        CHECK(validSourceRect(registration.bytes, 15360, 1920, 0, 1920, 2160));
+        CHECK(!validSourceRect(registration.bytes, 15360, 1920, 0, 1921, 2160));
+        CHECK(!validFrame(registration, 3840, 2160, 15359));
+        --registration.bytes;
+        CHECK(!validFrame(registration, 3840, 2160, 15360));
+        registration = {sizeof(registration), kContractVersion, 0, kSplashWindow, nested.phys, nested.size,
+                        kSplashBase, primaryBytes, nullptr, nullptr, 0, 0};
+        CHECK(!validFrame(registration, 3840, 2160, 15360));
+    }
     // 3440x1440x4 fits inside 0x014e0000 (19,814,400 <= 21,889,024)
     CHECK(uint64_t(alignedStride(3440u)) * 1440u == 19814400ULL);
     CHECK(uint64_t(alignedStride(3440u)) * 1440u <= win.size);
@@ -2382,18 +2407,33 @@ void testExternalDpContract()
     info.version = kContractVersion;
     info.generation = 2;
     info.connected = 1;
+    info.state = kActive;
+    info.activeFormat = kRgb8;
     info.activeModeIdx = 1; // 3440x1440@60
     info.modeCount = 5;
     // idx 0: 3840x2160@60 (33.18 MiB -> rejected)
-    info.modes[0] = {4400, 3840, 88, 296, 176, 2250, 2160, 10, 72, 8, 1, 1, {0, 0}, 594000000u, 60u << 16};
+    info.modes[0] = {4400, 3840, 88, 296, 176, 2250, 2160, 10, 72, 8, 1, 1, 1u << kRgb8, kRgb8, 594000000u, 60u << 16};
     // idx 1: 3440x1440@60 (19.81 MiB -> admitted, active!)
-    info.modes[1] = {3600, 3440, 32, 80, 48, 1481, 1440, 10, 28, 3, 1, 0, {0, 0}, 319750000u, (60u << 16)};
+    info.modes[1] = {3600, 3440, 32, 80, 48, 1481, 1440, 10, 28, 3, 1, 0, 1u << kRgb8, kRgb8, 319750000u, (60u << 16)};
     // idx 2: 2560x1440@120 (14.75 MiB -> admitted)
-    info.modes[2] = {2720, 2560, 32, 80, 48, 1525, 1440, 5, 77, 3, 1, 0, {0, 0}, 497750000u, (120u << 16)};
+    info.modes[2] = {2720, 2560, 32, 80, 48, 1525, 1440, 5, 77, 3, 1, 0, 1u << kRgb8, kRgb8, 497750000u, (120u << 16)};
     // idx 3: 1920x1080@59.94 (8.29 MiB -> admitted, roundedHz == 60)
-    info.modes[3] = {2200, 1920, 44, 148, 88, 1125, 1080, 5, 36, 4, 1, 1, {0, 0}, 148351648u, 3928228u};
+    info.modes[3] = {2200, 1920, 44, 148, 88, 1125, 1080, 5, 36, 4, 1, 1, 1u << kRgb8, kRgb8, 148351648u, 3928228u};
     // idx 4: invalid (zero pixelHz -> rejected)
-    info.modes[4] = {1650, 1280, 40, 220, 110, 750, 720, 5, 20, 5, 1, 1, {0, 0}, 0u, 60u << 16};
+    info.modes[4] = {1650, 1280, 40, 220, 110, 750, 720, 5, 20, 5, 1, 1, 1u << kRgb8, kRgb8, 0u, 60u << 16};
+    info.modes[2].formatMask = (1u << kRgb8) | (1u << kRgb10);
+    info.modes[2].preferredFormat = kRgb10;
+    CHECK(validDisplayInfo(info));
+    CHECK(reinterpret_cast<const uint8_t *>(&info)[38] == kActive && reinterpret_cast<const uint8_t *>(&info)[39] == kRgb8);
+    CHECK(reinterpret_cast<const uint8_t *>(&info.modes[2])[22] == 3 && reinterpret_cast<const uint8_t *>(&info.modes[2])[23] == kRgb10);
+    auto pending = info;
+    pending.state = kPending;
+    pending.connected = 0;
+    pending.activeModeIdx = kKeepActiveMode;
+    pending.activeFormat = kInvalidFormat;
+    CHECK(validDisplayInfo(pending));
+    --pending.size;
+    CHECK(!validDisplayInfo(pending));
 
     const ExtModeTable table = buildExtModes(info, win.size, 1000u);
     CHECK(table.count == 3u);
@@ -2404,6 +2444,13 @@ void testExternalDpContract()
     CHECK(table.modes[0].score > table.modes[1].score && table.modes[1].score > table.modes[2].score);
     CHECK(findExtModeByTimingId(table, 1001u) == &table.modes[1]);
     CHECK(findExtModeByTimingId(table, 9999u) == nullptr);
+    CHECK(!supportsFormat(table.modes[0].desc, colorFormat(101)));
+    CHECK(supportsFormat(table.modes[1].desc, colorFormat(100)));
+    CHECK(supportsFormat(table.modes[1].desc, colorFormat(101)));
+    CHECK(!supportsFormat(table.modes[1].desc, colorFormat(102)));
+    const auto newTable = buildExtModes(pending, win.size, 1016u);
+    CHECK(findExtModeByTimingId(newTable, table.modes[1].timingId) == nullptr);
+    CHECK(newTable.modes[1].dpModeIndex == table.modes[1].dpModeIndex);
 
     // If activeModeIdx was 0 (rejected 4K), initialIdx falls back to slot 0 (3440x1440)
     info.activeModeIdx = 0;
@@ -2454,8 +2501,8 @@ void testExternalDpContract()
     hiResInfo.connected = 1;
     hiResInfo.activeModeIdx = 0;
     hiResInfo.modeCount = 2;
-    hiResInfo.modes[0] = {3232, 3072, 48, 32, 80, 2016, 1920, 3, 6, 87, 1, 0, {0, 0}, 781886000u, 120u << 16};
-    hiResInfo.modes[1] = {4400, 3840, 88, 296, 176, 2250, 2160, 10, 72, 8, 1, 1, {0, 0}, 594000000u, 60u << 16};
+    hiResInfo.modes[0] = {3232, 3072, 48, 32, 80, 2016, 1920, 3, 6, 87, 1, 0, 1u << kRgb8, kRgb8, 781886000u, 120u << 16};
+    hiResInfo.modes[1] = {4400, 3840, 88, 296, 176, 2250, 2160, 10, 72, 8, 1, 1, 1u << kRgb8, kRgb8, 594000000u, 60u << 16};
     const ExtModeTable hiResTable = buildExtModes(hiResInfo, kDesiredExtScanoutBytes, 2000u);
     CHECK(hiResTable.count == 2u);
     CHECK(hiResTable.modes[0].desc.hActive == 3840u || hiResTable.modes[1].desc.hActive == 3840u);
@@ -2476,9 +2523,200 @@ void testExternalDpContract()
     CHECK(std::strcmp(pname, "Baldur External Display") == 0);
 }
 
+static void testRgb10Pixels()
+{
+    Tables t;
+    t.init();
+    for (uint32_t i = 0; i < 1024; ++i) {
+        const uint32_t l10r = i << 20 | (1023 - i) << 10 | ((i + 3) & 1023);
+        uint32_t out = 0;
+        convertSpan(kFormatL10R, &l10r, &out, 1, t, ScanoutFormat::Rgb10);
+        CHECK(out == (0xc0000000u | l10r));
+        convertSpan(kFormatL10R, &l10r, &out, 1, t);
+        const auto toByte = [](double c) { return static_cast<uint32_t>(std::lround(c * 255.0 / 1023.0)); };
+        CHECK(out == (0xff000000u | (toByte(i) << 16) | (toByte(1023 - i) << 8) | toByte((i + 3) & 1023)));
+        const uint32_t xr = i << 20 | i << 10 | i;
+        convertSpan(kFormatB3A8, &xr, &out, 1, t, ScanoutFormat::Rgb10);
+        const uint32_t wanted = static_cast<uint32_t>(std::lround(std::clamp((double(i) - 384) / 510, 0.0, 1.0) * 1023));
+        CHECK(out == (0xc0000000u | wanted << 20 | wanted << 10 | wanted));
+    }
+    for (uint32_t half = 0; half < 65536; ++half) {
+        const uint32_t exp = half >> 10 & 31, mantissa = half & 1023;
+        const double value = exp ? std::ldexp(1.0 + mantissa / 1024.0, int(exp) - 15) : std::ldexp(mantissa, -24);
+        const uint32_t wanted = (half & 0x8000) || (exp == 31 && mantissa) ? 0u :
+                                static_cast<uint32_t>(std::lround(std::min(value, 1.0) * 1023));
+        CHECK(halfToChannel(uint16_t(half), 1023) == wanted);
+    }
+    const uint64_t halfPixel = uint64_t(0xfc00) << 32 | uint64_t(0x3800) << 16 | 0x3c00;
+    uint32_t out = 0;
+    convertSpan(kFormatRGhA, &halfPixel, &out, 1, t, ScanoutFormat::Rgb10);
+    CHECK(out == 0xfff80000u);
+    const uint32_t bgra = 0x12345678;
+    convertSpan(kFormatBGRA, &bgra, &out, 1, t, ScanoutFormat::Rgb10);
+    CHECK(out == 0xcd1565e1u);
+    CHECK(blendOverRgb10(0xc0100803u, 0) == 0xc0100803u);
+    CHECK(blendOverRgb10(0xc0100803u, 0xffff0000u) == 0xfff00000u);
+    CHECK(blendOverRgb10(0xc0100803u, 0x80ff0000u) == 0xe0200401u);
+
+    const uint32_t source[]{1, 5, 9, 13};
+    const RowSource src{reinterpret_cast<const uint8_t *>(source), 8, 2, 2, kFormatL10R};
+    uint32_t line[5]{}, raw[10]{};
+    composeRow(line, raw, 1, 0, 5, &src, nullptr, {}, {}, t, ScanoutFormat::Rgb10);
+    CHECK(line[0] == 0xc0000009u && line[1] == 0xc000000du && line[2] == 0xc0000000u && line[4] == 0xc0000000u);
+    CHECK(surfaceRowsFit(sizeof(source), 0, 8, 8, 2) && !surfaceRowsFit(sizeof(source) - 1, 0, 8, 8, 2));
+
+    const BaseGeometry geom{{0, 0, 2, 2}, {1, 0, 3, 3}};
+    gopscale::Axis xmap[5]{};
+    for (int x = 1; x < 4; ++x)
+        xmap[x] = gopscale::axis(x, 1, 3, 0, 2);
+    uint32_t a[2], b[2];
+    gopscale::Rows rows{a, b};
+    gopscale::row(line, raw, 1, 0, 5, src, geom, xmap, rows, t, ScanoutFormat::Rgb10);
+    CHECK(line[0] == 0xc0000000u && line[1] == 0xc0000005u && line[2] == 0xc0000007u &&
+          line[3] == 0xc0000009u && line[4] == 0xc0000000u);
+}
+
+static void testTrackedGpuReads()
+{
+    int base = 0, cursor = 0, gpu1 = 0, gpu2 = 0, reads = 0;
+    Pipeline pipe;
+    SwapLayers frame;
+    frame.mask = 1;
+    frame.surface[0] = &base;
+    SwapLayers pointer;
+    pointer.mask = 2;
+    pointer.surface[1] = &cursor;
+    LayerChange change;
+    const auto before = pipe.swapJob(frame, true, 17, false, &change, {&gpu1, 8, 17, true, false});
+    const auto after = pipe.swapJob(pointer, true, 22, false, &change, {&gpu2, 0, 22, true, false});
+    const auto merged = mergeJobs(before, after);
+    const auto exercise = [&](const Job &job, bool holdReady, bool fenceReady) {
+        unsigned holds = 0, fences = 0;
+        bool covered = false;
+        const bool ready = readable(job, [&](const void *provider, uint64_t hold) {
+            ++holds;
+            CHECK(provider == &gpu1 && hold == 8);
+            return holdReady;
+        }, [&](const void *provider, uint32_t fence) {
+            ++fences;
+            CHECK((provider == &gpu1 && fence == 17) || (provider == &gpu2 && fence == 22));
+            return provider == &gpu1 || fenceReady;
+        }, covered);
+        if (ready) ++reads;
+        CHECK(holds == 1 && fences == 2);
+        CHECK(covered == ready);
+        return ready;
+    };
+    CHECK(!exercise(merged, false, true) && reads == 0);
+    Job retry;
+    for (unsigned i = 0; i < 100; ++i) {
+        CHECK(pipe.retryJob(true, &retry) && !exercise(retry, false, true));
+        CHECK(pipe.forcedRefreshJob(&retry) && !exercise(retry, true, false));
+    }
+    CHECK(reads == 0);
+    CHECK(exercise(retry, true, true) && reads == 1);
+    CHECK(verdict(retry, true, kRefreshOff, true, true) == Verdict::Draw);
+    Job regular = retry;
+    regular.forced = false;
+    CHECK(mergeJobs(retry, regular).forced);
+    retry.reads[0].owned = false;
+    bool covered = false;
+    CHECK(!readable(retry, [](const void *, uint64_t) { return true; },
+                    [](const void *, uint32_t) { return true; }, covered));
+}
+
+static void testTransactionAndDrain()
+{
+    using namespace baldurdp;
+    using namespace gopdp;
+    for (unsigned i = 0; i < 100; ++i) {
+        CompletionBoundary completion{};
+        Busy busy{1, nullptr, nullptr, false};
+        InFlight<int, 2> swaps;
+        swaps.push({nullptr, 1, 1, 0});
+        swaps.push({nullptr, 2, 2, 0});
+        completion.cancel(busy, 2);
+        decltype(swaps)::Entry swap;
+        CHECK(!swaps.popDone(completion.done, &swap));
+        CHECK(completion.finish(busy, 1) && completion.done == 2);
+        CHECK(swaps.popDone(completion.done, &swap) && swap.id == 1);
+        CHECK(swaps.popDone(completion.done, &swap) && swap.id == 2);
+        CHECK(!swaps.popDone(completion.done, &swap));
+
+        EntryGate gate;
+        {
+            Entry submit(gate);
+            CHECK(submit && gate.busy());
+            gate.close();
+            Entry late(gate);
+            CHECK(!late && gate.busy());
+        }
+        CHECK(!gate.busy());
+    }
+
+    for (unsigned failed = 0; failed < 16; ++failed) {
+        PropertyJournal<16> properties;
+        std::array<unsigned, 16> current{};
+        for (unsigned i = 0; i < current.size(); ++i)
+            current[i] = i % 2 ? i : 0; // Missing values need removal, not zero-valued replacement.
+        const auto old = current;
+        std::vector<uint32_t> operations;
+        unsigned restoredPixel = 0;
+        CHECK(runTransaction(
+            [&](uint32_t op) { operations.push_back(op); return true; }, [] {},
+            [] { return Pixels::Modified; },
+            [&] { return properties.install([&](unsigned i) { current[i] = i + 50; return i != failed; }); },
+            [&] { return properties.restore([&](unsigned i) { current[i] = old[i]; return true; }); },
+            [&] { ++restoredPixel; return true; }) == Outcome::Restored);
+        CHECK(current == old && restoredPixel == 1);
+        CHECK((operations == std::vector<uint32_t>{kPrepare, kQuiesce, kApply, kPublish, kQuiesce, kAbort}));
+    }
+
+    for (const auto failure : {kQuiesce, kApply, kPublish}) {
+        std::vector<uint32_t> operations;
+        unsigned writes = 0, installs = 0;
+        CHECK(runTransaction(
+            [&](uint32_t op) {
+                operations.push_back(op);
+                return op != failure && !(failure == kPublish && op == kQuiesce && operations.size() > 2);
+            }, [] {},
+            [&] { ++writes; return Pixels::Modified; },
+            [&] { ++installs; return true; }, [] { return true; }, [] { return false; }) ==
+            (failure == kQuiesce ? Outcome::Restored : Outcome::Disconnected));
+        CHECK(installs == 0 && writes == unsigned(failure != kQuiesce));
+        CHECK(operations.back() == (failure == kQuiesce ? kAbort : kDiscard));
+    }
+
+    constexpr uint32_t stride = 15360, height = 2160;
+    std::vector<uint32_t> frame(size_t(stride) * height / 4);
+    const auto original = [](size_t i) {
+        return 0xc0000000u | (uint32_t(i) & 1023) << 20 | (uint32_t(i + 43) & 1023) << 10 | (uint32_t(i + 417) & 1023);
+    };
+    for (size_t i = 0; i < frame.size(); ++i) frame[i] = original(i);
+    unsigned step = 0;
+    const auto status = runTransaction(
+        [&](uint32_t op) { return op == ++step; }, [] {},
+        [&] {
+            CHECK(step == kQuiesce);
+            replaceFrame(reinterpret_cast<uint8_t *>(frame.data()), stride, height, ScanoutFormat::Rgb8, true);
+            return Pixels::Modified;
+        }, [] { return true; }, [] { return false; }, [] { return false; });
+    CHECK(status == Outcome::Committed && step == kCommit);
+    bool intact = true;
+    for (size_t i = 0; i < frame.size(); ++i)
+        if (frame[i] != reduceRgb10(original(i))) {
+            intact = false;
+            break;
+        }
+    CHECK(intact);
+}
+
 int main()
 {
     testExternalDpContract();
+    testRgb10Pixels();
+    testTrackedGpuReads();
+    testTransactionAndDrain();
     testPresentationContent();
     testShotBusyDiagnostics();
     testRefreshContract();

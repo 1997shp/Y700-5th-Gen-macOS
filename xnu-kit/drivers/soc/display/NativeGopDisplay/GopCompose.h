@@ -23,6 +23,7 @@
 //     panel, and the plan's rules for when the whole panel is composed instead.
 //   - The panel before the first frame: left to a verbose boot's text console, black otherwise (startPlan).
 #pragma once
+#include <BaldurDisplayEntry.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -35,6 +36,7 @@ constexpr uint32_t fourcc(char a, char b, char c, char d)
 static constexpr uint32_t kFormatBGRA = fourcc('B', 'G', 'R', 'A');
 static constexpr uint32_t kFormatRGhA = fourcc('R', 'G', 'h', 'A');
 static constexpr uint32_t kFormatB3A8 = fourcc('b', '3', 'a', '8');
+static constexpr uint32_t kFormatL10R = fourcc('l', '1', '0', 'r');
 // '&BGA': Apple's lossless-compressed spelling of BGRA, one plane. macOS 27.3's WindowServer takes it for its framebuffers on the
 // Mac17,11 identity (2026-11-13, ram-k273-desk-dev-s1b: "a frame surface 3200x2136 format 0x26424741 row 3200 ... is not read").
 // Nothing here compresses: the Metal plugin's frontend renders a planar surface at its plane's address and rows, so plane 0 holds
@@ -58,6 +60,8 @@ inline FlipLayout flipLayout(uint32_t format, uint32_t planes, uint64_t baseOffs
     return {baseOffset, baseRowBytes, format};
 }
 static constexpr uint32_t kBlack = 0xff000000u;
+static constexpr uint32_t kBlackRgb10 = 0xc0000000u;
+enum class ScanoutFormat : uint8_t { Rgb8, Rgb10 };
 static constexpr unsigned kLayers = 4;         // the family's layers in a swap (IOMFBSwapIORequest: surfaces at 2944 + 8 * i)
 static constexpr unsigned kRefreshTicks = 30;  // refresh copies on ticks 1, 2, 4, 8, 16 and 30 after a frame
 
@@ -150,20 +154,56 @@ inline uint32_t blendOver(uint32_t dst, uint32_t src)
   }
   return out;
 }
-inline void blendSpan(uint32_t *dst, const uint32_t *src, uint32_t count)
+constexpr uint32_t toRgb10(uint32_t c) {return (c * 1023u + 127u) / 255u;}
+constexpr uint32_t toRgb8(uint32_t c) {return (c * 255u + 511u) / 1023u;}
+constexpr uint32_t packRgb10(uint32_t r, uint32_t g, uint32_t b)
 {
-  for (uint32_t i = 0; i < count; i++) dst[i] = blendOver(dst[i], src[i]);
+  return kBlackRgb10 | (r << 20) | (g << 10) | b;
+}
+constexpr uint32_t expandRgb8(uint32_t pixel)
+{
+  return packRgb10(toRgb10(pixel >> 16 & 255), toRgb10(pixel >> 8 & 255), toRgb10(pixel & 255));
+}
+constexpr uint32_t reduceRgb10(uint32_t pixel)
+{
+  return kBlack | (toRgb8(pixel >> 20 & 1023) << 16) | (toRgb8(pixel >> 10 & 1023) << 8) | toRgb8(pixel & 1023);
+}
+constexpr uint32_t black(ScanoutFormat format)
+{
+  return format == ScanoutFormat::Rgb10 ? kBlackRgb10 : kBlack;
 }
 
-// A half float's value in [0, 1] as a byte, in integer arithmetic (no floating point in the kernel).
-inline uint8_t halfToByte(uint16_t half)
+inline uint32_t blendOverRgb10(uint32_t dst, uint32_t src)
+{
+  const uint32_t alpha = src >> 24;
+  if (alpha == 255) return expandRgb8(src);
+  if (!alpha) return dst;
+  const uint32_t inverse = 255 - alpha;
+  const auto channel = [&](unsigned shift10, unsigned shift8) {
+    return ((dst >> shift10 & 1023) * inverse + toRgb10(src >> shift8 & 255) * alpha + 127u) / 255u;
+  };
+  return packRgb10(channel(20, 16), channel(10, 8), channel(0, 0));
+}
+inline void blendSpan(uint32_t *dst, const uint32_t *src, uint32_t count, ScanoutFormat target = ScanoutFormat::Rgb8)
+{
+  for (uint32_t i = 0; i < count; i++)
+    dst[i] = target == ScanoutFormat::Rgb10 ? blendOverRgb10(dst[i], src[i]) : blendOver(dst[i], src[i]);
+}
+
+// Round a half float's value in [0, 1] directly at the destination precision.
+constexpr uint32_t halfToChannel(uint16_t half, uint32_t max)
 {
   const unsigned exponent = (half >> 10) & 31, mantissa = half & 1023;
-  if (half & 0x8000 || (exponent == 31 && mantissa)) return 0;   // negative or NaN
-  if (exponent >= 15) return 255;                                 // 1.0 and above
-  const uint32_t scaled = (exponent ? 1024 + mantissa : mantissa) * 255;   // value * 255 = scaled * 2^(exponent - 25), subnormals 2^-24
+  if (half & 0x8000 || (exponent == 31 && mantissa)) return 0;
+  if (exponent >= 15) return max;
+  const uint32_t scaled = (exponent ? 1024 + mantissa : mantissa) * max;
   const unsigned shift = exponent ? 25 - exponent : 24;
-  return static_cast<uint8_t>((scaled + (1u << (shift - 1))) >> shift);
+  return (scaled + (1u << (shift - 1))) >> shift;
+}
+inline uint8_t halfToByte(uint16_t half) {return static_cast<uint8_t>(halfToChannel(half, 255));}
+constexpr uint32_t xrToRgb10(uint32_t c)
+{
+  return c <= 384 ? 0 : c >= 894 ? 1023 : ((c - 384) * 1023u + 255u) / 510u;
 }
 // The conversion tables, made once.
 struct Tables {
@@ -177,7 +217,10 @@ struct Tables {
       xr10[value] = value <= 384 ? 0 : value >= 894 ? 255 : static_cast<uint8_t>((value - 384) * 255 / 510);
   }
 };
-inline bool baseFormat(uint32_t format) {return format == kFormatBGRA || format == kFormatRGhA || format == kFormatB3A8;}
+inline bool baseFormat(uint32_t format)
+{
+  return format == kFormatBGRA || format == kFormatRGhA || format == kFormatB3A8 || format == kFormatL10R;
+}
 inline unsigned bytesPerPixel(uint32_t format) {return format == kFormatRGhA ? 8 : 4;}
 
 // Only visible bytes of the final row need to be mapped.
@@ -188,25 +231,40 @@ inline bool surfaceRowsFit(uint64_t length, uint64_t offset, uint64_t stride, ui
 }
 
 // count pixels as read from a base surface into out (0xAARRGGBB). 'BGRA' and 'b3a8' may convert in place (src == out).
-inline void convertSpan(uint32_t format, const void *src, uint32_t *out, uint32_t count, const Tables &t)
+inline void convertSpan(uint32_t format, const void *src, uint32_t *out, uint32_t count, const Tables &t,
+                        ScanoutFormat target = ScanoutFormat::Rgb8)
 {
-  if (format == kFormatBGRA) {
+  if (format == kFormatBGRA && target == ScanoutFormat::Rgb8) {
     if (src != out) memmove(out, src, size_t(count) * 4);
     return;
   }
-  if (format == kFormatB3A8) {   // blue in the low bits, as BGR10A2; alpha (the second plane) is not shown
-    const uint8_t *p = static_cast<const uint8_t *>(src);
-    for (uint32_t x = 0; x < count; x++) {
-      uint32_t bgr;
-      memcpy(&bgr, p + size_t(x) * sizeof(bgr), sizeof(bgr));
-      out[x] = kBlack | uint32_t(t.xr10[bgr >> 20 & 1023]) << 16 | uint32_t(t.xr10[bgr >> 10 & 1023]) << 8 | t.xr10[bgr & 1023];
+  const auto *p = static_cast<const uint8_t *>(src);
+  if (format == kFormatRGhA) {   // red in the low half
+    for (uint32_t x = 0; x < count; ++x) {
+      uint64_t rgba;
+      memcpy(&rgba, p + size_t(x) * sizeof(rgba), sizeof(rgba));
+      if (target == ScanoutFormat::Rgb10)
+        out[x] = packRgb10(halfToChannel(uint16_t(rgba), 1023), halfToChannel(uint16_t(rgba >> 16), 1023),
+                           halfToChannel(uint16_t(rgba >> 32), 1023));
+      else
+        out[x] = kBlack | uint32_t(t.half[rgba >> 2 & 0x3fff]) << 16 | uint32_t(t.half[rgba >> 18 & 0x3fff]) << 8 |
+                 t.half[rgba >> 34 & 0x3fff];
     }
     return;
   }
-  uint64_t rgba;   // 'RGhA': red in the low half
-  for (uint32_t x = 0; x < count; x++) {
-    memcpy(&rgba, static_cast<const uint8_t *>(src) + size_t(x) * 8, 8);
-    out[x] = kBlack | uint32_t(t.half[rgba >> 2 & 0x3fff]) << 16 | uint32_t(t.half[rgba >> 18 & 0x3fff]) << 8 | t.half[rgba >> 34 & 0x3fff];
+  if (!baseFormat(format)) return;
+  for (uint32_t x = 0; x < count; ++x) {
+    uint32_t pixel;
+    memcpy(&pixel, p + size_t(x) * sizeof(pixel), sizeof(pixel));
+    if (format == kFormatL10R) {
+      out[x] = target == ScanoutFormat::Rgb10 ? kBlackRgb10 | pixel : reduceRgb10(pixel);
+    } else if (format == kFormatBGRA) {
+      out[x] = expandRgb8(pixel);
+    } else {   // 'b3a8': blue in the low bits, with a separate alpha plane.
+      const uint32_t r = pixel >> 20 & 1023, g = pixel >> 10 & 1023, b = pixel & 1023;
+      out[x] = target == ScanoutFormat::Rgb10 ? packRgb10(xrToRgb10(r), xrToRgb10(g), xrToRgb10(b))
+                                             : kBlack | uint32_t(t.xr10[r]) << 16 | uint32_t(t.xr10[g]) << 8 | t.xr10[b];
+    }
   }
 }
 
@@ -284,14 +342,14 @@ inline uint32_t readBaseSpan(uint32_t *line, void *scratch, int32_t y, int32_t x
 }
 // 2. Converted in place; black where the base has no pixel.
 inline void convertBaseSpan(uint32_t *line, const void *scratch, int32_t x0, int32_t x1, uint32_t count, const RowSource *base,
-                            const Tables &t)
+                            const Tables &t, ScanoutFormat target = ScanoutFormat::Rgb8)
 {
-  if (count) convertSpan(base->format, base->format == kFormatRGhA ? scratch : line + x0, line + x0, count, t);
-  for (int64_t x = int64_t(x0) + count; x < x1; x++) line[x] = kBlack;
+  if (count) convertSpan(base->format, base->format == kFormatRGhA ? scratch : line + x0, line + x0, count, t, target);
+  for (int64_t x = int64_t(x0) + count; x < x1; x++) line[x] = black(target);
 }
 // 3. The overlay over it: its part of the row read in one run into scratch (4 bytes a pixel), blended. Returns the pixels blended.
 inline uint32_t blendOverlayRow(uint32_t *line, void *scratch, int32_t y, int32_t x0, int32_t x1, const RowSource *overlay,
-                                const Overlay &o, const Rect &onPanel)
+                                const Overlay &o, const Rect &onPanel, ScanoutFormat target = ScanoutFormat::Rgb8)
 {
   if (!overlay || !overlay->bytes || overlay->format != kFormatBGRA) return 0;
   const Span s = overlaySpan(o, onPanel, y, x0, x1);
@@ -299,16 +357,16 @@ inline uint32_t blendOverlayRow(uint32_t *line, void *scratch, int32_t y, int32_
     return 0;
   const uint32_t count = uint32_t(s.to - s.from);
   memcpy(scratch, overlay->bytes + uint64_t(s.sy) * overlay->rowBytes + uint64_t(s.sx) * 4, size_t(count) * 4);
-  blendSpan(line + s.from, static_cast<const uint32_t *>(scratch), count);
+  blendSpan(line + s.from, static_cast<const uint32_t *>(scratch), count, target);
   return count;
 }
 // The three at once (the host tests' composition).
 inline void composeRow(uint32_t *line, void *scratch, int32_t y, int32_t x0, int32_t x1, const RowSource *base, const RowSource *overlay,
-                       const Overlay &o, const Rect &onPanel, const Tables &t)
+                       const Overlay &o, const Rect &onPanel, const Tables &t, ScanoutFormat target = ScanoutFormat::Rgb8)
 {
   const uint32_t count = readBaseSpan(line, scratch, y, x0, x1, base);
-  convertBaseSpan(line, scratch, x0, x1, count, base, t);
-  blendOverlayRow(line, scratch, y, x0, x1, overlay, o, onPanel);
+  convertBaseSpan(line, scratch, x0, x1, count, base, t, target);
+  blendOverlayRow(line, scratch, y, x0, x1, overlay, o, onPanel, target);
 }
 
 // --------------------------------------------------------------------------------------------------------------------- damage
@@ -442,12 +500,28 @@ inline LayerChange applySwap(LayerState &state, const SwapLayers &swap)
 }
 
 // --------------------------------------------------------------------------------------------------------------------- the jobs
+struct GpuDependency {
+  const void *provider = nullptr;
+  uint64_t hold = 0;
+  uint32_t fence = 0;
+  bool fenced = false;
+  bool unavailable = false;
+};
+
+struct LayerRead {
+  const void *source = nullptr;
+  uint64_t generation = 0;
+  GpuDependency gpu;
+  bool owned = false;
+};
+
 // What the copy thread draws: a snapshot of the layers (the caller holds a reference to base and overlay for the job's life).
 struct Job {
   BaseGeometry geometry;
   enum Kind : uint8_t {kNone = 0, kCursor = 1, kFull = 2};
   Kind kind = kNone;
   bool refresh = false;   // a refresh copy (no swap waits for it)
+  bool forced = false;    // a redraw which bypasses refresh and damage policy
   bool last = false;      // the countdown's last refresh (tick 30): it runs even after a fence-covered frame
   bool fenced = false;    // wait for the GPU's fence first
   uint32_t fence = 0;
@@ -463,7 +537,7 @@ struct Job {
   int32_t x1 = 0, y1 = 0;
   uint64_t serial = 0;    // the order of the jobs: they run in increasing serials
   uint64_t content = 0;   // unchanged by refresh/retry; one presentation per new swap state
-  uint64_t holdWatermark = 0;   // active GPU display-hold watermark at swap admission (0: none)
+  LayerRead reads[2];
 };
 // A waiting job and a newer one: the newer state, the larger kind, a refresh only if both were, the fence of whichever has one, the
 // union of what both had to compose of layer 0 (the frames merged were never drawn, so each one's change is still to show).
@@ -473,6 +547,7 @@ inline Job mergeJobs(const Job &older, const Job &newer)
   if (older.kind > j.kind) j.kind = older.kind;
   j.refresh = older.refresh && newer.refresh;
   j.last = j.refresh && (older.last || newer.last);
+  j.forced = j.refresh && (older.forced || newer.forced);
   if (!newer.fenced && older.fenced) {
     j.fenced = true;
     j.fence = older.fence;
@@ -480,8 +555,40 @@ inline Job mergeJobs(const Job &older, const Job &newer)
   j.overlayChanged = older.overlayChanged || newer.overlayChanged;
   j.frameAll = older.frameAll || newer.frameAll;
   j.frameDamage = j.frameAll ? Rect() : unite(older.frameDamage, newer.frameDamage);
-  if (older.holdWatermark > j.holdWatermark) j.holdWatermark = older.holdWatermark;
   return j;
+}
+
+// The snapshot includes the dependencies of unchanged layers as well as new content.
+// Distinct providers need independent completions, even when their counters coincide.
+template <class WaitHold, class WaitFence>
+bool readable(const Job &job, WaitHold waitHold, WaitFence waitFence, bool &covered)
+{
+  bool ready = true;
+  covered = false;
+  for (unsigned i = 0; i < 2; ++i) {
+    const auto &layer = job.reads[i];
+    const void *source = i ? job.overlay : job.base;
+    if (!source) continue;
+    if (layer.source != source || !layer.owned || layer.gpu.unavailable) {
+      ready = false;
+      continue;
+    }
+    const auto &gpu = layer.gpu;
+    if (gpu.hold) {
+      if (waitHold(gpu.provider, gpu.hold))
+        covered = covered || i == 0;
+      else
+        ready = false;
+    }
+    if (gpu.fenced) {
+      if (waitFence(gpu.provider, gpu.fence))
+        covered = covered || i == 0;
+      else
+        ready = false;
+    }
+  }
+  covered = covered && ready;
+  return ready;
 }
 struct Slot {   // the copy thread's one waiting job (under the caller's lock)
   bool busy = false;
@@ -594,6 +701,33 @@ inline bool finishJob(Busy &busy, uint64_t *done, uint64_t waitSerial)
   busy = Busy();
   return waitSerial && *done >= waitSerial;
 }
+
+// One worker and one waiting slot. A replaced slot is covered by the newer
+// serial. Cancellation may advance past both only after the worker is done.
+struct CompletionBoundary {
+  uint64_t done = 0;
+  uint64_t cancelled = 0;
+
+  void advance(const Busy &busy)
+  {
+    if (!busy.serial && cancelled > done)
+      done = cancelled;
+  }
+  void cancel(const Busy &busy, uint64_t serial)
+  {
+    if (serial > cancelled) cancelled = serial;
+    advance(busy);
+  }
+  bool finish(Busy &busy, uint64_t waitSerial)
+  {
+    finishJob(busy, &done, waitSerial);
+    advance(busy);
+    return waitSerial && done >= waitSerial;
+  }
+};
+
+using baldurdp::EntryGate;
+using baldurdp::Entry;
 
 // --------------------------------------------------------------------------------------------------------------------- the panel
 struct PanelState {   // the copy thread's
@@ -771,6 +905,7 @@ inline Verdict verdict(const Job &job, bool retired, uint32_t policy, bool cover
 {
   if (job.refresh) {
     if (!panelFinished) return Verdict::Unfinished;
+    if (job.forced) return Verdict::Draw;
     return refreshNeeded(policy, covered, job.last) ? Verdict::Draw : Verdict::NotNeeded;
   }
   if (job.fenced && !retired) return Verdict::Unfinished;
@@ -809,6 +944,7 @@ inline UnfinishedBootBack unfinishedBootBack(const PanelState &panel, bool refre
 // Under the family's gate: the layers as the swaps left them, the jobs they need, the refresh countdown, the swap that waits.
 struct Pipeline {
   LayerState layers;
+  LayerRead reads[2];
   uint64_t serial = 0, content = 0;
   unsigned refreshLeft = 0;
   bool pending = false;     // a swap waits for its completion rule
@@ -823,12 +959,14 @@ struct Pipeline {
     job.x1 = layers.x1;
     job.y1 = layers.y1;
     job.content = content;
+    for (unsigned i = 0; i < 2; ++i) job.reads[i] = reads[i];
   }
   // The job a swap needs (kind kNone: none; it then completes at once) and what it did to the layers. A new frame starts the refresh
   // countdown; layer 0 off ends it. A new frame with a dirty region (and damage on) names what of layer 0 changed; one without, the
   // first after layer 0 was off (the panel is black then, not the frame before), or layer 0 turned off, needs the whole panel; a cursor
   // change alone, nothing of layer 0.
-  Job swapJob(const SwapLayers &swap, bool fenced, uint32_t fence, bool flip, LayerChange *change)
+  Job swapJob(const SwapLayers &swap, bool fenced, uint32_t fence, bool flip, LayerChange *change,
+              const GpuDependency &gpu = {})
   {
     *change = applySwap(layers, swap);
     Job job;
@@ -847,6 +985,9 @@ struct Pipeline {
       refreshLeft = 0;
     if (job.kind == Job::kNone) return job;
     ++content;
+    for (unsigned i = 0; i < 2; ++i)
+      if (swap.mask & (1u << i))
+        reads[i] = {layers.surface[i], content, gpu, layers.surface[i] != nullptr};
     job.overlayChanged = change->overlay;
     job.fenced = fenced;
     job.fence = fence;
@@ -875,11 +1016,12 @@ struct Pipeline {
   // A refresh asked for out of the countdown (a thumbnail that is due on a static screen): it always runs, over the whole panel.
   bool forcedRefreshJob(Job *job)
   {
-    if (pending || !layers.surface[0]) return false;
+    if (pending || (!layers.surface[0] && !layers.surface[1])) return false;
     *job = Job();
     job->kind = Job::kFull;
     job->refresh = true;
     job->last = true;
+    job->forced = true;
     snapshot(*job);
     job->serial = ++serial;
     return true;

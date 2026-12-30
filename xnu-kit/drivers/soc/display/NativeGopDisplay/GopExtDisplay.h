@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include "BaldurDpClient.h"
+#include <BaldurDpWindow.h>
 #include "GopRefresh.h"
 
 namespace gopext {
@@ -22,30 +22,23 @@ constexpr uint32_t kFallbackWidthMm = 600u;
 constexpr uint32_t kFallbackHeightMm = 340u;
 constexpr uint32_t kUnpluggedMinHz = 24u;
 constexpr uint32_t kUnpluggedMaxHz = 165u;
-constexpr uint64_t kScanoutAlign = 0x10000ULL;            // 64 KiB guard alignment above primary panel FB
-constexpr uint64_t kDesiredExtScanoutBytes = 32ULL << 20; // Fits up to 3840x2160x4 (31.6 MiB), incl. 3072x1920x4 (22.5 MiB)
-constexpr uint64_t kIdentityIovaBase = 0x80000000ULL;     // DPU SMMU L1[2..3] identity range [2 GiB, 4 GiB)
-constexpr uint64_t kIdentityIovaEnd = 0x100000000ULL;
-constexpr uint32_t kStrideAlign = 64u;                    // DPU 13.0 DMA0/DMA1 burst-friendly row pitch
+constexpr uint64_t kDesiredExtScanoutBytes = baldurdp::kReservedBytes;
 constexpr uint32_t kMaxSrcPipeWidth = 8192u;    // Allows native 3440x1440 and 2x HiDPI backing
 constexpr uint32_t kMaxSrcPipeHeight = 4320u;
+constexpr uint32_t kRgb8ColorId = 100u;
+constexpr uint32_t kRgb10ColorId = 101u;
+using baldurdp::alignedStride;
 
 struct ExtScanoutWindow {
     uint64_t phys = 0;
     uint64_t size = 0;
+    uint32_t kind = 0;
     bool valid = false;
 };
 
 constexpr uint64_t alignUp64(uint64_t value, uint64_t align)
 {
     return align ? ((value + align - 1ULL) & ~(align - 1ULL)) : value;
-}
-
-constexpr uint32_t alignedStride(uint32_t width)
-{
-    const uint64_t raw = static_cast<uint64_t>(width) * 4ULL;
-    const uint64_t aligned = (raw + kStrideAlign - 1ULL) & ~uint64_t(kStrideAlign - 1ULL);
-    return static_cast<uint32_t>(aligned);
 }
 
 constexpr bool rangesOverlap(uint64_t aStart, uint64_t aSize, uint64_t bStart, uint64_t bSize)
@@ -69,7 +62,7 @@ constexpr ExtScanoutWindow computeExtScanout(uint64_t splashBase, uint64_t splas
     ExtScanoutWindow out{};
     uint64_t base = 0;
     uint64_t size = 0;
-    if (overrideBase && overrideSize) {
+    if (overrideBase || overrideSize) {
         base = overrideBase;
         size = overrideSize;
     } else if (splashBase && splashSize) {
@@ -83,7 +76,7 @@ constexpr ExtScanoutWindow computeExtScanout(uint64_t splashBase, uint64_t splas
                 return out;
             start = primaryEnd;
         }
-        base = alignUp64(start, kScanoutAlign);
+        base = alignUp64(start, baldurdp::kWindowAlignment);
         if (base >= regionEnd)
             return out;
         size = regionEnd - base;
@@ -91,35 +84,42 @@ constexpr ExtScanoutWindow computeExtScanout(uint64_t splashBase, uint64_t splas
         return out;
     }
     const uint64_t minBytes = uint64_t(alignedStride(kMinExtWidth)) * kMinExtHeight;
-    if (!base || size < minBytes)
-        return out;
-    if (base + size < base || (base + size) > 0x100000000ULL)
-        return out;
-    if (rangesOverlap(base, size, primaryPhys, primaryBytes))
+    const uint32_t kind = base == baldurdp::kReservedBase ? baldurdp::kReservedWindow : baldurdp::kSplashWindow;
+    if (size < minBytes || !baldurdp::validWindow({0, 0, 0, kind, base, size, primaryPhys, primaryBytes,
+                                                 nullptr, nullptr, 0, 0}))
         return out;
     out.phys = base;
     out.size = size;
+    out.kind = kind;
     out.valid = true;
     return out;
 }
 
 // Validate a dynamically allocated contiguous DMA scanout buffer for external DP.
 // Must be 64 KiB aligned, completely inside DPU SMMU's 2-4 GiB identity range
-// [kIdentityIovaBase, kIdentityIovaEnd), and strictly disjoint from primary panel FB.
+// and strictly disjoint from the primary framebuffer and reserved windows.
 constexpr bool isValidExtScanoutBuffer(uint64_t phys, uint64_t segLen, uint64_t wantBytes,
                                        uint64_t primaryPhys, uint64_t primaryBytes)
 {
-    if (!phys || !wantBytes || segLen < wantBytes)
-        return false;
-    if ((phys & (kScanoutAlign - 1ULL)) != 0ULL)
-        return false;
-    if (phys < kIdentityIovaBase)
-        return false;
-    if (phys + wantBytes < phys || phys + wantBytes > kIdentityIovaEnd)
-        return false;
-    if (rangesOverlap(phys, wantBytes, primaryPhys, primaryBytes))
-        return false;
-    return true;
+    return segLen >= wantBytes && baldurdp::validWindow({0, 0, 0, baldurdp::kDynamicWindow, phys, wantBytes,
+                                                        primaryPhys, primaryBytes, nullptr, nullptr, 0, 0});
+}
+
+constexpr uint8_t colorFormat(uint32_t colorId)
+{
+    if (colorId == kRgb8ColorId) return baldurdp::kRgb8;
+    if (colorId == kRgb10ColorId) return baldurdp::kRgb10;
+    return baldurdp::kInvalidFormat;
+}
+
+constexpr bool supportsFormat(const baldurdp::BaldurDpModeDesc &mode, uint32_t format)
+{
+    return format <= baldurdp::kRgb10 && (mode.formatMask & (1u << format));
+}
+
+constexpr uint32_t physicalSize(uint32_t value, uint32_t fallback)
+{
+    return value >= 50u && value <= 2000u ? value : fallback;
 }
 
 struct ExtMode {
@@ -136,6 +136,18 @@ struct ExtModeTable {
     unsigned initialIdx = 0;
     ExtMode modes[baldurdp::kMaxModes]{};
 };
+
+constexpr bool validDisplayInfo(const baldurdp::BaldurDpDisplayInfo &info)
+{
+    using namespace baldurdp;
+    if (info.size != sizeof(info) || info.version != kContractVersion || info.modeCount > kMaxModes)
+        return false;
+    if (info.state == kActive)
+        return info.connected == 1 && info.activeModeIdx < info.modeCount &&
+               supportsFormat(info.modes[info.activeModeIdx], info.activeFormat);
+    return (info.state == kPending || info.state == kDisconnected) && info.connected == 0 &&
+           info.activeModeIdx == kKeepActiveMode && info.activeFormat == kInvalidFormat;
+}
 
 constexpr uint32_t roundedHz(uint32_t refresh16_16)
 {
@@ -160,7 +172,7 @@ constexpr bool modeFitsBudget(const baldurdp::BaldurDpModeDesc &m, uint64_t maxS
         return false;
     const uint64_t stride = alignedStride(m.hActive);
     const uint64_t bytes = stride * m.vActive;
-    return bytes != 0 && bytes <= maxScanoutBytes;
+    return bytes != 0 && bytes <= maxScanoutBytes && supportsFormat(m, m.preferredFormat);
 }
 
 constexpr ExtModeTable buildExtModes(const baldurdp::BaldurDpDisplayInfo &info, uint64_t maxScanoutBytes,
@@ -193,7 +205,7 @@ constexpr ExtModeTable buildExtModes(const baldurdp::BaldurDpDisplayInfo &info, 
     return table;
 }
 
-constexpr ExtModeTable fallbackExtModes(uint64_t maxScanoutBytes, uint32_t baseTimingId = 1000u)
+constexpr ExtModeTable fallbackExtModes(uint64_t maxScanoutBytes, uint32_t baseTimingId = 999u)
 {
     ExtModeTable table{};
     const uint32_t w = (uint64_t(alignedStride(kFallbackWidth)) * kFallbackHeight <= maxScanoutBytes)
@@ -220,6 +232,8 @@ constexpr ExtModeTable fallbackExtModes(uint64_t maxScanoutBytes, uint32_t baseT
     m.desc.vSyncPos = 1u;
     m.desc.pixelHz = uint32_t(uint64_t(m.desc.hTotal) * m.desc.vTotal * kFallbackRefreshHz);
     m.desc.refresh16_16 = kFallbackRefreshHz << 16;
+    m.desc.formatMask = 1u << baldurdp::kRgb8;
+    m.desc.preferredFormat = baldurdp::kRgb8;
     table.count = 1u;
     table.initialIdx = 0u;
     return table;

@@ -15,13 +15,13 @@ struct DpReceiverCaps {
   uint32_t maxRateKhz = 0;
   unsigned maxLanes = 0;
   unsigned crDelayUs = 0, eqDelayUs = 0;
-  bool enhancedFraming = false, downspread = false;
+  bool enhancedFraming = false, downspread = false, tps3 = false;
   DpTrainingPattern eqPattern = DpTrainingPattern::Tps2;
   DpDownstreamPort downstream = DpDownstreamPort::None;
   uint8_t downstreamPorts = 0;
-  bool detailedPortCaps = false;
+  bool detailedPortCaps = false, formatConversion = false;
   bool edpAlternateScrambler = false, edpFramingChange = false, edpDisplayControl = false, edpMsaIgnored = false;
-  bool extendedCapsPresent = false;
+  bool extendedCapsPresent = false, extended = false;
 
   constexpr bool hasSinkCount() const { return revision >= 0x11 && downstream != DpDownstreamPort::None; }
 };
@@ -53,8 +53,10 @@ inline bool parseDpReceiverCaps(const uint8_t *dpcd, size_t length, DpReceiverCa
   caps.eqDelayUs = interval ? interval * 4000 : 400;
   caps.enhancedFraming = dpcd[2] & 0x80;
   caps.downspread = dpcd[3] & 1;
+  caps.tps3 = caps.revision >= 0x12 && (dpcd[2] & 0x40);
   if (caps.revision >= 0x14 && (dpcd[3] & 0x80)) caps.eqPattern = DpTrainingPattern::Tps4;
-  else if (caps.revision >= 0x12 && (dpcd[2] & 0x40)) caps.eqPattern = DpTrainingPattern::Tps3;
+  else if (caps.tps3) caps.eqPattern = DpTrainingPattern::Tps3;
+  caps.formatConversion = dpcd[5] & 0x08;
   if (dpcd[5] & 1) {
     caps.downstream = DpDownstreamPort(1 + ((dpcd[5] >> 1) & 3));
     caps.downstreamPorts = dpcd[7] & 15;
@@ -117,6 +119,7 @@ bool readReceiverCaps(Io &io, DpReceiverCaps &caps, DpAuxStatus &aux)
     if (extended[0] >= base[0]) {
       const bool valid = parseDpReceiverCaps(extended, sizeof extended, caps);
       caps.extendedCapsPresent = valid;
+      caps.extended = valid;
       return valid;
     }
   }
@@ -302,15 +305,17 @@ struct DpMsaTu {
   uint32_t validSymbolsNumerator = 0, validSymbolsDenominator = 0;
 };
 
-// Progressive RGB 8 bpc SST, asynchronous stream clock. The exact TU ratio
+// Progressive RGB SST, asynchronous stream clock. The exact TU ratio
 // lets a later controller adapter choose a fractional stuffing schedule.
-constexpr bool computeDpMsaTu(const DpTiming &mode, DpLink link, DpMsaTu &out)
+constexpr bool computeDpMsaTu(const DpTiming &mode, DpLink link, DpMsaTu &out,
+                              DpPixelFormat format = DpPixelFormat::Rgb8)
 {
   out = {};
-  if (!dpStreamFits(mode, link)) return false;
+  const auto info = dpPixelFormatInfo(format);
+  if (!dpStreamFits(mode, link, info.bpp)) return false;
 
   const uint64_t mvid = (uint64_t(mode.pixelKhz) * kDpNvid + link.rateKhz / 2) / link.rateKhz;
-  const uint64_t tuNumerator = uint64_t(mode.pixelKhz) * kDpRgb8BitsPerPixel * kDpTuSize;
+  const uint64_t tuNumerator = uint64_t(mode.pixelKhz) * info.bpp * kDpTuSize;
   const uint32_t tuDenominator = dpLinkPayloadKbps(link);
   const uint64_t validSymbols = (tuNumerator + tuDenominator - 1) / tuDenominator;
 
@@ -326,7 +331,7 @@ constexpr bool computeDpMsaTu(const DpTiming &mode, DpLink link, DpMsaTu &out)
   out.vSyncWidth = mode.vSyncWidth;
   out.hSyncPositive = mode.hSyncPositive;
   out.vSyncPositive = mode.vSyncPositive;
-  out.misc0 = 0x20;  // 8 bpc, RGB, asynchronous clock
+  out.misc0 = info.misc0;
   out.mvid = uint32_t(mvid);
   out.nvid = kDpNvid;
   out.tuSize = kDpTuSize;

@@ -7,6 +7,7 @@
 // needs-boot). Offsets are from the block's base; the absolute address is base + offset.
 #pragma once
 #include "BaldurDpuBoard.h"
+#include "BaldurDpuSmmuSurvey.h"
 
 namespace sm8750dpu {
 
@@ -26,11 +27,8 @@ constexpr uint64_t kDsiPll[2] = {0x0ae95500, 0x0ae97500}; // DT dsi_pll resource
 constexpr uint32_t kDsiPllBytes = 0x400;
 constexpr uint32_t kPhyCtrl0 = 0x24;          // CMN_CTRL_0 (msm dsi_phy_7nm.xml): bit 6 DIGTOP_PWRDN_B, bit 5 PLL_SHUTDOWNB
 constexpr uint64_t kDispCc = 0x0af00000;      // DT clock-controller@af00000 (qcom,sm8750-dispcc, len 0x20000)
-constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;   // apps SMMU (qcom,sm8750-smmu-500), 1 MiB
 constexpr uint64_t kTlmm = 0x0f100000;        // main TLMM, pin n at + n * 0x1000 (CFG +0, IO +4)
 constexpr uint32_t kTlmmStride = 0x1000;
-// The DPU's SMMU streams: DT iommus = <&apps_smmu 0x800 0x2> (so 0x800 and 0x802); the stock overlay adds 0x801 (secure bank).
-constexpr uint16_t kStreamDpu = 0x800, kStreamDpuMask = 0x2, kStreamDpuSecure = 0x801;
 
 // ------------------------------------------------------------------------------------------------------------ DISPCC gate
 // Read before any MDSS/DPU/DSI load: a load from an unpowered or unclocked block can stall the bus. GDSC bit 31 = power on;

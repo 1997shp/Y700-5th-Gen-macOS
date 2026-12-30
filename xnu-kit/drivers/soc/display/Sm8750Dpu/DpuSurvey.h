@@ -362,7 +362,7 @@ struct Format {
   unsigned fetchType;          // 0 interleaved, 1 planar, 2 pseudo-planar
   unsigned frameFormat;        // 0 linear, 1 tile, 2 UBWC
   unsigned unpackCount;
-  bool tight, msb, solidFill, rot90;
+  bool tight, msb, solidFill, rot90, dx;
   char order[5];               // memory byte order, e.g. "BGRA" (X when the alpha byte is ignored)
 };
 inline Format decodeFormat(uint32_t format, uint32_t unpack)
@@ -377,11 +377,16 @@ inline Format decodeFormat(uint32_t format, uint32_t unpack)
   f.bpp = ((format >> 9) & 3u) + 1;
   f.rot90 = (format >> 11) & 1u;
   f.unpackCount = ((format >> 12) & 3u) + 1;
+  f.dx = (format >> 14) & 1u;   // dpu_hw_sspp.c: SRC_FORMAT DX
   f.tight = (format >> 17) & 1u;
   f.msb = (format >> 18) & 1u;
   f.fetchType = (format >> 19) & 3u;
   f.solidFill = (format >> 22) & 1u;
   f.frameFormat = format >> 30;
+  if (f.dx && f.fetchType == 0 && f.bpp == 4 && f.unpackCount == 4 && (format & 0xffu) == 0xffu) {
+    f.bits[0] = f.bits[1] = f.bits[2] = 10;
+    f.bits[3] = 2;
+  }
   static const char names[4] = {'G', 'B', 'R', 'A'};
   for (unsigned i = 0; i < 4; ++i) {
     const unsigned e = (unpack >> (8 * i)) & 0xffu;
@@ -395,7 +400,7 @@ inline const char *frameFormatName(unsigned v) { return v == 0 ? "linear" : v ==
 // order B, G, R, A/X with 8-bit components, no rotation, no solid fill.
 inline bool flippableBgra(const Format &f)
 {
-  return f.fetchType == 0 && f.frameFormat == 0 && f.bpp == 4 && f.unpackCount == 4 && !f.rot90 && !f.solidFill &&
+  return f.fetchType == 0 && f.frameFormat == 0 && f.bpp == 4 && f.unpackCount == 4 && !f.rot90 && !f.solidFill && !f.dx &&
          f.bits[0] == 8 && f.bits[1] == 8 && f.bits[2] == 8 && f.order[0] == 'B' && f.order[1] == 'G' && f.order[2] == 'R';
 }
 
@@ -686,83 +691,6 @@ inline uint32_t flipFlushMask(unsigned pipes)
   return m;
 }
 
-// --------------------------------------------------------------------------------------------------- apps SMMU, read only
-// Every stream-match group covering one of the DPU's streams 0x800..0x803 (ARM SMMUv2: SMR valid 31, mask 30:16, id 14:0; S2CR
-// type 17:16: 0 translate through bank 7:0, 1 bypass, 2 fault), and for a translating group its bank: CBAR (GR1 +4b: type 17:16, 1 =
-// stage 1 with stage 2 bypass), CBA2R (GR1 0x800 +4b: bit 0 VA64), SCTLR (M bit 0), TCR2 (PASize 2:0, SEP 17:15), TTBR0, TCR (T0SZ
-// 5:0, TG0 15:14, EPD1 23), MAIR0, FSR. smmu level 1 reads the global pages only; level 2 also the bank's page (read only, as
-// Sm8750Wifi's survey on the same SMMU).
-struct SmmuBank {
-  uint32_t cbar = 0, cba2r = 0, sctlr = 0, tcr2 = 0, ttbr0lo = 0, ttbr0hi = 0, tcr = 0, mair0 = 0, fsr = 0;
-  bool read = false;
-};
-struct SmmuEntry {
-  unsigned group = 0;
-  uint32_t smr = 0, s2cr = 0;
-  SmmuBank bank;
-};
-struct SmmuSurvey {
-  uint32_t scr0 = 0, idr0 = 0, idr1 = 0, groups = 0, banks = 0, pages = 0;
-  const char *error = nullptr;
-  SmmuEntry found[6];
-  unsigned count = 0, more = 0;
-  unsigned loads = 0;
-};
-inline bool smrCovers(uint32_t smr, uint16_t sid)
-{
-  const uint32_t mask = (smr >> 16) & 0x7fffu;
-  return ((smr ^ sid) & 0x7fffu & ~mask) == 0;
-}
-template <class Read>
-SmmuSurvey surveySmmu(unsigned level, Read rd)   // rd(offset from kSmmu)
-{
-  SmmuSurvey r;
-  auto ld = [&](uint32_t off) {
-    ++r.loads;
-    return rd(off);
-  };
-  r.scr0 = ld(0x0);
-  r.idr0 = ld(0x20);
-  r.idr1 = ld(0x24);
-  r.groups = r.idr0 & 0xffu;
-  if (r.groups > 128) r.groups = 128;   // Qualcomm: groups above 128 do not behave architecturally
-  r.banks = r.idr1 & 0xffu;
-  r.pages = 1u << (((r.idr1 >> 28) & 7u) + 1);
-  if ((r.idr1 >> 31) || !r.groups || !r.banks || r.banks > 128 || r.pages > 128 || uint64_t(r.pages + r.banks) * 4096 > kSmmuBytes) {
-    r.error = "unsupported SMMU geometry (64 KiB pages or out of the 1 MiB window)";
-    return r;
-  }
-  for (unsigned i = 0; i < r.groups; ++i) {
-    const uint32_t smr = ld(0x800 + 4 * i);
-    if (!(smr & 0x80000000u)) continue;
-    bool hit = false;
-    for (uint16_t sid = kStreamDpu; sid <= kStreamDpu + 3; ++sid) hit |= smrCovers(smr, sid);
-    if (!hit) continue;
-    if (r.count >= sizeof r.found / sizeof r.found[0]) {
-      ++r.more;
-      continue;
-    }
-    SmmuEntry &e = r.found[r.count++];
-    e.group = i;
-    e.smr = smr;
-    e.s2cr = ld(0xc00 + 4 * i);
-    const unsigned type = (e.s2cr >> 16) & 3u, bank = e.s2cr & 0xffu;
-    if (type != 0 || bank >= r.banks) continue;
-    e.bank.cbar = ld(0x1000 + 4 * bank);
-    e.bank.cba2r = ld(0x1800 + 4 * bank);
-    if (level < 2) continue;
-    const uint32_t cb = (r.pages + bank) * 4096;
-    e.bank.sctlr = ld(cb + 0x00);
-    e.bank.tcr2 = ld(cb + 0x10);
-    e.bank.ttbr0lo = ld(cb + 0x20);
-    e.bank.ttbr0hi = ld(cb + 0x24);
-    e.bank.tcr = ld(cb + 0x30);
-    e.bank.mair0 = ld(cb + 0x38);
-    e.bank.fsr = ld(cb + 0x58);
-    e.bank.read = true;
-  }
-  return r;
-}
 inline const char *s2crType(uint32_t s2cr)
 {
   const unsigned t = (s2cr >> 16) & 3u;

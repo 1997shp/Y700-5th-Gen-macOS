@@ -55,6 +55,7 @@
 #include "Sm8750DisplayFollow.h"
 #include "SleepScanout.h"
 #include "DpuCold.h"
+#include <BaldurDisplaySmmu.h>
 #include <Sm8750MmVotes.h>
 
 using namespace sm8750dpu;
@@ -964,6 +965,7 @@ ColdRegion gColdRegions[] = {
 unsigned gColdConfigured, gColdDepth;   // sm8750-dpu-cold; the depth in force (0 after a failure)
 bool gColdFailed;                       // a step failed: the cold path is off for the boot
 bool gColdOff, gColdSleepVote;          // the display is off; MMCX's SLEEP vote is 0 for this sleep
+baldur_display_smmu::Permit gColdMdss;   // excludes external DMA until the shared MDSS state is restored
 cold::Snapshot *gColdSnap;
 Sm8750MmArc gColdMmcx;
 uint32_t gColdLdo;                      // the panel's vddio VRM (board.toml [display.panel.power] vddio)
@@ -1166,6 +1168,10 @@ void coldSleep(unsigned seq)
   gColdOff = gColdSleepVote = false;
   const unsigned depth = __atomic_load_n(&gColdDepth, __ATOMIC_RELAXED);
   if (!depth) return;
+  if (depth >= cold::kMdssDepth && !baldur_display_smmu::acquireWrite(gColdMdss)) {
+    note("cold #%u: kept (the display context is in use)", seq);
+    return;
+  }
   const char *why = "";
   if (!cold::capture(gColdIo, depth, *gColdSnap, &why)) {
     const cold::Snapshot &s = *gColdSnap;
@@ -1179,6 +1185,7 @@ void coldSleep(unsigned seq)
       snprintf(tag, sizeof tag, "cold #%u", seq);
       coldCcNote(tag);
     }
+    baldur_display_smmu::release(gColdMdss);
     return;
   }
   const cold::Report off = cold::powerOff(gColdIo, *gColdSnap);
@@ -1189,6 +1196,7 @@ void coldSleep(unsigned seq)
          (unsigned long long)(undo.us / 1000), undo.ok ? "" : " at ", undo.ok ? "" : undo.failed);
     gColdDepth = 0;
     gColdFailed = true;
+    if (undo.ok || off.reached < cold::kMdssDepth) baldur_display_smmu::release(gColdMdss);
     return;
   }
   gColdOff = true;
@@ -1334,6 +1342,7 @@ void sleepScanoutPostResume()
         note("sleep scanout: resume %s (wrote=%#x st=%#x/%#x f=%u/%u)", out.why, out.wroteMask, out.after.st[0], out.after.st[1], out.after.f[0], out.after.f[1]);
         if (rebuilt) cold::interruptsOn(gColdIo, *gColdSnap);
       } else { gSleepState.stoppedMask = 0; gSleepState.stopped = false; }
+      if (powered && rebuilt) baldur_display_smmu::release(gColdMdss);
       flipPanelEnd(!powered);
     }
     gSleepScanoutStopped = gSleepState.stopped;

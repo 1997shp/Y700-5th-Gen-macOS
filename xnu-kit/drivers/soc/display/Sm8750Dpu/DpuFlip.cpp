@@ -175,8 +175,8 @@ class KernelHw {
  public:
   // The MDSS block (0xae00000) and the DPU behind it, one mapping: kMdss .. kMdp + kMdpBytes.
   uintptr_t mdss = 0;
-  // The apps SMMU: page 0 (IDR0/IDR2) and the DPU bank's page (the only page ever stored to).
-  uintptr_t smmu0 = 0, bank = 0;
+  // The apps SMMU: survey reads across the aperture, stores to the DPU bank only.
+  uintptr_t smmuBase = 0;
   uint32_t bankOff = 0;
   uint64_t stores = 0, smmuStores = 0, refusedStores = 0;
   uint64_t readOnlyPrepares = 0;   // surfaces prepared kIODirectionOut because their own direction was refused
@@ -203,25 +203,32 @@ class KernelHw {
     ++stores;
   }
   void barrier() { dsb(); }
+  bool smmuRead(uint32_t off, uint32_t &word)
+  {
+    if (!smmuBase || (off & 3u) || off > kSmmuBytes - 4) return false;
+    word = rd32(smmuBase + off);
+    return true;
+  }
   uint32_t smmuRd(uint32_t off)
   {
-    if (off & 3u) return 0xffffffffu;
-    if (smmu0 && off < 0x1000) return rd32(smmu0 + off);
-    if (bank && off >= bankOff && off - bankOff < 0x1000) return rd32(bank + (off - bankOff));
-    return 0xffffffffu;
+    uint32_t word = 0xffffffffu;
+    smmuRead(off, word);
+    return word;
   }
-  void smmuWr(uint32_t off, uint32_t v)
+  bool smmuWr(uint32_t off, uint32_t v)
   {
-    if (!bank || (off & 3u) || off < bankOff || off - bankOff >= 0x1000) {   // the route (SMR, S2CR, CBAR, CBA2R) and other banks: never
+    if (!smmuBase || !bankOff || (off & 3u) || off < bankOff || off - bankOff >= 0x1000) {
       ++refusedStores;
-      return;
+      return false;
     }
     Sm8750AppsSmmuGuard guard(0x44505531u);
-    if (!guard.held) { ++refusedStores; return; }
-    wr32(bank + (off - bankOff), v);
+    if (!guard.held) { ++refusedStores; return false; }
+    wr32(smmuBase + off, v);
     dsb();
     ++smmuStores;
+    return true;
   }
+  bool smmuReadPte(uint64_t pa, uint64_t &word);
   uint64_t nowUs() { return sm8750dpu::nowUs(); }
   void delayUs(uint32_t us) { IODelay(us); }
   void sleepMs(uint32_t ms) { IOSleep(ms); }
@@ -289,7 +296,7 @@ class KernelHw {
 
   void clean(const void *p, size_t n) { cleanRange(p, n); }
 
-  // The tables: one physically contiguous, cacheable buffer (cleaned after every write), kept for the boot.
+  // The tables: one physically contiguous, cacheable buffer, cleaned after every write.
   IOBufferMemoryDescriptor *tableMemory = nullptr, *guardMemory = nullptr;
   bool contiguous(IOBufferMemoryDescriptor *&bmd, uint64_t bytes, uint64_t *pa)
   {
@@ -313,6 +320,11 @@ class KernelHw {
     bzero(guardMemory->getBytesNoCopy(), 16384);
     cleanRange(guardMemory->getBytesNoCopy(), 16384);
     return true;
+  }
+  void freeTables()
+  {
+    OSSafeReleaseNULL(tableMemory);
+    OSSafeReleaseNULL(guardMemory);
   }
 
   uint64_t surfaceLength(const Sm8750DpuFlipRequest &r)
@@ -506,9 +518,9 @@ struct TablePage {
 };
 TablePage gTablePages[16];
 unsigned gTablePageCount;
-uint64_t tableLoad64(uint64_t pa)
+bool KernelHw::smmuReadPte(uint64_t pa, uint64_t &word)
 {
-  if (pa & 7u) return 0;
+  if (pa & 7u) return false;
   const uint64_t base = pa & ~0xfffull;
   uintptr_t va = 0;
   for (unsigned i = 0; i < gTablePageCount && !va; ++i)
@@ -520,8 +532,10 @@ uint64_t tableLoad64(uint64_t pa)
       va = uintptr_t(map->getVirtualAddress());
     }
   }
-  if (!va) return 0;
-  return uint64_t(rd32(va + uintptr_t(pa & 0xfff))) | uint64_t(rd32(va + uintptr_t(pa & 0xfff) + 4)) << 32;
+  if (!va) return false;
+  const uintptr_t address = va + uintptr_t(pa & 0xfffu);
+  __asm__ volatile("ldr %0, [%1]" : "=r"(word) : "r"(address) : "memory");
+  return true;
 }
 
 void publish(const char *what)
@@ -879,33 +893,18 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     return;
   }
   gHw.mdss = uintptr_t(mdss->getVirtualAddress());
-  // The SMMU pages: page 0, and the bank the survey found for stream 0x800 (its page is the only one ever stored to).
-  bool identity = false;
-  const SmmuEntry *e = nullptr;
-  for (unsigned i = 0; i < m.count && !e; ++i)
-    if (smrCovers(m.found[i].smr, kStreamDpu)) e = &m.found[i];
+  // Only the bank the initial survey found for stream 0x800 may be written.
+  const SmmuEntry *e = uniqueSmmuRoute(m, kStreamDpu);
   if (cfg.level >= 3 && e && !m.error && ((e->s2cr >> 16) & 3u) == 0 && (e->s2cr & 0xffu) < m.banks) {
-    IOMemoryMap *p0 = mapIo(kSmmu, 0x1000);
+    IOMemoryMap *apps = mapIo(kSmmu, kSmmuBytes);
     gHw.bankOff = (m.pages + (e->s2cr & 0xffu)) * 4096;
-    IOMemoryMap *pb = gHw.bankOff + 0x1000 <= kSmmuBytes ? mapIo(kSmmu + gHw.bankOff, 0x1000) : nullptr;
-    if (!p0 || !pb) {
-      stage(-6, "B1b: the SMMU's page 0 or the DPU bank's page does not map");
+    if (!apps || !apps->getVirtualAddress() || gHw.bankOff + 0x1000 > kSmmuBytes) {
+      OSSafeReleaseNULL(apps);
+      stage(-6, "B1b: the SMMU does not map");
       publish("failed: SMMU pages");
       return;
     }
-    gHw.smmu0 = uintptr_t(p0->getVirtualAddress());
-    gHw.bank = uintptr_t(pb->getVirtualAddress());
-    if (route(m) == Route::bankOn) {
-      if (smmuLevel >= 3) {
-        unsigned walks = 0;
-        uint64_t bad = 0;
-        identity = flip::splashIdentity(e->bank, tableLoad64, &walks, &bad);
-        if (identity) note("B1b: the boot loader's tables map the boot framebuffer to itself (%u walks)", walks);
-        else note("B1b: the boot loader's tables do NOT map the boot framebuffer to itself (first at iova %#llx, %u walks)", (unsigned long long)bad, walks);
-      } else {
-        note("B1b: the DPU's bank translates (the boot loader's tables): sm8750-dpu-smmu=3 walks them before it is taken over");
-      }
-    }
+    gHw.smmuBase = uintptr_t(apps->getVirtualAddress());
   }
   IOLock *lock = flipTransactionLock();
   const OSSymbol *symbol = OSSymbol::withCStringNoCopy(kSm8750DpuFlipFunction);
@@ -924,7 +923,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
            : cfg.level == 3 ? "B1b step 3: the DPU's SMMU bank in place and a test pattern"
                             : "B1b step 4: the DPU's SMMU bank in place and flips for NativeGopDisplay");
   IOLockLock(lock);
-  const bool ok = gFlipper.ladder(s, m, identity);
+  const bool ok = gFlipper.ladder(s, m, smmuLevel >= 3);
   const bool ready = gFlipper.state == flip::State::ready;
   IOLockUnlock(lock);
   note("B1b: %llu DPU stores, %llu SMMU stores (all to bank page %#x), %llu refused stores", (unsigned long long)gHw.stores,

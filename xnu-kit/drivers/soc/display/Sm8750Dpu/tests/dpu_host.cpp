@@ -357,6 +357,9 @@ static void testFormat()
   CHECK(flippableBgra(a));
   const Format x = decodeFormat(0x000236ff, 0x03020001);   // XRGB8888: alpha byte ignored
   CHECK(std::strcmp(x.order, "BGRX") == 0 && !x.alpha && flippableBgra(x));
+  const Format dx = decodeFormat(0x000277ff, 0x03020001);
+  CHECK(dx.dx && dx.bpp == 4 && dx.bits[0] == 10 && dx.bits[1] == 10 && dx.bits[2] == 10 && dx.bits[3] == 2);
+  CHECK(std::strcmp(dx.order, "BGRA") == 0 && !flippableBgra(dx));
   const Format rgba = decodeFormat(0x000237ff, 0x03010002);   // memory R, G, B, A: not macOS's 'BGRA'
   CHECK(std::strcmp(rgba.order, "RGBA") == 0 && !flippableBgra(rgba));
   const Format ubwc = decodeFormat(0x800237ffu, 0x03020001);
@@ -439,8 +442,8 @@ static void testPcc()
   d.pcc[kPccCoef[2][2] / 4] = 0x4ccd;   // blue 0.6: a warm Night Light matrix
   p = viewPcc(d);
   CHECK(!p.identity && p.m[2][2] == 600);
-  CHECK(kPccCoef[0][0] == 0x10 && kPccCoef[0][1] == 0x14 && kPccCoef[1][0] == 0x1c && kPccCoef[2][2] == 0x30);
-  d.pcc[0x14 / 4] = 0x1000;   // output R from input G (msm's PCC_GREEN_R_OFF): an off-diagonal term of row R
+  CHECK(kPccCoef[0][0] == 0x10 && kPccCoef[0][1] == 0x1c && kPccCoef[1][0] == 0x14 && kPccCoef[2][2] == 0x30);
+  d.pcc[0x1c / 4] = 0x1000;   // output R from input G (msm's PCC_GREEN_R_OFF): an off-diagonal term of row R
   CHECK(viewPcc(d).m[0][1] == 125 && viewPcc(d).m[1][0] == 0);
 }
 
@@ -478,19 +481,23 @@ static void testTiming()
   CHECK(dt.enabled && dt.video && !dt.command && dt.lanes == 4 && dt.clockLane && dt.compression);
   CHECK(dt.hfp == 117 && dt.hsync == 16 && dt.hbp == 16 && dt.hactive == 427 && dt.htotal == 576);
   CHECK(dt.vfp == 68 && dt.vsync == 2 && dt.vbp == 104 && dt.vactive == 2136 && dt.vtotal == 2310);
-  CHECK(matchMode(dt, true) == 1 && kModes[1].hz == 120);
-  CHECK(matchMode(dt, false) == -1);   // a single link would be 117
-  dt.hfp = 21;
-  CHECK(matchMode(dt, true) == 0);     // 144 Hz: HFP 42
-  dt.hfp = 309;
-  CHECK(matchMode(dt, true) == 2);     // 90 Hz: HFP 618
-  dt.hfp = 117;
-  dt.vtotal = 4620;
-  dt.vfp = 2378;
-  CHECK(matchMode(dt, true) == 3 && kModes[3].hz == 60);
-  // The modes' totals: 3498 x 2310 at 120 Hz (the panel driver's 969 646 kHz pixel clock), 4620 lines at 60 Hz.
-  CHECK(modeHtotal(kModes[1]) == 3498 && modeVtotal(kModes[1]) == 2310 && modeVtotal(kModes[3]) == 4620);
-  CHECK(uint64_t(modeHtotal(kModes[1])) * modeVtotal(kModes[1]) * 120 / 1000 == 969645);
+  CHECK(matchMode(dt, true) == -1 && matchMode(dt, false) == -1);
+  dt.hfp = 50;
+  dt.hsync = 32;
+  dt.hbp = 64;
+  dt.vfp = 26;
+  dt.vbp = 230;
+  dt.vactive = 2400;
+  dt.vtotal = 2658;
+  CHECK(matchMode(dt, true) == 0 && matchMode(dt, false) == -1 && kModes[0].hz == 120);
+  dt.hfp = 210;
+  dt.hsync = 80;
+  dt.hbp = 160;
+  dt.vbp = 52;
+  dt.vtotal = 2480;
+  CHECK(matchMode(dt, true) == 1 && matchMode(dt, false) == -1 && kModes[1].hz == 90);
+  CHECK(modeHtotal(kModes[0]) == 3684 && modeVtotal(kModes[0]) == 2658);
+  CHECK(modeHtotal(kModes[1]) == 4292 && modeVtotal(kModes[1]) == 2480);
 }
 
 static void testRefresh()
@@ -576,7 +583,7 @@ static void testSmmu()
     CHECK(s.count == 1 && s.found[0].group == 5 && s.found[0].bank.read);
     CHECK(route(s) == Route::bankOff);
     CHECK(ttbr0Base(s.found[0].bank) == 0x9e000000ull && tcrT0sz(s.found[0].bank.tcr) == 32 && tcrGranuleKiB(32) == 4);
-    CHECK(m.bankLoads() == 7);
+    CHECK(m.bankLoads() == 8);
   }
   {
     Smmu m(0x1e5);   // translation on
@@ -604,7 +611,7 @@ static void testSmmu()
     Smmu m(0);
     m.regs[0x24] = 0xe0000053;            // 64 KiB pages: refused
     const SmmuSurvey s = surveySmmu(2, [&](uint32_t off) { return m.rd(off); });
-    CHECK(s.error != nullptr && route(s) == Route::unread && s.loads == 3);
+    CHECK(s.error != nullptr && route(s) == Route::unread && s.loads == 4);
   }
   CHECK(smrCovers(0x80020800, 0x802) && smrCovers(0x80020800, 0x800) && !smrCovers(0x80020800, 0x801));
   CHECK(std::strcmp(cbarType(0x0001f000), "stage 1, stage 2 bypass") == 0);

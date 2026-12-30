@@ -344,6 +344,24 @@ static Block displayIdTimingBlock(bool type7)
   return block;
 }
 
+static Block wireType7(const DpTiming &t)
+{
+  Block block{0x70, 0x20, 23, 3, 0, 0x22, 0, 20};
+  for (unsigned i = 0; i < 3; ++i) block[8 + i] = uint8_t((t.pixelKhz - 1) >> (8 * i));
+  const uint16_t fields[] = {
+    uint16_t(t.hActive - 1), uint16_t(t.hBlank - 1),
+    uint16_t((t.hSyncOffset - 1) | (t.hSyncPositive ? 0x8000 : 0)), uint16_t(t.hSyncWidth - 1),
+    uint16_t(t.vActive - 1), uint16_t(t.vBlank - 1),
+    uint16_t((t.vSyncOffset - 1) | (t.vSyncPositive ? 0x8000 : 0)), uint16_t(t.vSyncWidth - 1),
+  };
+  for (size_t i = 0; i < std::size(fields); ++i) {
+    block[12 + i * 2] = uint8_t(fields[i]);
+    block[13 + i * 2] = uint8_t(fields[i] >> 8);
+  }
+  sealDisplayId(block);
+  return block;
+}
+
 static void testDisplayId()
 {
   EdidInfo info;
@@ -928,7 +946,8 @@ static void testExternalModes()
         limited.modes[2] == full.modes[4]);
   CHECK(!buildDpExternalModes(edid, {kDpRbrKhz, 1}, rgb8).count);
   CHECK(!buildDpExternalModes(edid, {kDpHbr2Khz, 3}, rgb8).count);
-  for (auto format : {DpPixelFormat::Rgb10, DpPixelFormat::Ycbcr420, DpPixelFormat(255)})
+  CHECK(full.preferredModeIndex(2560) == 1 && full.preferredModeIndex(0) == 0 && full.preferredModeIndex(100) == 0);
+  for (auto format : {DpPixelFormat::Ycbcr420, DpPixelFormat(255)})
     CHECK(!buildDpExternalModes(edid, wide, format).count);
 
   // VICs can supply the first mode when every DTD falls outside the link budget.
@@ -978,9 +997,14 @@ static void testExternalModes()
   CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
 
   t = {9600, 640, 160, 16, 96, 480, 20, 2, 2}; // 800 * 500 pixels per frame
-  CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (24u << 16));
-  t.pixelKhz = 8000;
-  CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (20u << 16));
+  constexpr DpLink slow{kDpRbrKhz, 1};
+  for (uint32_t hz : {24u, 20u}) {
+    t.pixelKhz = hz * 400u;
+    const auto modes = buildDpExternalModes(edid, slow, rgb8);
+    CHECK(modes.count == 1 && modes.modes[0].refresh16_16 == (hz << 16));
+    CHECK(modes.modes[0].tu[0].delayStartLink == (hz == 24 ? 105u : 127u));
+    CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
+  }
   t.pixelKhz = 96000;
   CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (240u << 16));
   t = {300000, 1, 1, 0, 1, 1, 1, 0, 1}; // four pixels a frame: no 16.16 refresh
@@ -1000,6 +1024,185 @@ static void testExternalModes()
   }
   ++edid.modeCount;
   CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
+}
+
+static void testEdidRgbDepth()
+{
+  EdidInfo edid;
+  auto base = baseBlock(k1080p60);
+  constexpr uint8_t depth[] = {0, 6, 8, 10, 12, 14, 16, 0};
+  constexpr DpLink link{kDpHbr2Khz, 2};
+  auto parse = [&] {
+    seal(base.data());
+    CHECK(parseEdid(base.data(), base.size(), edid) == Edid::Ok);
+  };
+  for (unsigned code = 0; code < std::size(depth); ++code) {
+    base[20] = uint8_t(0x85 | (code << 4));
+    parse();
+    CHECK(edid.bpc == depth[code] && edid.supportsRgb10() == (depth[code] >= 10));
+    const auto negotiated = buildDpExternalModes(edid, link, DpPixelFormat::Rgb10);
+    CHECK(negotiated.count == 1 && negotiated.modes[0].formatMask == (depth[code] >= 10 ? 3 : 1));
+    const auto baseline = buildDpExternalModes(edid, link, DpPixelFormat::Rgb8);
+    CHECK(baseline.count == 1 && baseline.modes[0].formatMask == 1);
+  }
+  base[20] = 0x35; // the depth field is not defined for analog inputs
+  parse();
+  CHECK(!edid.bpc && !edid.supportsRgb10());
+  base[20] = 0xb5;
+  base[19] = 3;
+  parse();
+  CHECK(!edid.bpc && !edid.supportsRgb10());
+  base[19] = 4;
+  parse();
+  CHECK(edid.supportsRgb10());
+  ++base[127];
+  CHECK(parseEdid(base.data(), base.size(), edid) == Edid::BadChecksum);
+  CHECK(!edid.bpc && !edid.supportsRgb10() && !edid.modeCount);
+}
+
+static DpTiming rbTiming(uint32_t pixelKhz, uint16_t w, uint16_t h)
+{
+  return {pixelKhz, w, 160, 48, 32, h, 41, 3, 5, true, false};
+}
+
+static void testRgb10ModesAndBandwidth()
+{
+  constexpr DpLink links[] = {{540000, 2}, {810000, 2}, {540000, 4}, {810000, 4}};
+  const struct {
+    DpTiming timing;
+    unsigned bpp[4];
+  } matrix[] = {
+    {k1440p60, {30, 30, 30, 30}},
+    {rbTiming(640000, 2560, 1440), {0, 0, 24, 30}},
+    {rbTiming(676000, 2880, 1800), {0, 0, 24, 30}},
+    {rbTiming(768000, 3072, 1920), {0, 0, 0, 30}},
+    {rbTiming(320770, 3440, 1440), {24, 30, 30, 30}},
+    {rbTiming(643000, 3440, 1440), {0, 0, 24, 30}},
+    {k4k60Rb, {0, 0, 30, 30}},
+    {k4k60Cta, {0, 0, 24, 30}},
+  };
+  for (const auto &row : matrix) {
+    const bool type7 = row.timing.pixelKhz > 655350;
+    Block base = baseBlock(type7 ? k1080p60 : row.timing, type7);
+    base[20] = 0xb5;
+    seal(base.data());
+    const auto bytes = type7 ? wireEdid({base, wireType7(row.timing)}) : wireEdid({base});
+    EdidInfo edid;
+    CHECK(parseEdid(bytes.data(), bytes.size(), edid) == Edid::Ok && edid.supportsRgb10());
+    CHECK(edid.modeCount == (type7 ? 2u : 1u) && sameTiming(edid.modes[type7].timing, row.timing));
+    for (size_t i = 0; i < std::size(links); ++i) {
+      const auto modes = buildDpExternalModes(edid, links[i], DpPixelFormat::Rgb10);
+      const auto *end = modes.modes + modes.count;
+      const auto *mode = std::find_if(modes.modes, end, [&](const auto &m) {
+        return m.pixelHz == row.timing.pixelKhz * 1000u;
+      });
+      CHECK((mode != end) == (row.bpp[i] != 0));
+      if (mode != end) {
+        CHECK(dpPixelFormatInfo(mode->preferredFormat).bpp == row.bpp[i]);
+        CHECK(mode->formatMask == (row.bpp[i] == 30 ? 3 : 1));
+        CHECK(mode->rgb10Fallback == (row.bpp[i] == 30 ? DpRgb10Fallback::None : DpRgb10Fallback::Bandwidth));
+      }
+    }
+  }
+
+  constexpr uint32_t ceilings[][4] = {{348750, 523125, 697500, 1046250}, {279000, 418500, 558000, 837000}};
+  for (const auto format : {DpPixelFormat::Rgb8, DpPixelFormat::Rgb10}) {
+    const uint8_t bpp = dpPixelFormatInfo(format).bpp;
+    for (size_t i = 0; i < std::size(links); ++i) {
+      DpTiming t = k1440p60;
+      t.pixelKhz = ceilings[unsigned(format)][i];
+      DpMsaTu msa;
+      CHECK(edidModeFits(t, links[i], bpp) && dpStreamFits(t, links[i], bpp));
+      CHECK(computeDpMsaTu(t, links[i], msa, format) && msa.misc0 == (bpp == 30 ? 0x40 : 0x20));
+      CHECK(msa.validSymbols == 62 && msa.validSymbolsFloor == 62 && !msa.validSymbolsNumerator);
+      ++t.pixelKhz;
+      CHECK(edidModeFits(t, links[i], bpp) && !dpStreamFits(t, links[i], bpp));
+      CHECK(!computeDpMsaTu(t, links[i], msa, format));
+    }
+  }
+
+  DpMsaTu msa;
+  CHECK(computeDpMsaTu(k1440p60, links[0], msa, DpPixelFormat::Rgb10));
+  CHECK(msa.validSymbols == 54 && msa.validSymbolsFloor == 53 &&
+        msa.validSymbolsNumerator == 5760000 && msa.validSymbolsDenominator == 8640000);
+}
+
+static void testPixel0AndMixers()
+{
+  using namespace sm8750dp::baldur;
+  constexpr DpLink link{kDpHbr3Khz, 4};
+  constexpr auto rgb8 = DpPixelFormat::Rgb8;
+  DpStreamParameters stream;
+  DpTiming t = rbTiming(768000, 3072, 1920);
+  CHECK(computeDpStream(t, link, rgb8, false, 0, stream));
+  CHECK(stream.wideBus && stream.dualLm && stream.mnd.actualKhz == 384000);
+  CHECK(!computeDpStream(t, link, rgb8, true, 0, stream) && stream.failure == DpStreamFailure::PixelClock);
+  for (uint16_t frontPorch : {47u, 49u}) {
+    t.hSyncOffset = frontPorch;
+    CHECK(!computeDpStream(t, link, rgb8, false, 0, stream) && stream.failure == DpStreamFailure::PixelClock);
+  }
+  t.pixelKhz = 675000;
+  CHECK(computeDpStream(t, link, rgb8, false, 0, stream) && !stream.wideBus && stream.mnd.actualKhz == 675000);
+  ++t.pixelKhz;
+  CHECK(!computeDpStream(t, link, rgb8, false, 0, stream) && stream.failure == DpStreamFailure::PixelClock);
+
+  t = rbTiming(640000, 3073, 1920);
+  CHECK(!computeDpStream(t, link, rgb8, false, 0, stream) && stream.failure == DpStreamFailure::Mixer);
+  t = rbTiming(448000, 1921, 1080);
+  CHECK(computeDpStream(t, link, rgb8, false, 0, stream) && !stream.dualLm && !stream.wideBus);
+  CHECK(!computeDpStream(t, link, rgb8, false, 480000, stream) && stream.failure == DpStreamFailure::Mixer);
+  t = rbTiming(594000, 5120, 1920);
+  CHECK(computeDpStream(t, link, rgb8, false, 0, stream) && stream.dualLm);
+  t.hActive += 2;
+  CHECK(!computeDpStream(t, link, rgb8, false, 0, stream) && stream.failure == DpStreamFailure::Mixer);
+
+  const auto mnd = computePixel0Mnd(kDpHbr2Khz, 25175, true);
+  CHECK(mnd.valid && mnd.actualKhz == 12587);
+  CHECK(uint64_t(mnd.mvid) * mnd.n == uint64_t(mnd.nvid) * mnd.m * 5u);
+  CHECK(computePixel0Mnd(link.rateKhz, 1350000, true).valid);
+  CHECK(!computePixel0Mnd(link.rateKhz, 1350001, true).valid);
+}
+
+static void testRgb10TuScheduling()
+{
+  using namespace sm8750dp::baldur;
+  constexpr DpLink full{kDpHbr3Khz, 4}, narrow{kDpHbr2Khz, 2};
+  for (const auto &v : {std::array<unsigned, 8>{432000, 2560, 160, 30, 0x1f, 0x00180010, 0, 0},
+                         {241500, 2560, 160, 30, 0x23, 0x0014001f, 0x00d3003d, 1},
+                         {320770, 3440, 18, 24, 0x21, 0x0021000b, 0x00910015, 0}}) {
+    auto t = rbTiming(v[0], uint16_t(v[1]), 1440);
+    t.hBlank = uint16_t(v[2]);
+    const auto regs = computeQualcommDpTu(t, v[7] ? narrow : full, v[3]);
+    CHECK(regs.valid && regs.regTu() == v[4] && regs.regValidBoundary() == v[5] && regs.regValidBoundary2() == v[6]);
+  }
+  auto t = rbTiming(432000, 2560, 1440);
+  t.hBlank = 8;
+  CHECK(!computeQualcommDpTu(t, full, 30).valid);
+
+  EdidInfo edid;
+  edid.bpc = 10;
+  edid.modeCount = 1;
+  t = {320770, 3440, 18, 4, 4, 1440, 41, 3, 5, true, false};
+  edid.modes[0].timing = t;
+  CHECK(dpStreamFits(t, full, 24) && dpStreamFits(t, full, 30));
+  CHECK(!computeQualcommDpTu(t, full, 30).valid);
+  const auto modes = buildDpExternalModes(edid, full, DpPixelFormat::Rgb10);
+  CHECK(modes.count == 1 && modes.modes[0].formatMask == 1 && modes.modes[0].preferredFormat == DpPixelFormat::Rgb8);
+  CHECK(modes.modes[0].rgb10Fallback == DpRgb10Fallback::TransferUnit && modes.modes[0].tu[0].valid);
+  DpStreamParameters stream;
+  CHECK(computeDpStream(modes.modes[0], full, DpPixelFormat::Rgb8, false, 0, stream));
+  CHECK(stream.tu.regValidBoundary2() == 0x00910015);
+  CHECK(!computeDpStream(modes.modes[0], full, DpPixelFormat::Rgb10, false, 0, stream));
+
+  edid.modes[0].timing = k1440p60;
+  const auto trained = buildDpExternalModes(edid, narrow, DpPixelFormat::Rgb10);
+  CHECK(trained.count == 1 && trained.modes[0].trainedLink == narrow);
+  CHECK(computeDpStream(trained.modes[0], narrow, DpPixelFormat::Rgb10, false, 0, stream));
+  CHECK(stream.tu.regValidBoundary2() == 0x00d3003d);
+  CHECK(computeDpStream(trained.modes[0], full, DpPixelFormat::Rgb10, false, 0, stream));
+  CHECK(stream.tu.regValidBoundary2() != 0x00d3003d);
+  const auto tpg = buildDpExternalModes(edid, full, DpStreamPolicy{.allowRgb10 = true, .useTpg = true});
+  CHECK(tpg.count == 1 && tpg.modes[0].formatMask == 1 && tpg.modes[0].rgb10Fallback == DpRgb10Fallback::Disabled);
 }
 
 struct HotplugSink : Sink {
@@ -1321,11 +1524,16 @@ int main()
   testMsaTu();
   testBandwidthMatrix();
   testExternalModes();
+  testEdidRgbDepth();
+  testRgb10ModesAndBandwidth();
+  testPixel0AndMixers();
+  testRgb10TuScheduling();
   testHotplug();
   testHotplugErrors();
   testHpdIrq();
   testBranchHotplug();
   testQmpTables();
   std::printf("Sm8750Dp D0/D1/D2/D6 host tests: %s\n", failures ? "failed" : "passed");
+  if (!failures) std::puts("RGB10 stream tests: passed (8 EDID depth codes, 32 mode/link cases, 8 bandwidth edges)");
   return failures != 0;
 }

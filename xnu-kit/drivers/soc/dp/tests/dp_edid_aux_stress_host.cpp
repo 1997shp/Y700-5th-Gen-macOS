@@ -5,6 +5,7 @@
 #include "DpQmpPhy.h"
 
 #include <span>
+#include <utility>
 
 namespace {
 using namespace sm8750dp;
@@ -45,6 +46,16 @@ std::vector<uint8_t> fourBlockEdid(bool type7, const Descriptor &preferred = kHd
   second[3] = second[4] = 0;
   setDisplayIdClock(second, 233000);
   return makeEdid(preferred, {kCtaWithHdmi, first, second});
+}
+
+std::vector<uint8_t> deepEdid(const Descriptor &timing = kHd60, std::initializer_list<Block> extensions = {})
+{
+  auto bytes = makeEdid(timing, extensions);
+  bytes[20] = 0xb5;
+  unsigned sum = 0;
+  for (size_t i = 0; i < kChecksum; ++i) sum += bytes[i];
+  bytes[kChecksum] = uint8_t(0u - sum);
+  return bytes;
 }
 
 void expectInvalid(std::span<const uint8_t> bytes, EdidStatus expected)
@@ -160,6 +171,53 @@ void testCtaFraming()
   expectInvalid(makeEdid(bad), EdidStatus::BadTiming);
 }
 
+Block interfaceBlock(bool type2, uint8_t revision, uint8_t length, uint8_t rgbDepths,
+                     uint8_t typeOrCombinations)
+{
+  Block block{0x70, uint8_t(type2 ? 0x20 : 0x13), uint8_t(3 + length), 3, 0,
+              uint8_t(type2 ? 0x26 : 0x0f), revision, length};
+  block[8] = type2 ? rgbDepths : typeOrCombinations;
+  if (type2 && length >= 9) block[16] = typeOrCombinations;
+  if (!type2 && length >= 3) block[10] = rgbDepths;
+  checksum(block, 1, 5 + block[2]);
+  return block;
+}
+
+void testDisplayIdRgbDepth()
+{
+  constexpr DpLink link{kDpHbr2Khz, 4};
+  auto check = [&](const auto &bytes, bool supported, unsigned baseBpc = 10) {
+    EdidInfo edid;
+    CHECK(parseEdid(bytes.data(), bytes.size(), edid) == EdidStatus::Ok);
+    CHECK(edid.bpc == baseBpc && edid.supportsRgb10() == supported);
+    const auto modes = buildDpExternalModes(edid, link, DpPixelFormat::Rgb10);
+    CHECK(modes.count == 1 && modes.modes[0].formatMask == (supported ? 3 : 1));
+  };
+
+  const auto native = interfaceBlock(false, 0, 10, 4, 0xa1);
+  const auto features = interfaceBlock(true, 0, 9, 4, 0);
+  const auto conflict = interfaceBlock(true, 0, 9, 2, 0);
+  check(deepEdid(), true);
+  check(deepEdid(kHd60, {native}), true);
+  check(deepEdid(kHd60, {features}), true);
+  check(deepEdid(kHd60, {native, features}), true);
+  check(deepEdid(kHd60, {native, conflict}), false);
+  check(deepEdid(kHd60, {conflict, native}), false);
+  check(makeEdid(kHd60, {native, features}), false, 8);
+  check(deepEdid(kHd60, {interfaceBlock(false, 0, 10, 4, 0x71)}), false); // HDMI interface
+  check(deepEdid(kHd60, {interfaceBlock(false, 0, 9, 4, 0xa1)}), false);
+  check(deepEdid(kHd60, {interfaceBlock(false, 1, 10, 4, 0xa1)}), false);
+  check(deepEdid(kHd60, {interfaceBlock(true, 1, 9, 4, 0)}), false);
+  check(deepEdid(kHd60, {interfaceBlock(true, 0, 8, 4, 0)}), false);
+  check(deepEdid(kHd60, {interfaceBlock(true, 0, 16, 4, 7)}), true);
+  check(deepEdid(kHd60, {interfaceBlock(true, 0, 17, 4, 8)}), false);
+  check(deepEdid(kHd60, {interfaceBlock(true, 0, 9, 4, 1)}), false);
+  check(deepEdid(kHd60, {interfaceBlock(true, 0, 10, 4, 0)}), false);
+
+  const Block ctaDeepColor{2, 3, 11, 0, 0x66, 0x03, 0x0c, 0x00, 0x10, 0, 0x70};
+  check(makeEdid(kHd60, {ctaDeepColor}), false, 8);
+}
+
 void testAdmission()
 {
   constexpr DpLink fullLink{kDpHbr2Khz, 4};
@@ -238,7 +296,7 @@ struct StressSink {
   uint32_t expectedPixelHz = 148500000;
   unsigned edidReads = 0, retryDelays = 0, probeReads = 0, nativeCalls = 0, statusDelays = 0;
   unsigned starts = 0, teardowns = 0;
-  bool streaming = false;
+  bool streaming = false, expectedEnhancedFraming = true;
   Pattern pattern = Pattern::Disabled;
   std::vector<TrainingAttempt> attempts;
 
@@ -297,7 +355,8 @@ struct StressSink {
     switch (address) {
       case 0x100:
         CHECK(pattern == Pattern::Disabled && size == 2);
-        CHECK(bytes[0] * 27000u == attempt.link.rateKhz && bytes[1] == (attempt.link.lanes | 0x80));
+        CHECK(bytes[0] * 27000u == attempt.link.rateKhz &&
+              bytes[1] == (attempt.link.lanes | (expectedEnhancedFraming ? 0x80 : 0)));
         return Aux::Ack;
       case 0x107:
         CHECK(pattern == Pattern::Disabled && size == 2 && bytes[0] == 0 && bytes[1] == 1);
@@ -395,6 +454,206 @@ struct StressSink {
     return status;
   }
 };
+
+struct CapabilitySink : StressSink {
+  std::vector<uint8_t> edidStorage;
+  std::array<uint8_t, 16> base{0x14, 0x14, 0x84, 0, 0, 0, 1}, extended{};
+  std::array<uint8_t, 4> descriptor{};
+  DpReceiverCaps selected{};
+  uint8_t sinkCount = 1;
+  Aux extendedReply = Aux::Ack, countReply = Aux::Ack, descriptorReply = Aux::Ack;
+  DpStreamPolicy policy{.allowRgb10 = true};
+  DpExternalTiming offered{};
+  unsigned selectionCount = 0, extendedReads = 0, countReads = 0, irqReads = 0;
+  size_t descriptorLength = 0;
+  bool pending = false, downstreamChanged = false, linkHealthy = true;
+
+  explicit CapabilitySink(std::vector<uint8_t> wire = deepEdid()) : edidStorage(std::move(wire))
+  {
+    edid = edidStorage;
+  }
+
+  DpReceiverCaps selectReceiverCaps(const DpReceiverCaps &caps)
+  {
+    CHECK(++selectionCount == 1 && !edidReads && !countReads && !descriptorLength && attempts.empty());
+    selected = caps;
+    // Exercise the adapter's effective training copy without changing the real
+    // snapshot visible to topology, stream programming, and telemetry.
+    auto effective = caps;
+    effective.eqPattern = Pattern::Tps2;
+    return effective;
+  }
+
+  DpStreamPolicy streamPolicy() const { return policy; }
+
+  Aux readEdid(size_t offset, uint8_t *bytes, size_t size)
+  {
+    CHECK(selectionCount == 1 && selected.revision != 0);
+    return StressSink::readEdid(offset, bytes, size);
+  }
+
+  Aux auxRead(uint32_t address, uint8_t *bytes, size_t size)
+  {
+    if (address == 0) {
+      CHECK(++probeReads == 1 && size == base.size());
+      std::copy(base.begin(), base.end(), bytes);
+      return Aux::Ack;
+    }
+    if (address == 0x2200) {
+      CHECK(++extendedReads == 1 && size == extended.size() && (base[14] & 0x80) && !selectionCount);
+      if (extendedReply == Aux::Ack) std::copy(extended.begin(), extended.end(), bytes);
+      return extendedReply;
+    }
+    if (address == 0x200 && size == 1) {
+      CHECK(++countReads == 1 && selectionCount == 1 && !edidReads);
+      if (countReply == Aux::Ack) *bytes = sinkCount;
+      return countReply;
+    }
+    if (address == 0x80) {
+      CHECK(countReads == 1 && sinkCount == 1 && !descriptorLength && !edidReads);
+      CHECK(size == 1 || size == descriptor.size());
+      descriptorLength = size;
+      if (descriptorReply == Aux::Ack) std::copy_n(descriptor.begin(), size, bytes);
+      if (descriptorReply == Aux::ShortTransfer) std::copy_n(descriptor.begin(), size - 1, bytes);
+      return descriptorReply;
+    }
+    if (address == 0x200 && size == 8) {
+      CHECK(selectionCount == 1 && starts == 1);
+      ++irqReads;
+      const uint8_t irq[] = {sinkCount, 0, 0x77, 0x77, uint8_t((downstreamChanged ? 0x40 : 0) |
+                                                              (linkHealthy ? 1 : 0)), 0, 0, 0};
+      std::copy(std::begin(irq), std::end(irq), bytes);
+      return Aux::Ack;
+    }
+    return StressSink::auxRead(address, bytes, size);
+  }
+
+  Hotplug startStream(DpLink link, const DpExternalTiming &mode)
+  {
+    CHECK(StressSink::startStream(link, mode));
+    offered = mode;
+    streaming = !pending;
+    return pending ? Hotplug::Pending : Hotplug::Active;
+  }
+
+  void teardown()
+  {
+    StressSink::teardown();
+    selected = {};
+  }
+};
+
+void testRgb10Topologies()
+{
+  const struct {
+    uint8_t rev, branch, ports, portType, sinks;
+    Aux descriptorReply;
+    size_t descriptorLength;
+    bool rgb10;
+    Hotplug status = Hotplug::Active;
+  } cases[] = {
+    {0x14, 0x00, 0, 0, 1, Aux::Ack, 0, true}, // direct native DP
+    {0x11, 0x01, 1, 8, 1, Aux::Ack, 1, true}, // 1-byte DP descriptor with HPD
+    {0x14, 0x11, 1, 0, 1, Aux::Ack, 4, true}, // detailed native DP
+    {0x14, 0x03, 1, 0, 1, Aux::Ack, 0, false}, // analog branch
+    {0x14, 0x05, 1, 0, 1, Aux::Ack, 0, false}, // TMDS branch
+    {0x14, 0x09, 1, 0, 1, Aux::Ack, 0, false}, // format converter
+    {0x14, 0x11, 1, 3, 1, Aux::Ack, 4, false}, // HDMI downstream descriptor
+    {0x14, 0x01, 1, 5, 1, Aux::Ack, 1, false}, // DP dual-mode descriptor
+    {0x14, 0x01, 0, 0, 1, Aux::Ack, 0, false}, // missing downstream port count
+    {0x14, 0x11, 2, 0, 1, Aux::Ack, 0, false}, // ambiguous downstream path
+    {0x10, 0x01, 1, 0, 1, Aux::Ack, 0, false}, // no standard descriptor at this revision
+    {0x14, 0x11, 1, 0, 1, Aux::ShortTransfer, 4, false},
+    {0x14, 0x01, 1, 0, 1, Aux::Nack, 1, false},
+    {0x14, 0x01, 1, 0, 0, Aux::Ack, 0, false, Hotplug::NoSink},
+    {0x14, 0x01, 1, 0, 2, Aux::Ack, 0, false, Hotplug::UnsupportedTopology},
+  };
+  for (const auto &c : cases) {
+    CapabilitySink sink;
+    DpHotplug port;
+    sink.base[0] = c.rev;
+    sink.base[5] = c.branch;
+    sink.base[7] = c.ports;
+    sink.sinkCount = c.sinks;
+    sink.descriptor[0] = c.portType;
+    sink.descriptorReply = c.descriptorReply;
+    CHECK(port.hpd(sink, true, false, 4) == c.status && sink.descriptorLength == c.descriptorLength);
+    if (c.status == Hotplug::Active) {
+      CHECK(sink.offered.formatMask == (c.rgb10 ? 3 : 1));
+      CHECK(sink.offered.rgb10Fallback == (c.rgb10 ? DpRgb10Fallback::None : DpRgb10Fallback::Topology));
+      CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
+    } else {
+      CHECK(!sink.starts && !sink.edidReads && !sink.selected.revision && !port.modes().count);
+    }
+    CHECK(sink.selectionCount == 1 && sink.teardowns == 1 && !port.receiverCaps().revision);
+  }
+
+  CapabilitySink sink;
+  DpHotplug port;
+  sink.base[5] = 1;
+  sink.base[7] = 1;
+  sink.countReply = Aux::ShortTransfer;
+  CHECK(port.hpd(sink, true, false, 4) == Hotplug::TrainFailed);
+  CHECK(sink.selectionCount == 1 && sink.countReads == 1 && !sink.descriptorLength && !sink.edidReads);
+}
+
+void testSelectedReceiverSnapshot()
+{
+  for (const uint8_t revision : {0x12, 0x14, 0x15}) {
+    const bool expectedExtended = revision >= 0x14;
+    CapabilitySink sink;
+    DpHotplug port;
+    sink.base = {0x14, 0x14, 0xc4, 0x80, 0, 5, 1}; // TMDS, enhanced framing, TPS4
+    sink.base[14] = 0x80;
+    sink.extended = {revision, 0x14, 4, 0, 0, 0, 1}; // native DP, ASSR, no enhanced framing
+    sink.extended[13] = 1;
+    sink.expectedEnhancedFraming = !expectedExtended;
+    CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
+    CHECK(sink.probeReads == 1 && sink.extendedReads == 1 && sink.selectionCount == 1 && sink.starts == 1);
+    CHECK(sink.selected.revision == (expectedExtended ? revision : 0x14) && sink.selected.extended == expectedExtended);
+    CHECK(sink.selected.enhancedFraming == !expectedExtended && sink.selected.edpAlternateScrambler == expectedExtended);
+    CHECK(sink.selected.eqPattern == (expectedExtended ? Pattern::Tps2 : Pattern::Tps4));
+    CHECK(sink.selected.tps3 == !expectedExtended && port.receiverCaps().eqPattern == sink.selected.eqPattern);
+    CHECK(sink.countReads == (expectedExtended ? 0u : 1u) && !sink.descriptorLength);
+    CHECK(sink.offered.formatMask == (expectedExtended ? 3 : 1));
+    CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected && !sink.selected.revision);
+  }
+
+  for (Aux reply : {Aux::Nack, Aux::Timeout, Aux::ShortTransfer, Aux::Ack}) {
+    CapabilitySink sink;
+    DpHotplug port;
+    sink.base[14] = 0x80;
+    sink.extended = {0x14, 0x14, 0}; // selected same revision with an illegal lane count
+    sink.extendedReply = reply;
+    CHECK(port.hpd(sink, true, false, 4) == Hotplug::TrainFailed);
+    CHECK(sink.probeReads == 1 && sink.extendedReads == 1 && !sink.selectionCount && !sink.edidReads);
+    CHECK(sink.teardowns == 1 && !port.receiverCaps().revision && !port.modes().count);
+  }
+}
+
+void testPendingNegotiation()
+{
+  CapabilitySink sink(deepEdid(kUhd60, {kCtaWithHdmi}));
+  DpHotplug port;
+  sink.base[5] = 1;
+  sink.base[7] = 1;
+  sink.policy.maxWidth = 2560;
+  sink.pending = true;
+  CHECK(port.hpd(sink, true, false, 4) == Hotplug::Pending);
+  CHECK(port.hasTrainedLink() && port.receiverCaps().revision == 0x14 && !sink.streaming);
+  CHECK(port.modes().count > 1 && port.modes().modes[0].horizontal.active == 3840);
+  CHECK(port.firstModeIndex() == 1 && sink.offered.horizontal.active == 1920);
+  CHECK(port.healthyIrq(sink) && !port.lastIrq().linkHealthy);
+  CHECK(port.hpd(sink, true, true, 4) == Hotplug::Pending && port.lastIrq().linkHealthy);
+  CHECK(sink.irqReads == 2 && sink.probeReads == 1 && !sink.teardowns);
+  sink.downstreamChanged = true;
+  CHECK(!port.healthyIrq(sink) && !port.lastIrq().downstreamChanged);
+  CHECK(port.setStreamActive(true) && port.status() == Hotplug::Active);
+  CHECK(port.setStreamActive(false) && port.status() == Hotplug::Pending);
+  CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
+  CHECK(!port.receiverCaps().revision && !port.hasTrainedLink() && !port.modes().count && sink.teardowns == 1);
+  CHECK(!port.setStreamActive(true) && !port.healthyIrq(sink) && sink.irqReads == 3);
+}
 
 void testEdidRetries()
 {
@@ -637,7 +896,7 @@ void testTl145Mdmp01DisplayIdQuirk()
   EdidInfo info{};
   CHECK(parseEdid(kTl145Edid, sizeof(kTl145Edid), info) == EdidStatus::Ok);
   CHECK(info.manufacturer[0] == 'T' && info.manufacturer[1] == 'M' && info.manufacturer[2] == 'A');
-  CHECK(info.productCode == 0x2099u);
+  CHECK(info.productCode == 0x2099u && info.bpc == 10 && info.supportsRgb10());
   CHECK(info.modeCount == 4u);
   bool saw120 = false, saw60 = false;
   for (size_t i = 0; i < info.modeCount; ++i) {
@@ -654,6 +913,12 @@ void testTl145Mdmp01DisplayIdQuirk()
     }
   }
   CHECK(saw120 && saw60);
+  const auto hbr3 = buildDpExternalModes(info, {kDpHbr3Khz, 4}, DpPixelFormat::Rgb10);
+  const auto hbr2 = buildDpExternalModes(info, {kDpHbr2Khz, 4}, DpPixelFormat::Rgb10);
+  const auto fastNative = [](const DpExternalTiming &mode) { return mode.pixelHz == 781886000; };
+  const auto fast = std::find_if(hbr3.modes, hbr3.modes + hbr3.count, fastNative);
+  CHECK(fast != hbr3.modes + hbr3.count && fast->formatMask == 3 && fast->preferredFormat == DpPixelFormat::Rgb10);
+  CHECK(std::none_of(hbr2.modes, hbr2.modes + hbr2.count, fastNative));
 
   // Generic behavior: changing PNP/productCode must STILL parse (no per-panel quirk needed)
   std::vector<uint8_t> genericPanel(kTl145Edid, kTl145Edid + sizeof(kTl145Edid));
@@ -693,11 +958,16 @@ int main()
 {
   testEdidFraming();
   testCtaFraming();
+  testDisplayIdRgbDepth();
   testAdmission();
   testTl145Mdmp01DisplayIdQuirk();
+  testRgb10Topologies();
+  testSelectedReceiverSnapshot();
+  testPendingNegotiation();
   testEdidRetries();
   testNativeAuxErrors();
   testFallbackAndQmp();
   testHpdStorm();
   std::puts("Sm8750Dp EDID/AUX stress: passed (352 EDID retry scripts, 20 native AUX faults, 30 QMP settings, 256 HPD cycles)");
+  std::puts("RGB10 capability tests: passed (17 DisplayID/CTA cases, 16 topology cases, 7 DPCD snapshots, 1 pending lifecycle)");
 }

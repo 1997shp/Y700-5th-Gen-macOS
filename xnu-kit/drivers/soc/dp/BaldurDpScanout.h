@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// DPU 13 external route. Derive both the register image and the post-flush
+// comparisons from the same validated source rectangles.
+#pragma once
+#include <BaldurDpWindow.h>
+#include "DpExternalModes.h"
+
+namespace sm8750dp::baldur {
+
+struct ScanoutConfig {
+  uint32_t fbIova = uint32_t(kDefaultSplashFb);
+  uint32_t fbWidth = 1904u;
+  uint32_t fbHeight = 3040u;
+  uint32_t fbStride = 7616u;
+};
+
+struct DmaRect {
+  uint32_t width = 0, height = 0, srcX = 0, outX = 0, outY = 0;
+  uint32_t size() const { return (height << 16) | width; }
+  uint32_t output() const { return (outY << 16) | outX; }
+};
+
+struct ScanoutPlan {
+  ScanoutConfig fb{};
+  DmaRect pipes[2]{};
+  DpPixelFormat format = DpPixelFormat::Rgb8;
+  uint32_t srcFormat = 0, unpack = 0;
+  uint64_t bytes = 0;
+  bool dual = false, experimental = false, registered = false;
+
+  uint32_t dmaMask() const { return dual ? 3u : 1u; }
+  uint32_t layerMask() const { return dmaMask() << 2; }
+  uint32_t flushMask() const { return (dmaMask() << 11) | (dmaMask() << 8) | (dual ? 1u << 23 : 0u); }
+  uint32_t xinMask() const { return (1u << kDma0XinId) | (dual ? 1u << kDma1XinId : 0u); }
+
+  bool sameLayout(const ScanoutPlan &other) const
+  {
+    return dual == other.dual && srcFormat == other.srcFormat && unpack == other.unpack &&
+           experimental == other.experimental && fb.fbWidth == other.fb.fbWidth &&
+           fb.fbHeight == other.fb.fbHeight && fb.fbStride == other.fb.fbStride;
+  }
+
+  bool disjoint(const ScanoutPlan &other) const
+  {
+    return fb.fbIova + bytes <= other.fb.fbIova || other.fb.fbIova + other.bytes <= fb.fbIova;
+  }
+
+  bool layout(uint32_t width, uint32_t height)
+  {
+    if (!fb.fbWidth || !fb.fbHeight || fb.fbHeight > 0xffffu || fb.fbWidth > 0xffffu ||
+        !bytes || fb.fbStride < fb.fbWidth * 4u || fb.fbStride > 0xffffu || (fb.fbStride & 63u) ||
+        uint64_t(fb.fbStride) * fb.fbHeight > bytes || (dual && (width & 1u))) return false;
+    const uint32_t w = fb.fbWidth < width ? fb.fbWidth : width;
+    const uint32_t h = fb.fbHeight < height ? fb.fbHeight : height;
+    const uint32_t x = (width - w) / 2u, y = (height - h) / 2u;
+    const uint32_t left = dual ? width / 2u - x : w;
+    pipes[0] = {left, h, 0, x, y};
+    // LM3 subtracts LM2.width from OUT_XY. Its coordinate is in the full CRTC.
+    if (dual) pipes[1] = {w - left, h, left, width / 2u, y};
+    for (unsigned n = 0; n < (dual ? 2u : 1u); ++n) {
+      const auto &p = pipes[n];
+      if (!baldurdp::validSourceRect(bytes, fb.fbStride, p.srcX, 0, p.width, p.height)) return false;
+    }
+    return true;
+  }
+
+  template <class Hal>
+  bool latched(Hal &hal) const
+  {
+    for (unsigned n = 0; n < (dual ? 2u : 1u); ++n) {
+      const uint32_t base = n ? kDma1Rec0 : kDma0Rec0;
+      const auto &p = pipes[n];
+      if (hal.rdMdss(base + kRecCurrentSrc0Addr) != fb.fbIova ||
+          hal.rdMdss(base + kRecSrcFormat) != srcFormat || hal.rdMdss(base + kRecUnpackPattern) != unpack ||
+          hal.rdMdss(base + kRecYStride0) != fb.fbStride ||
+          hal.rdMdss(base + kRecImgSize) != ((fb.fbHeight << 16) | fb.fbWidth) ||
+          hal.rdMdss(base + kRecSrcSize) != p.size() || hal.rdMdss(base + kRecOutSize) != p.size() ||
+          hal.rdMdss(base + kRecSrcXy) != p.srcX || hal.rdMdss(base + kRecOutXy) != p.output() ||
+          hal.rdMdss(base + kRecOpMode) || hal.rdMdss(base + kRecDecimation) ||
+          hal.rdMdss(base + kRecCdpCntl) != (experimental ? 0u : kRecCdpPreload64Enable)) return false;
+    }
+    return hal.rdMdss(kIntf0 + kIntfPanelFormat) == dpPixelFormatInfo(format).panelFormat;
+  }
+};
+
+// CTL1 is dedicated to INTF0 only while the saved route matches. Other CTLs
+// may run the panel concurrently, including its DSI and DSC resources.
+template <class Hal>
+bool routeAvailable(Hal &hal, const ScanoutPlan *owned, const ScanoutPlan &next)
+{
+  if (!hal.displayAccessible()) return false;
+  const uint32_t dma = next.dmaMask() | (owned ? owned->dmaMask() : 0u);
+  const uint32_t layers = dma << 2;
+  const uint32_t flush = (dma << 11) | (dma << 8);
+  for (unsigned n = 0; n < 6; ++n) {
+    const uint32_t ctl = kCtl0 + n * kCtlStride;
+    const uint32_t intfs = hal.rdMdss(ctl + kCtlIntfActive);
+    const uint32_t master = hal.rdMdss(ctl + kCtlIntfMaster);
+    const uint32_t pipes = hal.rdMdss(ctl + kCtlPipeActive);
+    const uint32_t fetch = hal.rdMdss(ctl + kCtlFetchActive);
+    const uint32_t lm = hal.rdMdss(ctl + kCtlLayerActive);
+    const uint32_t merge = hal.rdMdss(ctl + kCtlMerge3dActive);
+    const uint32_t pending = hal.rdMdss(ctl + kCtlFlush);
+    if (ctl != kCtl1) {
+      if (((intfs | master) & 1u) || ((pipes | fetch) & dma) || (lm & layers) ||
+          (merge & 2u) || (pending & flush) ||
+          ((pending & (1u << 23)) && (hal.rdMdss(ctl + kCtlMerge3dFlush) & 2u)) ||
+          ((pending & (1u << 31)) && (hal.rdMdss(ctl + kCtlIntfFlush) & 1u))) return false;
+      continue;
+    }
+    const uint32_t ourDma = owned ? owned->dmaMask() : 0u;
+    if (pending || intfs != unsigned(owned != nullptr) || master != intfs || pipes != ourDma || fetch != ourDma ||
+        lm != (ourDma << 2) || merge != (owned && owned->dual ? 2u : 0u) || hal.rdMdss(ctl + kCtlWbActive) ||
+        hal.rdMdss(ctl + kCtlCwbActive) || hal.rdMdss(ctl + kCtlDscActive) || hal.rdMdss(ctl + kCtlCdmActive))
+      return false;
+  }
+  // Both sides of an INTF mux can claim a PP. Never modify a PP still
+  // referenced by a different interface, even when its CTL is quiescent.
+  for (unsigned n = 1; n < 4; ++n) {
+    const uint32_t mux = hal.rdMdss(kIntf0 + n * (kIntf1 - kIntf0) + kIntfMux);
+    if (((1u << (mux & 15u)) | (1u << ((mux >> 16) & 15u))) & layers) return false;
+  }
+  const uint32_t mux = hal.rdMdss(kIntf0 + kIntfMux) & kIntfMuxMask;
+  if (mux != (owned ? kIntfMuxPp2 : kIntfMuxNone) ||
+      (hal.rdMdss(kIntf0 + kIntfTimingEn) & 1u) != unsigned(owned != nullptr)) return false;
+  if (hal.rdMdss(kMerge3d1 + kMerge3dMux) ||
+      hal.rdMdss(kMerge3d1 + kMerge3dMode) != (owned && owned->dual ? kMerge3dModeHRowInt : 0u)) return false;
+  // dpu_hw_top.c: two bits select INTF0's PHY, three select PHY0's INTF.
+  const uint32_t route = hal.rdMdss(kMdpTopDpPhyIntfSel) & kDp0RouteMask;
+  if (route != kMdpDpPhyIntfSelDp0 && (route || owned)) return false;
+  const uint32_t xins = next.xinMask() | (owned ? owned->xinMask() : 0u);
+  return !((hal.rdVbif(kVbifXinHaltRequest) | hal.rdVbif(kVbifXinHaltAck)) & xins);
+}
+
+// Per-XIN halt is an experimental stop handshake, not proof that a dynamic
+// allocation can be freed. Linux dpu_vbif.c polls the per-client status with
+// the catalog's 0x4000 us bound; undo only requests acquired by this call.
+template <class Hal, class Accessible>
+bool haltAndRelease(Hal &hal, bool dual, Accessible accessible)
+{
+  constexpr uint32_t bits[] = {1u << kDma0XinId, 1u << kDma1XinId};
+  const auto wait = [&](uint32_t bit, bool set) {
+    for (unsigned i = 0; i < 0x4000u; ++i) {
+      if (!accessible()) return false;
+      if (bool(hal.rdVbif(kVbifXinHaltRequest) & bit) == set &&
+          bool(hal.rdVbif(kVbifXinHaltAck) & bit) == set) return true;
+      hal.delayUs(1);
+    }
+    return false;
+  };
+  unsigned owned = 0;
+  bool ok = true;
+  while (owned < (dual ? 2u : 1u)) {
+    const uint32_t bit = bits[owned];
+    if (!accessible()) { ok = false; break; }
+    const uint32_t request = hal.rdVbif(kVbifXinHaltRequest);
+    if ((request | hal.rdVbif(kVbifXinHaltAck)) & bit) { ok = false; break; }
+    hal.wrVbif(kVbifXinHaltRequest, request | bit);
+    ++owned;
+    if (!wait(bit, true)) { ok = false; break; }
+  }
+  while (owned) {
+    if (!accessible()) return false;
+    const uint32_t bit = bits[--owned];
+    const uint32_t request = hal.rdVbif(kVbifXinHaltRequest);
+    if (!(request & bit)) ok = false;
+    else hal.wrVbif(kVbifXinHaltRequest, request & ~bit);
+    if (!wait(bit, false)) ok = false;
+  }
+  return ok;
+}
+
+}  // namespace sm8750dp::baldur
