@@ -86,13 +86,10 @@ def main() -> None:
     ap.add_argument("--unique-chip-id", default="0000000042414C44")
     ap.add_argument("--reset-after", type=int, default=0, help="Auto-reset seconds (0 = continuous)")
     ap.add_argument("--with", dest="with_drivers", action="append", default=[],
-                    choices=("torch", "camera", "wifi-link", "panel-sleep",
-                             "ufs-suspend", "buttons-sleep", "wifi-sleepoff", "dpu-flip"),
-                    help="Turn on this opt-in driver or power/display feature, off by default (repeatable)")
+                    choices=("torch", "camera", "wifi-link", "ufs-suspend", "buttons-sleep", "wifi-sleepoff"),
+                    help="Turn on this opt-in driver or power feature, off by default (repeatable)")
     ap.add_argument("--ufs-ahit", type=int, default=0,
                     help="Opt-in UFS auto-hibernate idle timer in ms (native-ufs-ahit=MS, 1..100000; 0 = off)")
-    ap.add_argument("--dpu-cold", type=int, choices=(0, 1, 2, 3), default=None,
-                    help="Opt-in Sm8750Dpu S2idle cold power-off depth (0=DCS, 1=panel, 2=link, 3=MDSS/MMCX; implies panel-sleep)")
     ap.add_argument("--without", action="append", default=[], choices=("sdhc", "gpu-ifpc"),
                     help="Leave out this boot argument, so it stays off (repeatable)")
     ap.add_argument("--trustcache", type=Path, default=None, help="Override trustcache path")
@@ -187,15 +184,6 @@ def main() -> None:
     }[args.usb_mode]
 
     with_set = set(args.with_drivers)
-    need_panel_sleep = ("panel-sleep" in with_set) or (args.dpu_cold is not None)
-    need_dpu_flip = "dpu-flip" in with_set
-    need_dpu = need_panel_sleep or need_dpu_flip
-    dpu_optin_args = (
-        (" sm8750-dpu=2" if need_dpu else "")
-        + (" sm8750-dpu-panel=1" if need_panel_sleep else "")
-        + (f" sm8750-dpu-cold={args.dpu_cold}" if args.dpu_cold is not None else "")
-        + (" sm8750-dpu-flip=4 native-gop-display-flip=1" if need_dpu_flip else "")
-    )
     buttons_sleep_val = 1 if "buttons-sleep" in with_set else 0
     wifi_sleepoff_val = 1 if "wifi-sleepoff" in with_set else 0
 
@@ -240,7 +228,6 @@ def main() -> None:
                     ("wifi-link", "sm8750-wifi-link=2"),
                     ("ufs-suspend", "native-ufs-suspend=1"),
                 ) if name in with_set)
-                + dpu_optin_args
                 + (f" native-ufs-ahit={args.ufs_ahit}" if args.ufs_ahit > 0 else "")
                 + ("" if "sdhc" in args.without else " baldur-sdhc=1") +
                 # The station dozes between beacons once idle (machdep.sm8750_wifi_ps switches it live).
