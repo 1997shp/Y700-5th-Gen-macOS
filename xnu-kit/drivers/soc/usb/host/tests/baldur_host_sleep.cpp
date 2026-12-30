@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for BaldurHostSleep (SM8850 standalone USB host S2idle teardown/restore state machine).
 #include "BaldurHostSleep.h"
+#include "BaldurHostPollPolicy.h"
 #include <cassert>
 #include <cstdio>
 
@@ -197,6 +198,42 @@ int main()
     assert(pm.resolveStuck(true));
     assert(pm.state == HostPmState::asleep);
     assert(pm.nextStep() == HostPmStep::restore);
+  }
+
+  // 10. Idle poll backoff & IORegistry scan gating (BaldurHostPollPolicy.h).
+  {
+    HostPollPolicyInput in{};
+    in.basePeriodMs = 1000u;
+    in.anyConnected = false;
+    in.devices = 0u;
+    in.autoPortSwitch = false;
+    in.elapsedSinceStartMs = 0u;
+    // Initial settle window (< 5 s): stays at basePeriodMs (1000 ms)
+    assert(computeHostPollPeriodMs(in) == 1000u);
+    in.elapsedSinceStartMs = 4999u;
+    assert(computeHostPollPeriodMs(in) == 1000u);
+    // Settled empty on fixed port (>= 5 s): relaxes to 5000 ms
+    in.elapsedSinceStartMs = 5000u;
+    assert(computeHostPollPeriodMs(in) == kHostIdlePollCapMs);
+    // Respects larger user-configured basePeriodMs
+    in.basePeriodMs = 8000u;
+    assert(computeHostPollPeriodMs(in) == 8000u);
+    in.basePeriodMs = 1000u;
+    // Any connected port, enumerated device, or auto port switching restores basePeriodMs immediately
+    in.anyConnected = true;
+    assert(computeHostPollPeriodMs(in) == 1000u);
+    in.anyConnected = false;
+    in.devices = 1u;
+    assert(computeHostPollPeriodMs(in) == 1000u);
+    in.devices = 0u;
+    in.autoPortSwitch = true;
+    assert(computeHostPollPeriodMs(in) == 1000u);
+
+    // IORegistry scan skipped only when no port is connected and previous device count is 0
+    assert(!shouldScanUsbDevices(false, 0u));
+    assert(shouldScanUsbDevices(true, 0u));
+    assert(shouldScanUsbDevices(false, 1u));
+    assert(shouldScanUsbDevices(true, 2u));
   }
 
   std::printf("baldur-host-sleep: ok\n");
