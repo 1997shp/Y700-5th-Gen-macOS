@@ -12,6 +12,8 @@ check_picker_args "$@"
 install_gui() {
   [[ -f "$MOD_LOCAL/module.prop" && -f "$MOD_LOCAL/service.sh" ]] || { echo "ERROR: Missing KernelSU module files in $MOD_LOCAL" >&2; exit 1; }
   check_adb_root_slot_a
+  # Fail before changing the ESP or installing an automatic slot trigger.
+  adb shell "su -c '/data/adb/baldur-set-tries1 --check-b-slot'"
   deploy_picker gui
   adb push "$MOD_LOCAL/module.prop" /data/local/tmp/dualboot_module.prop >/dev/null
   adb push "$MOD_LOCAL/service.sh" /data/local/tmp/dualboot_service.sh >/dev/null
@@ -25,10 +27,6 @@ install_gui() {
     chmod 755 /data/adb/modules/dualboot_bootmenu/service.sh
     rm -f /data/adb/dualboot_bootmenu_disable
 
-    if [ ! -x /data/adb/baldur-set-tries1 ]; then
-      echo \"WARNING: /data/adb/baldur-set-tries1 not found; module installed but Slot B not armed.\"
-      exit 0
-    fi
     if ! sh /data/adb/modules/dualboot_bootmenu/service.sh; then
       cat /data/adb/dualboot_bootmenu.log
       exit 1

@@ -6,7 +6,7 @@
 2. **默认保持 BL 锁定（`efisp`）与双槽安全回退**：
    - 严禁建议或执行 `fastboot flash` / `fastboot boot`（原厂已锁 BL）；
    - 严禁让用户手动刷写非本机型的 `efisp`；
-   - 日常更新仅通过 Android Root 写入 `macos_esp` 并配合 `IBootControl` 切槽 B + `/data/local/tmp/baldur-set-tries1 /dev/block/sde` 设置单次启动（重启自动回退 Android 槽位 A）。
+   - 日常更新仅通过 Android Root 写入 `macos_esp`。在 `IBootControl` 切 B 前先运行 `baldur-set-tries1 --check-b-slot`，失败立即停止。使用预检返回的启动盘路径执行干跑并设置单次启动，详见 [刷机指南](docs/FLASHING_AND_DUALBOOT.md)。
 3. **SPMI v8 写操作必须满足 XPU 安全门控**：
    - SM8850 SPMI Arbiter v8 最大外设数为 `8192`（Bus0=2048，不可写死 `< 2048`）；
    - 对任意 PMIC 寄存器发起写入前，必须确认 `chnl_owner == 0`（EE 0），且先在 `chnls + 0x200 * apid` 上执行只读 `ExtReadL` 校验其 `TYPE/SUBTYPE` 与 `obsrvr + 0x20 * apid` 一致。

@@ -148,9 +148,11 @@ adb shell "su -c 'gzip -dc /data/local/tmp/baldur-macos-disk.img.gz | dd of=/dev
 
 在已 Root 的 Android 系统中连接 USB（无需解锁 BL；**16GB 机型用 `baldur-macos-esp-16gb.img.gz`，12GB 机型请替换为 `baldur-macos-esp-12gb.img.gz`**）：
 
+> 首次使用或升级时，先按[刷机指南](docs/FLASHING_AND_DUALBOOT.md)部署支持 `--check-b-slot` 的新版 `baldur-set-tries1`。预检失败请停在 Android，切勿跳过检查或直接切换 B 槽。
+
 ```bat
 :: 16GB 机型示例（12GB 机型请将文件名替换为 baldur-macos-esp-12gb.img.gz）
-adb push baldur-macos-esp-16gb.img.gz /data/local/tmp/baldur-macos-esp.img.gz && adb shell "su -c 'set -e; gzip -dc /data/local/tmp/baldur-macos-esp.img.gz | dd of=/dev/block/by-name/macos_esp bs=4M; sync; rm -f /data/local/tmp/baldur-macos-esp.img.gz; service call android.hardware.boot.IBootControl/default 9 i32 1; blockdev --flushbufs /dev/block/sde; /data/local/tmp/baldur-set-tries1 /dev/block/sde && reboot'"
+adb push baldur-macos-esp-16gb.img.gz /data/local/tmp/baldur-macos-esp.img.gz && adb shell "su -c 'set -e; lun=$(/data/local/tmp/baldur-set-tries1 --check-b-slot) || exit 1; set -o pipefail; gzip -dc /data/local/tmp/baldur-macos-esp.img.gz | dd of=/dev/block/by-name/macos_esp bs=4M; sync; rm -f /data/local/tmp/baldur-macos-esp.img.gz; service call android.hardware.boot.IBootControl/default 9 i32 1; blockdev --flushbufs $lun; /data/local/tmp/baldur-set-tries1 $lun --dry; /data/local/tmp/baldur-set-tries1 $lun && reboot'"
 ```
 
 - 设备会自动重启进入 **槽位 B → UniXNU → macOS 27.3**；

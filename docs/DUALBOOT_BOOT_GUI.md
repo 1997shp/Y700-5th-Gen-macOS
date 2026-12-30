@@ -22,7 +22,7 @@
 
 菜单在绘图前读取一次输入设备，覆盖固件首次连接 `ConIn` 时可能输出的警告。图片按需分块读取，256 KiB 缓存在交权前释放。图片缺失、读取出错或缓存分配失败时交回 UniXNU。
 
-KernelSU 模块仅在 Android A 槽运行，等待 IBootControl 服务最多 30 秒。它从 `boot_a` 和 `boot_b` 解析同一个启动 LUN（`sdd` 或 `sde`），切换到 B 槽后先运行 `baldur-set-tries1 --dry`，再将 `boot_b` 设为 `tries=1, successful=0`。预置失败时请求切回 A 槽。一次机会耗尽且尚未重新预置时，固件会回退到 Android。
+KernelSU 模块仅在 Android A 槽运行，等待 IBootControl 服务最多 30 秒。安装时和每次自动切槽前都会运行[只读预检](FLASHING_AND_DUALBOOT.md)，确认启动盘及 B 槽固件样本。工具版本过旧或预检失败时不切槽。切换到 B 槽后先干跑，再设置 `tries=1, successful=0`。切槽后预置失败会请求切回 A 槽。
 
 ---
 
@@ -53,7 +53,7 @@ tools/baldur-boot-gui/
 ## 三、一键安装与卸载
 
 ### 前置条件
-- 平板已按 `MiaM1ku/Y700-5th-Gen-macOS` 刷好双系统（存在 `macos_esp` 分区且安卓端存在 `/data/adb/baldur-set-tries1`）；
+- 已按[双系统指南](FLASHING_AND_DUALBOOT.md)完成安装，将新版 `baldur-set-tries1` 部署到 `/data/adb/baldur-set-tries1` 并赋予可执行权限。先用 `adb shell "su -c '/data/adb/baldur-set-tries1 --check-b-slot'"` 验证，更新模块时也需要更新此文件。
 - 平板当前处于**已 Root 的安卓系统（Slot A）**，已开启 USB 调试，并通过**长边 USB-C 口**连接电脑。
 - 电脑上装有 Bash、ADB、Python 3 和 `shasum`，从仓库根目录执行命令。请保留完整的 `tools/baldur-boot-gui` 目录。
 

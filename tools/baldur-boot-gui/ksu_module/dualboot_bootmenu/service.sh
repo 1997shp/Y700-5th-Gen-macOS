@@ -31,21 +31,15 @@ LOG=/data/adb/dualboot_bootmenu.log
     sleep 1
   done
 
-  # Android can enumerate the boot LUN as sdd or sde. Resolve both slots
-  # before changing the active one.
-  boot_a=$(readlink -f /dev/block/by-name/boot_a)
-  boot_b=$(readlink -f /dev/block/by-name/boot_b)
-  lun=${boot_a%%[0-9]*}
-  case "$lun" in
-    /dev/block/sdd|/dev/block/sde) ;;
-    *) echo "ERROR: Unexpected boot device: $boot_a"; exit 1 ;;
-  esac
-  if [ "${boot_b%%[0-9]*}" != "$lun" ] || [ "$boot_a" = "$boot_b" ] ||
-     [ "$boot_a" = "$lun" ] || [ "$boot_b" = "$lun" ] ||
-     [ ! -b "$boot_a" ] || [ ! -b "$boot_b" ] || [ ! -b "$lun" ]; then
-    echo "ERROR: Invalid boot partition pair: $boot_a $boot_b"
+  # Keep preflight outside rollback: no slot change, even to A, on failure.
+  if ! lun=$(/data/adb/baldur-set-tries1 --check-b-slot); then
+    echo "ERROR: Check Slot B firmware and update baldur-set-tries1. Slots unchanged."
     exit 1
   fi
+  case "$lun" in
+    /dev/block/sd[a-z]) ;;
+    *) echo "ERROR: Unexpected boot LUN: $lun"; exit 1 ;;
+  esac
   echo "Boot LUN: $lun"
 
   run_tries() {
