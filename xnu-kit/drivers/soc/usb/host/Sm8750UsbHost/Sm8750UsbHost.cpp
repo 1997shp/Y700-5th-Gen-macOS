@@ -77,6 +77,7 @@
 #include "HostTrace.h"
 #include "NubInterrupt.h"
 #include "BaldurHostSleep.h"
+#include "BaldurUsb30Cold.h"
 #include "SmmuStream.h"
 #include "ChargerPmic.h"
 #include "Sm8750Irq.h"
@@ -774,6 +775,13 @@ void baldurSetupEusb2Repeater()
 void baldurPrepHostPhy()
 {
   using namespace sm8750hw;
+  // 0. Cold-boot guard: un-collapse SM8850 USB30_PRIM GDSC + 5 branch clocks + RCGs if ABL left
+  //    the core powered off (fixes unplugged cold-boot OTG without requiring BaldurBootGui.efi).
+  const Usb30ColdResult cold = ensureBaldurUsb30Power(gHal);
+  if (cold.status != Usb30ColdStatus::alreadyOn) {
+    note("baldur usb30 cold-boot: %s (gdsc %08x->%08x bcr=%u)",
+         usb30ColdStatusName(cold.status), cold.gdscBefore, cold.gdscAfter, cold.pulsedBcr ? 1u : 0u);
+  }
   baldurSetupEusb2Repeater();
   // 1. SM8850 TCSR USB2 refclk (tcsrcc-kaanapali.c: tcsr_usb2_clkref_en = 0x01fd505c, BIT(0))
   constexpr uint64_t kBaldurTcsrUsb2ClkRef = 0x01fd505cull;
@@ -808,22 +816,25 @@ void baldurPrepHostPhy()
   const uint32_t m31After = load(kM31Xcfgi);
   const uint32_t m54After = load(kM31 + kM31Common0) & 0xffu;
 
-  // 3. Wake both DWC3 PHY interfaces BEFORE DCTL.CSFTRST
-  const uint32_t gctl0 = load(kDwc3 + kGctl);
-  const uint32_t u2_0  = load(kDwc3 + kGusb2PhyCfg);
-  const uint32_t u3_0  = load(kDwc3 + kGusb3PipeCtl);
-  const uint32_t qs0   = load(kQscratch + kQsGeneralCfg);
-  store(kDwc3 + kGctl, gctl0 | kGctlDsblClkGtng);
-  store(kDwc3 + kGusb2PhyCfg, u2_0 & ~(kGusb2PhySusphy | kGusb2PhyEnblslpm));
-  store(kDwc3 + kGusb3PipeCtl, u3_0 & ~(kGusb3PipeSusphy | (1u << 27)));
-  IODelay(1000);
+  // 3. Wake both DWC3 PHY interfaces BEFORE DCTL.CSFTRST (only when USB30 core is powered/clocked).
+  uint32_t gctl0 = 0, u2_0 = 0, u3_0 = 0, qs0 = 0;
+  if (cold.ready() && gHal.glueClocked()) {
+    gctl0 = load(kDwc3 + kGctl);
+    u2_0  = load(kDwc3 + kGusb2PhyCfg);
+    u3_0  = load(kDwc3 + kGusb3PipeCtl);
+    qs0   = load(kQscratch + kQsGeneralCfg);
+    store(kDwc3 + kGctl, gctl0 | kGctlDsblClkGtng);
+    store(kDwc3 + kGusb2PhyCfg, u2_0 & ~(kGusb2PhySusphy | kGusb2PhyEnblslpm));
+    store(kDwc3 + kGusb3PipeCtl, u3_0 & ~(kGusb3PipeSusphy | (1u << 27)));
+    IODelay(1000);
+  }
 
   if (gSelfService) {
     const uint32_t g30Io = load(0x0f100000ull + 30ull * 0x1000ull + 4u);
-    char diag[280];
+    char diag[320];
     snprintf(diag, sizeof diag,
-             "tcsr=%x->%x m31=%02x/%02x/%02x->%02x/%02x/%02x(init=%u) 1bc=%02x->%02x g30=%x | GCTL=%08x U2=%08x U3=%08x QS=%08x | GDSC=%08x",
-             tcsr0 & 0xffu, tcsr1 & 0xffu, m3c, m50, m54, m54After, m64, m94, ranM31Init ? 1u : 0u,
+             "cold=%s tcsr=%x->%x m31=%02x/%02x/%02x->%02x/%02x/%02x(init=%u) 1bc=%02x->%02x g30=%x | GCTL=%08x U2=%08x U3=%08x QS=%08x | GDSC=%08x",
+             usb30ColdStatusName(cold.status), tcsr0 & 0xffu, tcsr1 & 0xffu, m3c, m50, m54, m54After, m64, m94, ranM31Init ? 1u : 0u,
              m31Before & 0xffu, m31After & 0xffu, g30Io & 3u, gctl0, u2_0, u3_0, qs0, load(kGcc + kGccUsb30Gdsc));
     gSelfService->setProperty("baldur-usbhost-diag", diag);
   }
