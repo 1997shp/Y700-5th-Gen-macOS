@@ -75,6 +75,7 @@
 #include <Sm8750SmmuLock.h>
 #include "AppleDmaReadback.h"
 #include "HostTrace.h"
+#include "BaldurHostPollPolicy.h"
 #include "NubInterrupt.h"
 #include "BaldurHostSleep.h"
 #include "BaldurUsb30Cold.h"
@@ -1836,7 +1837,7 @@ struct AppleState {
   uint32_t usbcmd, usbsts, portsc[4], pmsc[2], hlpmc[2], power, devices, vidPid, mfindex, iman;
   uint64_t dcbaap, erstba, erdp;
 };
-AppleState appleState(const Xhci &x)
+AppleState appleState(const Xhci &x, bool scanDevices = true)
 {
   AppleState s = {};
   const XhciAt at = xhciAt(x);
@@ -1853,7 +1854,10 @@ AppleState appleState(const Xhci &x)
   s.mfindex = load(at.rt + kRtMfindex);
   s.iman = load(at.rt + kRtIr0 + kIrIman);
   s.power = gAppleXhci ? uint32_t(gAppleXhci->getPowerState()) : ~0u;
-  s.devices = usbDevices(&s.vidPid);
+  const bool anyConnected = ((s.portsc[0] | s.portsc[1]) & kPortCcs) != 0;
+  if (scanDevices || shouldScanUsbDevices(anyConnected, 0u)) {
+    s.devices = usbDevices(&s.vidPid);
+  }
   return s;
 }
 void appleLine(const char *when, const AppleState &s)
@@ -1991,6 +1995,8 @@ int appleUpBounded(uint64_t deadline, const Xhci &x)
   return result == 1 ? 1 : result == 2 ? 0 : -1;
 }
 
+void baldurSetWfiHold(bool want);
+
 struct AppleWatch {
   AppleState last;
   uint64_t start, lastLine;
@@ -1999,6 +2005,11 @@ void appleWatchBegin(const Xhci &x, AppleWatch &w)
 {
   stage(33, "watch of Apple's xHCI (registers from our side, interrupt counts, IOUSBHostDevice services)");
   w.last = appleState(x);
+  if (gArgs.baldur) {
+    // Release startup WFI hold immediately if no root port is connected (avoid 1 s delay).
+    const bool anyConnected = ((w.last.portsc[0] | w.last.portsc[1]) & kPortCcs) != 0;
+    baldurSetWfiHold(anyConnected);
+  }
   appleLine("+0 s", w.last);
   applePmLine("+0 s");
   if (gSelfService) {
@@ -2070,7 +2081,7 @@ bool baldurGadgetLinkActive();
 // One sample: a line when something changed, or every 30 s.
 void appleTick(const Xhci &x, AppleWatch &w)
 {
-  const AppleState s = appleState(x);
+  const AppleState s = appleState(x, shouldScanUsbDevices(false, w.last.devices));
   if (gArgs.baldur) {
     // Auto-route between bottom (gpio30=0) and side (gpio30=1) USB-C ports only when baldur-usb-port=auto
     // and neither host port nor Sm8750Dwc3 gadget link is active.
@@ -2114,11 +2125,13 @@ void appleTick(const Xhci &x, AppleWatch &w)
 }
 // The end of Apple's session: the nub terminated (Apple's family stops its devices and the controller), then halted and reset.
 volatile uint32_t gAppleTerminated;
+sm8750irq::Waiter gAppleTermWake;
 void appleTerminate(void *arg, wait_result_t)
 {
   auto *nub = static_cast<Sm8750UsbHostNub *>(arg);
   const bool ok = nub->terminate(kIOServiceSynchronous);
   __atomic_store_n(&gAppleTerminated, ok ? 1u : 2u, __ATOMIC_RELEASE);
+  gAppleTermWake.kick();
   nub->release();
 }
 // Apple's driver is stopped with its interrupt still delivered (a device's slots and endpoints are torn down with commands whose
@@ -2134,12 +2147,18 @@ bool appleDown(const Xhci &x)
   };
   if (gNub) {
     __atomic_store_n(&gAppleTerminated, 0u, __ATOMIC_RELEASE);
+    const uint32_t termSeen = gAppleTermWake.now();
     thread_t thread = nullptr;
     gNub->retain();
     if (kernel_thread_start(appleTerminate, gNub, &thread) != KERN_SUCCESS) { gNub->release(); return closed(false); }
     thread_deallocate(thread);
     const uint64_t end = nowMs() + 5000;
-    while (!__atomic_load_n(&gAppleTerminated, __ATOMIC_ACQUIRE) && nowMs() < end) IOSleep(10);
+    while (!__atomic_load_n(&gAppleTerminated, __ATOMIC_ACQUIRE)) {
+      const uint64_t cur = nowMs();
+      if (cur >= end) break;
+      const uint32_t rem = uint32_t(end - cur);
+      gAppleTermWake.wait(termSeen, rem > 500u ? 500u : rem);
+    }
     if (__atomic_load_n(&gAppleTerminated, __ATOMIC_ACQUIRE) != 1) {
       note("usb-a2b Apple termination unconfirmed; controller/DMA held for boot guard");
       return closed(false);
@@ -2327,7 +2346,18 @@ void baldurAppleLoop(Xhci &x, SwitchResult &sw)
       continue;
     }
     // HostPmStep::poll
-    gBaldurPmWake.wait(seen, gArgs.period);
+    uint32_t pollMs = gArgs.period;
+    if (watchReady) {
+      const HostPollPolicyInput pIn = {
+        gArgs.period,
+        ((w.last.portsc[0] | w.last.portsc[1]) & kPortCcs) != 0,
+        w.last.devices,
+        gArgs.usbPort < 0,
+        nowMs() - w.start,
+      };
+      pollMs = computeHostPollPeriodMs(pIn);
+    }
+    gBaldurPmWake.wait(seen, pollMs);
     if (baldurSleepWanted()) continue;
     if (watchReady) {
       appleTick(x, w);
