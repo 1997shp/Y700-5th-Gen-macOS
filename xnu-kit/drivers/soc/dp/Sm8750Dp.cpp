@@ -12,7 +12,9 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <libkern/c++/OSBoolean.h>
@@ -26,6 +28,7 @@
 #include <string.h>
 #include "../display/NativeGopDisplay/BeamPacer.h"   // the scan position NativeGopDisplay asks for
 #include "BaldurDpEngine.h"
+#include "BaldurDpSleep.h"
 
 namespace {
 
@@ -340,6 +343,9 @@ class Sm8750Dp : public IOService {
   IOLock *queueLock = nullptr;
   IOLock *workLock = nullptr;
   thread_call_t workCall = nullptr;
+  IONotifier *sleepNotifier = nullptr;
+  sm8750dp::baldur::BaldurDpSleep sleepPm{};
+  bool lastLinkActive = false;
   PortQueue portQueue{};
   uint32_t totalEvents = 0, droppedEvents = 0;
   bool initialSurveyPending = false;
@@ -347,6 +353,34 @@ class Sm8750Dp : public IOService {
   // External display consumer subscription (protected by queueLock, ALWAYS delivered outside workLock & queueLock).
   DisplaySubscription subscription{};
   bool displayCatchupPending = false;
+
+  static IOReturn sleepWakeEntry(void *target, void *, UInt32 messageType, IOService *,
+                                 void *messageArgument, vm_size_t)
+  {
+    auto *self = static_cast<Sm8750Dp *>(target);
+    if (!self || !self->baldurMode || !self->queueLock) return kIOReturnSuccess;
+    auto *pmNote = static_cast<IOPowerStateChangeNotification *>(messageArgument);
+    sm8750dp::baldur::DpPmCallbackAction act{};
+    switch (messageType) {
+      case kIOMessageSystemWillSleep:
+        IOLockLock(self->queueLock);
+        act = self->sleepPm.onWillSleep(pmNote ? pmNote->powerRef : nullptr, self->lastLinkActive);
+        IOLockUnlock(self->queueLock);
+        if (act.needAck && pmNote) pmNote->returnValue = sm8750dp::baldur::BaldurDpSleep::kSleepAckUs;
+        break;
+      case kIOMessageSystemWillNotSleep:
+      case kIOMessageSystemHasPoweredOn:
+        IOLockLock(self->queueLock);
+        act = self->sleepPm.onWake();
+        IOLockUnlock(self->queueLock);
+        break;
+      default:
+        return kIOReturnSuccess;
+    }
+    if (act.staleRef) acknowledgeSleepWakeNotification(act.staleRef);
+    if (act.kickWorker && self->workCall) thread_call_enter(self->workCall);
+    return kIOReturnSuccess;
+  }
 
   // Non-blocking callback invoked by BaldurPower (Sm8750AdspContract.h rule 2: never sleep/MMIO here).
   static void event(void *ctx, const Sm8750PortEvent *raw)
@@ -373,9 +407,13 @@ class Sm8750Dp : public IOService {
     const PortEvent ev = sm8750dp::decodePortEvent(raw->data, raw->length);
     if (!ev.valid) return;
     IOLockLock(self->queueLock);
-    const bool pushed = self->portQueue.push(ev);
-    self->totalEvents = self->portQueue.received;
-    self->droppedEvents = self->portQueue.dropped;
+    const bool dispatchNow = self->sleepPm.notePortEvent(ev);
+    bool pushed = false;
+    if (dispatchNow) {
+      pushed = self->portQueue.push(ev);
+      self->totalEvents = self->portQueue.received;
+      self->droppedEvents = self->portQueue.dropped;
+    }
     IOLockUnlock(self->queueLock);
 
     if (pushed && self->workCall) thread_call_enter(self->workCall);
@@ -406,14 +444,23 @@ class Sm8750Dp : public IOService {
     if (!engineAttached || !workLock || !queueLock) return;
 
     for (;;) {
+      bool doSleepTeardown = false;
+      bool doResume = false;
       bool doSurvey = false;
       bool doCatchup = false;
       PortEvent ev{};
+      PortEvent resumeEv{};
       bool reprobe = false;
       bool hasItem = false;
 
       IOLockLock(queueLock);
-      if (initialSurveyPending) {
+      if (sleepPm.takeTeardown()) {
+        doSleepTeardown = true;
+      } else if (sleepPm.sleeping) {
+        // Parked asleep: defer normal port events until kIOMessageSystemHasPoweredOn.
+      } else if (sleepPm.takeResume(resumeEv)) {
+        doResume = true;
+      } else if (initialSurveyPending) {
         doSurvey = true;
         initialSurveyPending = false;
       } else if (portQueue.pending()) {
@@ -424,7 +471,35 @@ class Sm8750Dp : public IOService {
       }
       IOLockUnlock(queueLock);
 
-      if (!doSurvey && !hasItem && !doCatchup) break;
+      if (!doSleepTeardown && !doResume && !doSurvey && !hasItem && !doCatchup) break;
+
+      if (doSleepTeardown) {
+        IOLockLock(workLock);
+        IOLog("Sm8750Dp(baldur): system will sleep -> tearing down active DP link\n");
+        engine.forceDisconnect();
+        IOLockLock(queueLock);
+        lastLinkActive = false;
+        void *ackRef = sleepPm.finishTeardown();
+        IOLockUnlock(queueLock);
+        publishState();
+        IOLockUnlock(workLock);
+        notifyDisplayIfChanged(false);
+        if (ackRef) acknowledgeSleepWakeNotification(ackRef);
+        continue;
+      }
+
+      if (doResume) {
+        IOLockLock(queueLock);
+        const bool pushed = portQueue.push(resumeEv);
+        if (pushed) {
+          totalEvents = portQueue.received;
+          droppedEvents = portQueue.dropped;
+        }
+        IOLockUnlock(queueLock);
+        IOLog("Sm8750Dp(baldur): system woke -> scheduling DP link retrain (port=%u pin=%u orient=%u)\n",
+              resumeEv.port, resumeEv.pin, resumeEv.orientation);
+        continue;
+      }
 
       if (doSurvey) {
         IOLockLock(workLock);
@@ -467,6 +542,7 @@ class Sm8750Dp : public IOService {
         const EngineStatus st = engine.handlePortEvent(ev);
         IOLockLock(queueLock);
         portQueue.processed();
+        lastLinkActive = (st != EngineStatus::Idle && st != EngineStatus::Surveyed);
         IOLockUnlock(queueLock);
         const auto &caps = engine.receiverCaps();
         const auto &la = engine.lastActiveStream();
@@ -602,6 +678,15 @@ class Sm8750Dp : public IOService {
     setProperty("BaldurDpDualLm", engine.dualLmActive() ? kOSBooleanTrue : kOSBooleanFalse);
     setProperty("BaldurDpWideBus", engine.wideBusActive() ? kOSBooleanTrue : kOSBooleanFalse);
     setProperty("BaldurDpTpgActive", engine.tpgActive() ? kOSBooleanTrue : kOSBooleanFalse);
+    {
+      char pmBuf[128];
+      IOLockLock(queueLock);
+      snprintf(pmBuf, sizeof(pmBuf), "sleeping=%u sleeps=%u wakes=%u teardowns=%u resumes=%u",
+               sleepPm.sleeping ? 1u : 0u, sleepPm.sleeps, sleepPm.wakes,
+               sleepPm.teardowns, sleepPm.resumes);
+      IOLockUnlock(queueLock);
+      setStrProperty("BaldurDpPm", pmBuf);
+    }
 
     char buf[768];
     const auto &caps = engine.receiverCaps();
@@ -780,6 +865,9 @@ class Sm8750Dp : public IOService {
     } else {
       retain(); // PortEvents has no unregister API; callback owner is resident.
     }
+
+    sleepNotifier = registerSleepWakeInterest(&Sm8750Dp::sleepWakeEntry, this);
+    IOLog("Sm8750Dp(baldur): S2idle sleep/wake handler %s\n", sleepNotifier ? "armed" : "unavailable");
 
     publishState();
     registerService();
@@ -974,6 +1062,10 @@ class Sm8750Dp : public IOService {
  private:
   void cleanupResources()
   {
+    if (sleepNotifier) {
+      sleepNotifier->remove();
+      sleepNotifier = nullptr;
+    }
     if (workCall) {
       thread_call_cancel(workCall);
       thread_call_free(workCall);
