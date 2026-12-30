@@ -133,7 +133,7 @@ class DpHotplug {
   {
     const bool wasTrained = hasTrainedLink();
     link_ = {};
-    modes_ = {};
+    modes_ = DpExternalModes{};
     caps_ = {};
     status_ = DpHotplugStatus::Disconnected;
     pinLanes_ = 0;

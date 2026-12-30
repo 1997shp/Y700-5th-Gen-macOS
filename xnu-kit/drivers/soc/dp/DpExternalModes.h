@@ -138,7 +138,7 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
 
 inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat preferred)
 {
-  if (!dpFormatMask(preferred)) return {};
+  if (!dpFormatMask(preferred)) return DpExternalModes{};
   return buildDpExternalModes(edid, link, DpStreamPolicy{.allowRgb10 = preferred == DpPixelFormat::Rgb10});
 }
 

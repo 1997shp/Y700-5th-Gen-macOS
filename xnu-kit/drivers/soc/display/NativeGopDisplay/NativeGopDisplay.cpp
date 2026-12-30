@@ -478,7 +478,7 @@ private:
     uint32_t fExtActiveDpMode = baldurdp::kKeepActiveMode;
     uint8_t fExtActiveFormat = baldurdp::kInvalidFormat;
     gopcompose::ScanoutFormat fScanoutFormat = gopcompose::ScanoutFormat::Rgb8;
-    baldurdp::BaldurDpDisplayInfo fExtIdentity{};
+    baldurdp::BaldurDpDisplayInfo *fExtIdentity = nullptr;
     gopext::ExtModeTable fExtModes{};
     const gopext::ExtModeTable *fExtRefreshCandidate = nullptr;
     uint64_t fCompleteFrameContent = 0;
@@ -1548,6 +1548,10 @@ void NativeGopDisplay::stop(IOService *provider)
         surface = nullptr;
     }
     OSSafeReleaseNULL(fScanoutMap);
+    if (fExtIdentity) {
+        IOFree(fExtIdentity, sizeof(baldurdp::BaldurDpDisplayInfo));
+        fExtIdentity = nullptr;
+    }
     if (fExtScanoutBuf && fExtAllocationReleasable) {
         fExtScanoutBuf->complete();
         OSSafeReleaseNULL(fExtScanoutBuf);
@@ -5008,7 +5012,8 @@ void NativeGopDisplay::applyExtDisconnect_gated()
     fExtActiveDpMode = baldurdp::kKeepActiveMode;
     fExtActiveFormat = baldurdp::kInvalidFormat;
     fExtGeneration = 0;
-    fExtIdentity = {};
+    if (fExtIdentity)
+        *fExtIdentity = {};
     fExtModes = gopext::fallbackExtModes(fExtMaxBytes);
     const auto &placeholder = fExtModes.modes[0];
     fActiveTimingID = placeholder.timingId;
@@ -5146,7 +5151,10 @@ IOReturn NativeGopDisplay::switchExternalMode(const gopext::ExtModeTable &table,
     }
 
     fExtModes = table;
-    fExtIdentity = info;
+    if (!fExtIdentity)
+        fExtIdentity = static_cast<baldurdp::BaldurDpDisplayInfo *>(IOMallocZero(sizeof(baldurdp::BaldurDpDisplayInfo)));
+    if (fExtIdentity)
+        *fExtIdentity = info;
     fExtGeneration = info.generation;
     fExtActiveDpMode = mode.dpModeIndex;
     fExtActiveFormat = format;
@@ -5262,7 +5270,9 @@ IOReturn NativeGopDisplay::externalModeAction(OSObject *owner, void *colorId, vo
     if (id == self->fActiveTimingID && format == self->fExtActiveFormat)
         return kIOReturnSuccess;
     // The mode lives in the current table, which is replaced only after this transaction commits.
-    return self->switchExternalMode(self->fExtModes, *mode, self->fExtIdentity, format);
+    if (!self->fExtIdentity)
+        return kIOReturnNoMemory;
+    return self->switchExternalMode(self->fExtModes, *mode, *self->fExtIdentity, format);
 }
 
 // IOMobileFramebufferLegacy::get_timing_attributes_gated (27.3 slot 423): the family's own fills 1/60 s whatever the mode; this one
