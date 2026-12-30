@@ -50,3 +50,10 @@ airdrop=/Library/Preferences/com.apple.Sharing
 /usr/bin/defaults read "$airdrop" PINPairingAirDrop >/dev/null 2>&1 ||
     { /usr/bin/defaults write "$airdrop" PINPairingAirDrop -bool false &&
         printf 'project-links: %s PINPairingAirDrop=false\n' "$airdrop"; }
+# AirPlay receiver: advertise 4:2:0 only (Iris VPU rejects HEVC 4:4:4 with -12910).
+# Do NOT set AVConfBasedMirroringReceiverAllowAllDevices=false here: macOS 27.0.1
+# senders hide receivers whose /info lacks hasUDPMirroringSupport.
+airplay=/Library/Preferences/com.apple.airplay
+/usr/bin/defaults read "$airplay" receiverSupports444 >/dev/null 2>&1 ||
+    { /usr/bin/defaults write "$airplay" receiverSupports444 -bool false &&
+        printf 'project-links: %s receiverSupports444=false\n' "$airplay"; }
