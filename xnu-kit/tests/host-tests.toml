@@ -760,6 +760,11 @@ paths = ["drivers/soc/ufs/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/root_publication.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "ufs-root-power-ahit"
+paths = ["drivers/soc/ufs/UfsAhit.h", "drivers/soc/ufs/RootPower.h", "drivers/soc/ufs/tests/root_power_ahit.cpp"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/root_power_ahit.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "ufs-sleep-clocks"
 paths = ["drivers/soc/ufs/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/ufs drivers/soc/ufs/tests/sleep_clocks.cpp -o $OUT/t && $OUT/t"

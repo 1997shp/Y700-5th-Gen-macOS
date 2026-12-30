@@ -85,8 +85,11 @@ def main() -> None:
                     help="Target TB-323FU RAM variant in GiB (16 = 12.75 GiB window, 12 = 8.75 GiB window)")
     ap.add_argument("--unique-chip-id", default="0000000042414C44")
     ap.add_argument("--reset-after", type=int, default=0, help="Auto-reset seconds (0 = continuous)")
-    ap.add_argument("--with", dest="with_drivers", action="append", default=[], choices=("torch", "camera"),
-                    help="Turn on this driver, off by default (repeatable)")
+    ap.add_argument("--with", dest="with_drivers", action="append", default=[],
+                    choices=("torch", "camera", "wifi-link", "ufs-suspend", "buttons-sleep", "wifi-sleepoff"),
+                    help="Turn on this opt-in driver or power feature, off by default (repeatable)")
+    ap.add_argument("--ufs-ahit", type=int, default=0,
+                    help="Opt-in UFS auto-hibernate idle timer in ms (native-ufs-ahit=MS, 1..100000; 0 = off)")
     ap.add_argument("--without", action="append", default=[], choices=("sdhc", "gpu-ifpc"),
                     help="Leave out this boot argument, so it stays off (repeatable)")
     ap.add_argument("--trustcache", type=Path, default=None, help="Override trustcache path")
@@ -94,6 +97,9 @@ def main() -> None:
     ap.add_argument("--usb-mode", choices=("dual-role", "host", "device"), default="dual-role",
                     help="USB controller policy: dual-role (DWC3 CDC-NCM + AppleUSBXHCI handoff), host (standalone), or device (CDC-NCM only)")
     args = ap.parse_args()
+
+    if args.ufs_ahit != 0 and not (1 <= args.ufs_ahit <= 100000):
+        raise SystemExit("--ufs-ahit must be 0 (off) or in 1..100000 ms")
 
     if args.output is None:
         default_name = "baldur-macos-esp.img" if args.ram_gb == 16 else f"baldur-macos-esp-{args.ram_gb}gb.img"
@@ -177,6 +183,10 @@ def main() -> None:
         ),
     }[args.usb_mode]
 
+    with_set = set(args.with_drivers)
+    buttons_sleep_val = 1 if "buttons-sleep" in with_set else 0
+    wifi_sleepoff_val = 1 if "wifi-sleepoff" in with_set else 0
+
     adt = board.setdefault("adt", {})
     adt.setdefault("root", {}).setdefault("string", {}).update({
         "model": "Mac17,11",
@@ -206,14 +216,19 @@ def main() -> None:
                 " sm8750-wifi-phy=3 sm8750-wifi-sheng=0x7b"
                 " baldur-bt=1 sm8750-bt=1"
                 " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1"
-                " baldur-cpuidle=1 baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep=0 sm8750-wifi-sleepoff=0"
+                f" baldur-cpuidle=1 baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep={buttons_sleep_val} sm8750-wifi-sleepoff={wifi_sleepoff_val}"
                 " baldur-port-events=1 baldur-dp=4 native-gop-display-ext=1"
                 f" native-gop-display-ext-fb={EXT_DP_SCANOUT_BASE:#x}"
                 f" native-gop-display-ext-size={EXT_DP_SCANOUT_SIZE:#x}"
                 " baldur-video=6 baldur-video-vt=1 baldur-audio=3"
                 " agx-glbundle=2 agx-nmone=0 agx-nmfb=0 agx-nmv2=/"
-                + "".join(f" {arg}" for name, arg in (("torch", "baldur-torch=2"), ("camera", "baldur-camera=1"))
-                          if name in args.with_drivers)
+                + "".join(f" {arg}" for name, arg in (
+                    ("torch", "baldur-torch=2"),
+                    ("camera", "baldur-camera=1"),
+                    ("wifi-link", "sm8750-wifi-link=2"),
+                    ("ufs-suspend", "native-ufs-suspend=1"),
+                ) if name in with_set)
+                + (f" native-ufs-ahit={args.ufs_ahit}" if args.ufs_ahit > 0 else "")
                 + ("" if "sdhc" in args.without else " baldur-sdhc=1") +
                 # The station dozes between beacons once idle (machdep.sm8750_wifi_ps switches it live).
                 " sm8750-wifi-ps=1"

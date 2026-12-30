@@ -59,27 +59,8 @@ static constexpr uint32_t kDrainMs = 1000;           // commands admitted before
 static constexpr uint32_t kTxLane0Fsm = 0x00410000U, kTxHibern8 = 1;
 
 // ---- Auto-hibernate timer -----------------------------------------------------------------------------------------
-// AHIT for MS milliseconds without a command: the finest scale that holds it (1 ms steps up to 1023 ms, 10 ms up to 10230, 100 ms
-// up to 102300), rounded up so the link never sleeps earlier than asked. 0 (refused) outside [kAhitMinMs, kAhitMaxMs].
-static constexpr uint32_t kAhitMinMs = 10, kAhitMaxMs = 100000;
-static constexpr uint32_t ufsAhitEncode (uint32_t ms)
-{
-  return ms < kAhitMinMs || ms > kAhitMaxMs ? 0U :
-         ms <= 1023 ? (3U << 10) | ms :
-         ms <= 10230 ? (4U << 10) | ((ms + 9) / 10) :
-         (5U << 10) | ((ms + 99) / 100);
-}
-// The idle time an AHIT value stands for, in microseconds (0 for 0 or a reserved scale).
-static constexpr uint64_t ufsAhitMicros (uint32_t ahit)
-{
-  return ((ahit >> 10) & 7) > 5 ? 0 :
-         uint64_t (ahit & 0x3ff) * (((ahit >> 10) & 7) == 0 ? 1 : ((ahit >> 10) & 7) == 1 ? 10 : ((ahit >> 10) & 7) == 2 ? 100 :
-                                    ((ahit >> 10) & 7) == 3 ? 1000 : ((ahit >> 10) & 7) == 4 ? 10000 : 100000);
-}
-static_assert (ufsAhitEncode (9) == 0 && ufsAhitEncode (10) == 0xc0a && ufsAhitEncode (1023) == 0xfff, "1 ms scale");
-static_assert (ufsAhitEncode (1024) == 0x1067 && ufsAhitEncode (10230) == 0x13ff, "10 ms scale, rounded up");
-static_assert (ufsAhitEncode (10231) == 0x1467 && ufsAhitEncode (100000) == 0x17e8 && ufsAhitEncode (100001) == 0, "100 ms scale");
-static_assert (ufsAhitMicros (ufsAhitEncode (150)) == 150000 && ufsAhitMicros (ufsAhitEncode (1500)) == 1500000, "round trip");
+// AHIT for MS milliseconds without a command (UfsAhit.h): 1..1023 ms at 1 ms scale, up to 100000 ms.
+#include "UfsAhit.h"
 
 // At the end of the bring-up: the runtime timer (native-ufs-ahit=MS, 0 none). The controller must have auto-hibernate and take the
 // value back; anything else leaves AHIT 0 and says why.
