@@ -58,3 +58,10 @@ music=/Library/Preferences/com.apple.Music
 /usr/bin/defaults read "$music" noHLS >/dev/null 2>&1 ||
     { /usr/bin/defaults write "$music" noHLS -bool true &&
         printf 'project-links: %s noHLS=true\n' "$music"; }
+# AirPlay receiver: advertise 4:2:0 only (Iris VPU rejects HEVC 4:4:4 with -12910).
+# Do NOT set AVConfBasedMirroringReceiverAllowAllDevices=false here: macOS 27.0.1
+# senders hide receivers whose /info lacks hasUDPMirroringSupport.
+airplay=/Library/Preferences/com.apple.airplay
+/usr/bin/defaults read "$airplay" receiverSupports444 >/dev/null 2>&1 ||
+    { /usr/bin/defaults write "$airplay" receiverSupports444 -bool false &&
+        printf 'project-links: %s receiverSupports444=false\n' "$airplay"; }
