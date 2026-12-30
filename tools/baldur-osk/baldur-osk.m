@@ -1570,7 +1570,7 @@ static BOOL baldurApplyBypassChargeLimit(int pct) {
     if (_lockScreen.locked) return;
     _rotLocked = [self readRotationLockedPref];
     _lastRotDeg = baldurCurrentDisplayRotationDeg();
-    [_controlCenter toggleFromStatusButton:_statusItem.button withState:[self snapshotControlCenterState]];
+    [_controlCenter toggleFromStatusItem:_statusItem withState:[self snapshotControlCenterState]];
 }
 
 // -----------------------------------------------------------------------------
@@ -1956,6 +1956,7 @@ static BOOL baldurApplyBypassChargeLimit(int pct) {
         BaldurOskApp *s = weakSelf;
         if (!s) return;
         s->_applyingDisplayMode = NO;
+        [s->_controlCenter reposition];
         [s refreshControlCenter];
         if (ok) {
             [s showRotationHud:[NSString stringWithFormat:@"刷新率已切换至 %d Hz", hz]
@@ -2494,6 +2495,7 @@ static BOOL baldurRestartMenuEnabled(void) {
 
     [self raisePanelsAboveLockScreen];
     if (_trackpadOverlay.visible) [_trackpadOverlay reposition];
+    [_controlCenter reposition];
 }
 
 - (void)toggleDockMode:(id)sender {

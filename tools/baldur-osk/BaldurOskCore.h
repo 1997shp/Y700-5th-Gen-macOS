@@ -571,8 +571,25 @@ static inline int baldur_select_display_mode(const BaldurDisplayModeDesc *modes,
 }
 
 // -----------------------------------------------------------------------------
-// 8. Control Center Scroll & Touch-Pan Helpers
+// 8. Control Center Layout, Scroll & Touch-Pan Helpers
 // -----------------------------------------------------------------------------
+typedef struct {
+    double x, y, width, height;
+} BaldurCCFrame;
+
+// AppKit screen coordinates in points. Keep the top edge fixed as the viewport shrinks.
+static inline BaldurCCFrame baldur_cc_panel_frame(BaldurCCFrame visible, double buttonMidX,
+                                                  double preferredW, double contentH) {
+    double w = fmin(preferredW, visible.width);
+    double marginX = fmin(8.0, (visible.width - w) * 0.5);
+    double marginY = visible.height > 12.0 ? 6.0 : 0.0;
+    double h = fmin(contentH, visible.height - 2.0 * marginY);
+    double x = round(buttonMidX - w * 0.5);
+    x = fmax(visible.x + marginX, fmin(x, visible.x + visible.width - marginX - w));
+    double y = visible.y + visible.height - marginY - h;
+    return (BaldurCCFrame){ x, y, w, h };
+}
+
 typedef enum {
     kBaldurPanUndecided = 0,
     kBaldurPanScroll    = 1,

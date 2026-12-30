@@ -186,6 +186,29 @@ static void testDisplayModeSelectionPreservesRefreshRate(void) {
     assert(baldur_select_display_mode(modes, 6, true, 250, 165.0) == 5);
 }
 
+static void testControlCenterPanelFrame(void) {
+    const BaldurCCFrame portrait = { 0, 40, 952, 1450 };
+    BaldurCCFrame p = baldur_cc_panel_frame(portrait, 920, 344, 686);
+    assert(p.x == 600 && p.y == 798 && p.width == 344 && p.height == 686);
+
+    // A short landscape viewport, first with the old anchor, then after the menu bar moves.
+    const BaldurCCFrame landscape = { 0, 40, 1216, 660 };
+    BaldurCCFrame l = baldur_cc_panel_frame(landscape, 920, 344, 686);
+    assert(l.x == 748 && l.y == 46 && l.height == 648);
+    l = baldur_cc_panel_frame(landscape, 1190, 344, 686);
+    assert(l.x == 864 && l.y + l.height == 694);
+    double scroll = baldur_cc_clamp_scroll(100, 686, l.height);
+    assert(scroll == 38 && baldur_cc_clamp_scroll(scroll, 686, p.height) == 0);
+
+    // Scaling down can leave a stale button position outside the new screen.
+    BaldurCCFrame scaled = baldur_cc_panel_frame(portrait, 1190, 344, 686);
+    assert(scaled.x == p.x && scaled.y == p.y);
+    BaldurCCFrame left = baldur_cc_panel_frame((BaldurCCFrame){ -1280, -80, 1280, 800 }, -1270, 344, 686);
+    assert(left.x == -1272 && left.y == 28);
+    BaldurCCFrame small = baldur_cc_panel_frame((BaldurCCFrame){ 20, 30, 320, 220 }, 300, 344, 686);
+    assert(small.x == 20 && small.width == 320 && small.y == 36 && small.height == 208);
+}
+
 static void testControlCenterScrollAndPan(void) {
     // 1. Clamping when content fits viewport -> always 0
     assert(baldur_cc_clamp_scroll(50.0, 624.0, 700.0) == 0.0);
@@ -243,6 +266,7 @@ int main(void) {
     testPatternMidpointsAndPin();
     testCryptoAndLockout();
     testDisplayModeSelectionPreservesRefreshRate();
+    testControlCenterPanelFrame();
     testControlCenterScrollAndPan();
     printf("baldur_osk_core_test: all checks passed\n");
     return 0;
