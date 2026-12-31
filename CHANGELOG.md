@@ -1,5 +1,23 @@
 # 更新日志 (Changelog)
 
+## [v0.3.2] - 2027-01-01
+
+> `v0.3.2` 修复 **触控解锁（PIN / 手势）电源键息屏唤醒双重锁屏** 问题，并新增 **SHNGDATA v2 零拷贝尾部扩容与 APFS 在线自动扩容**（支持大分区 `macos` 卷开箱自动用满容量）。全量 49 项 ASan/UBSan 宿主机单元测试与仓库静态检查已通过；日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### 触控解锁与锁屏修复
+- **修复启用 PIN / 手势触控解锁后电源键息屏唤醒出现双重锁屏（`BaldurOskCore.h`、`BaldurLockScreen.h`、`baldur-osk.m`、`tools/build-baldur-project.py`）**：
+  - **自动联动关闭/恢复原生息屏锁屏**：当启用触控解锁且开启「亮屏 / 唤醒时自动锁屏」时，`baldur-osk` 检测 `sysadminctl -screenLock status` 并通过 `com.baldur.power-helper`（`baldur-osk --root-screenlock off`）经 PTY 喂给 `sysadminctl -screenLock off -password -`（不经 `argv` 暴露明文密码，校验 `/private/etc/kcpassword` 或默认凭据后立即清零缓冲区），彻底避免 `pmset displaysleepnow` / S2idle 触发 macOS 原生锁屏；关闭触控解锁时自动按原宽限期恢复（`screenlock-restore:<delay>`），并尊重用户原本手动设定的「从不」配置。
+  - **全路径单重锁屏仲裁与同步销毁**：为 `BaldurLockScreenController` 新增无动画同步销毁接口 `-dismissImmediately`；在原生锁屏接管（`com.apple.screenIsLocked`）或解锁（`com.apple.screenIsUnlocked`）时立即消解底层触控锁屏，并在 `screenTurnedOff` / `onSleepEvent` / `onWakeEvent` 引入单重锁屏仲裁，确保手动触发原生锁屏（`Ctrl+Cmd+Q`）或自定义密码未关闭原生锁屏场景下同样不出现二次锁屏。
+  - **自定义密码一键关闭入口**：若用户已修改系统密码且关闭自动登录，触控解锁设置面板会显示提示与「关闭系统锁屏」按钮，支持一次性验证系统密码直接关闭或跳转「系统设置 → 锁定屏幕」。
+  - 重编签名 `baldur-osk`（更新 `baldur.trustcache`）并新增 `baldur_osk_core_test.c` 解析/解码/仲裁单元测试。
+
+### 存储与自动扩容
+- **SHNGDATA v2 零拷贝尾部扩容与 APFS 在线自动扩容（`PersistOverlay.h`、`InnerGptGrow.h`、`NativeRamBlock.cpp`、`DirectDisk.h`、`DirectConcurrent.h`、`DirectUnmap.h`、`tools/build-baldur-project.py`）**：
+  - 新增 `SHNGDATA v2`（`SHNGEXT2`）分段位图布局，大容量的 `macos` 分区（如 200G / 512G / 700G，最高 1 TiB）可原地零拷贝自动扩容，同时默认 129 GiB 分区保持 v1 兼容；旧版 ESP 将安全拒绝 v2 防止误写。
+  - 新增崩溃安全的 `v1 -> v2` 升级与内层备份 GPT 尾部迁移（保留全部现有分区表与 APFS 边界），并支持跨边界 I/O 与 UNMAP 自动拆分（可通过 `baldur-auto-grow=0` 关闭）。
+  - 在 Project 叠加盘新增 `com.baldur.auto-expand` LaunchDaemon（`/opt/baldur/auto-expand.sh`），开机检测到 `>= 512 MiB` 尾部空闲空间时自动执行 `diskutil apfs resizeContainer` 在线扩容根 APFS 容器，并将诊断信息纳入 `baldur-diag.txt`。
+  - 补充 `persist_tail_grow.cpp` ASan/UBSan 宿主机单元测试并接入 `tools/run-baldur-host-tests.sh`。
+
 ## [v0.3.1] - 2026-12-31
 
 > `v0.3.1` 针对 `v0.3.0` 实机反馈与离线诊断集中修复 **NativeMetal / QQ 渲染与稳定性**、**`BaldurPower` `BaldurPonLog` 读取竞态**、**USB-C UCSI 5 秒轮询 `dmesg` 刷屏** 及 **UFS / DPU 离线诊断可见性**，并包含已合入主线的 **24 GB（`24+1024`）UEFI / ESP / ADT 与 CI 支持**。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
