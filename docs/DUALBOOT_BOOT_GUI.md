@@ -4,7 +4,9 @@
 
 适用设备：**联想拯救者 Y700 五代（`TB323FU` / `baldur`，高通 SM8850）**，已按 `MiaM1ku/Y700-5th-Gen-macOS` 配置好双系统与 `/data/adb/baldur-set-tries1`。
 
-在 Android 启动并检测到 IBootControl 服务后，KernelSU 模块为下一次开机预置一次菜单。要从 macOS 正常重启也能回到菜单，请在安装菜单后按下文启用 `baldur-menu=1`。
+从本版本开始，12 GB 和 16 GB 完整 ESP 默认包含图形菜单、方向及系统记忆标记和 `baldur-menu=1`。按[刷机指南](FLASHING_AND_DUALBOOT.md)预置 B 槽后，重启即可选择系统。
+
+要在每次 Android 启动后自动预置下一次菜单，请按第三节安装 KernelSU 模块。旧版 ESP 也可以通过该安装器添加菜单。
 
 ![BaldurBootGui 界面预览](../assets/screenshots/baldur-boot-gui-preview.png)
 
@@ -67,7 +69,9 @@ chmod +x tools/baldur-boot-gui/deploy_dualboot_gui.sh
 
 安装器先上传并校验模块，再持锁替换 ESP 文件和 KernelSU 模块。若 KernelSU 已禁用模块或标记为待删除，请先在 KernelSU 中处理该状态。替换失败时尝试恢复原文件。两者已同步但预置失败时，保留配套的新文件，尝试回到 A，并保持自动预置停用。请保留安装器输出和下方日志，核对下一次启动槽位，排查后重新执行完整安装。不要直接删除停用文件或强行重启。
 
-### 可选：跨重启记住方向和上次确认的系统
+### 跨重启记住方向和上次确认的系统
+
+完整 ESP 已包含 `baldur_pref.cfg`。旧镜像可在安装时加 `--remember`。
 
 ```bash
 ./tools/baldur-boot-gui/deploy_dualboot_gui.sh install --remember
@@ -79,9 +83,9 @@ chmod +x tools/baldur-boot-gui/deploy_dualboot_gui.sh
 
 此模式使用 **PMK8850 SDAM2 的 `0xb8–0xb9`**。已在一台 16 GB TB323FU 上验证重启后能读回两项偏好，厂商对这两字节的完整保留用途仍待核实。EFI 写入前检查 SPMI v8、EE0 所有权、两个通道的 TYPE/SUBTYPE、容量和当前记录，仅接受空白 `00 00` 或匹配标记与反码的记录。内容发生变化时跳过写入，写后回读。要停用该模式，移除 `baldur_pref.cfg` 即可，芯片中的两字节会保留。
 
-### 可选：macOS 正常重启时再次显示菜单
+### macOS 正常重启时再次显示菜单
 
-使用包含此功能的配套内核和 Project（含 `baldur-osk` 及重启助手），先确认从 Android 重启能看到菜单。默认安装只启用 Android 端的自动预置。
+完整 ESP 已设置 `baldur-menu=1`，可从第 2 步验证。旧镜像需要配套的内核和 Project（含 `baldur-osk` 及重启助手），先确认从 Android 重启能看到菜单。
 
 1. 在 `macos_esp` 的 `EFI/UniXNU/unixnu.toml` 中找到 `id = "macos"` 的 `[[entry]]`。确认 `args` 包含 `data-persist=2`，在原字符串结束引号前追加一个空格和 `baldur-menu=1`，保留其余参数。按本项目打包器的限制，整串参数应短于 250 字节。
 2. 从菜单进入 macOS。在终端运行 `ioreg -r -c NativeRamBlock -l | grep baldur-restart-menu`，显示 `enabled` 表示已注册重启通知。
@@ -89,7 +93,7 @@ chmod +x tools/baldur-boot-gui/deploy_dualboot_gui.sh
 
 正常重启时，驱动等待 Data 同步成功，确认 B 槽仍在使用且 A 槽可回退，然后把 LUN 4 主、备 GPT 中 `boot_b` 的剩余尝试次数恢复为 1，核对写入结果。关机、强制重启、同步失败或写入前槽位检查失败时跳过续期。若在续期写入期间断电，下一次启动取决于固件读到的分区表状态。
 
-要恢复 macOS 默认重启行为，从上述 `args` 中移除 `baldur-menu=1`，下次进入 macOS 生效。卸载菜单前也请移除此参数。下文的 Android 停用文件只控制 KernelSU 模块。
+要让 macOS 正常重启直接回 Android，从上述 `args` 中移除 `baldur-menu=1`，下次进入 macOS 生效。下文的 Android 停用文件只控制 KernelSU 模块。
 
 ### 2. 查看 KernelSU 模块自动预置日志（可选）
 ```bash
@@ -106,11 +110,13 @@ adb shell "su -c 'touch /data/adb/dualboot_bootmenu_disable'"
 ```
 恢复启用只需删除该文件：`rm -f /data/adb/dualboot_bootmenu_disable`。
 
-### 4. 一键彻底卸载
+### 4. 卸载安装器部署的菜单和模块
 ```bash
 ./tools/baldur-boot-gui/deploy_dualboot_gui.sh uninstall
 ```
-卸载时使用首次安装保存的 `.pre_gui.bak` 恢复配置及已有菜单文件，移除本次新增的菜单文件和记忆标记，卸载 ESP 并再次确认下次启动为 A 后才删除 KernelSU 模块。通过 OTG 入口安装的菜单请用同一入口卸载。
+卸载时使用首次安装保存的 `.pre_gui.bak` 恢复配置及已有菜单文件，移除本次新增的菜单文件和记忆标记，卸载 ESP 并再次确认下次启动为 A 后才删除 KernelSU 模块。
+
+若安装前 ESP 已内置菜单，卸载模块会恢复镜像自带的菜单和配置。如需恢复原版 UniXNU，用 `--without boot-gui` [重新打包](BUILD_FROM_SOURCE.md)并更新 ESP。通过 OTG 入口安装的菜单请用同一入口卸载。
 
 ---
 

@@ -155,7 +155,7 @@ adb shell "su -c 'for p in macos_esp macos_nvram macos; do echo -n \"$p: \"; blo
    - 若装有旧版 KernelSU 菜单，先停用或更新。脚本先检查 ESP 容量、gzip 完整性和 1 GiB 镜像长度。覆盖 ESP 前必须确认下次启动为 A，若已预置 B 则先恢复并验证 A。完成写入、同步、逐字节回读和固件复查后才请求切 B。遇到 `Cannot acquire` 时停止并报告，禁止删除更新锁或并发重试。
    - 核对 `AFTER : boot_a ... succ=1`、`boot_b ... act=1 tries=1 succ=0`、`DRY RUN OK`、`SET_TRIES1_OK!` 和最终的 `ARMED_OK`。
    - 任何报错、断连或缺少成功标记时都**禁止重启**。切槽后出错会尝试切回 A。保留完整日志并报告回退结果，只有 `ROLLBACK_CONFIRMED` 表示下一次启动已确认为 A。`ROLLBACK_FAILED`、`ROLLBACK_UNVERIFIED` 或中断后没有结果时，留在 Android 排查。用 `adb shell "su -c 'sh /data/local/tmp/baldur-arm-once.sh --next-slot'"` 只读查询，成功返回 `0` 才表示下一次启动为 A。不要自行删除 `baldur-esp-incomplete` 标记。
-3. **步骤 4.3：重启**。仅在步骤 4.2 退出码为 0 且上述成功标记齐全时单独执行。
+3. **步骤 4.3：重启**。仅在步骤 4.2 退出码为 0 且上述成功标记齐全时单独执行。若镜像带图形菜单，重启前提醒我在 8 秒内按音量键选中 macOS，短按电源键确认。首次默认选中 Android。
    ```bat
    adb reboot
    ```
@@ -163,7 +163,7 @@ adb shell "su -c 'for p in macos_esp macos_nvram macos; do echo -n \"$p: \"; blo
 #### 阶段 5：首次开机验收、回退 Android 与日志提取指引
 
 重启完成后，向我说明：
-1. 平板会从槽位 B 启动 SM8850 UEFI → UniXNU → macOS 27.3，首次开机自动跳过向导并登录默认账户（用户名：`baldur`，密码：`baldur`）。
+1. 在 B 槽图形菜单选择 macOS 后进入 macOS 27.3，首次开机自动跳过向导并登录默认账户（用户名：`baldur`，密码：`baldur`）。
 2. 任何时候点击顶部菜单栏 `baldur-osk` 图标中的 **「重启到安卓」**，或长按电源键强制重启，设备都会因 `tries=1` 耗尽而**自动回退至槽位 A（Android）**。
 3. 若出现无法进桌面、外设异常或需要排查问题，让我强重启回到 Android 后，由你执行以下命令提取诊断日志并解码分析：
    ```bat

@@ -4,6 +4,7 @@
 
 Stages:
   - EFI/UniXNU/unixnu.toml
+  - EFI/UniXNU/Drivers/ (buttons and bilingual picker with RGB assets for full images)
   - EFI/UniXNU/Payloads/kernel.macho             (prelinked macOS 27.3 mac17j kernelcollection.bin)
   - EFI/UniXNU/Payloads/kernel.macho.adt         (SM8850 baldur ADT with UFS 4.1, GOP, APFS UUIDs, TrustCache, asmb)
   - EFI/UniXNU/Payloads/kernel.macho.trustcache  (Apple Static + Cryptex TrustCache)
@@ -90,8 +91,9 @@ def main() -> None:
                     help="Turn on this opt-in driver or power feature, off by default (repeatable)")
     ap.add_argument("--ufs-ahit", type=int, default=0,
                     help="Opt-in UFS auto-hibernate idle timer in ms (native-ufs-ahit=MS, 1..100000; 0 = off)")
-    ap.add_argument("--without", action="append", default=[], choices=("sdhc", "gpu-ifpc"),
-                    help="Leave out this boot argument, so it stays off (repeatable)")
+    ap.add_argument("--without", action="append", default=[], choices=("sdhc", "gpu-ifpc", "boot-gui", "menu-memory"),
+                    help="Disable a default feature (repeatable). boot-gui restores UniXNU. "
+                         "menu-memory omits the TB323FU SDAM2 preference marker.")
     ap.add_argument("--trustcache", type=Path, default=None, help="Override trustcache path")
     ap.add_argument("--project-image", type=Path, default=None, help="Packed APFS project image appended to scratch-disk.img")
     ap.add_argument("--usb-mode", choices=("dual-role", "host", "device"), default="dual-role",
@@ -117,6 +119,20 @@ def main() -> None:
     for p in (args.kernel, disk_json, trustcache, scratch):
         if not p.is_file():
             raise SystemExit(f"Missing required input: {p}")
+
+    buttons_efi = ROOT / "build/uefi/BaldurButtonsDxe.efi"
+    gui_dir = ROOT / "tools/baldur-boot-gui"
+    picker_efi = gui_dir / "BaldurBootGui.efi"
+    picker_assets = gui_dir / "src/menu_assets.rgb"
+    # Keep minimal, kernel-only images on the original UniXNU path.
+    use_gui = project_image is not None and "boot-gui" not in args.without
+    if use_gui:
+        for driver in (buttons_efi, picker_efi):
+            if not driver.is_file() or driver.stat().st_size == 0:
+                raise SystemExit(f"Missing or empty boot driver: {driver} (use --without boot-gui for UniXNU)")
+        # Match deploy_picker.sh's RGB888 layout check before building either RAM variant.
+        if not picker_assets.is_file() or picker_assets.stat().st_size != 24_206_562:
+            raise SystemExit(f"Missing or invalid menu assets: {picker_assets}")
 
     meta = json.loads(disk_json.read_text(encoding="utf-8"))
     vols = {v["name"]: v for v in meta["main"]["volumes"]}
@@ -353,16 +369,26 @@ def main() -> None:
         darwin_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(sensors_pack, darwin_dir / "baldur-sensors.pack")
 
-    buttons_efi = ROOT / "build/uefi/BaldurButtonsDxe.efi"
+    drv_dir = stage_dir / "EFI/UniXNU/Drivers"
     driver_toml = ""
     if buttons_efi.is_file():
-        drv_dir = stage_dir / "EFI/UniXNU/Drivers"
         drv_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(buttons_efi, drv_dir / "BaldurButtonsDxe.efi")
         driver_toml = (
             '[[driver]]\n'
             'path = "Drivers/BaldurButtonsDxe.efi"\n'
             'connect = true\n'
+        )
+
+    if use_gui:
+        shutil.copyfile(picker_efi, drv_dir / picker_efi.name)
+        shutil.copyfile(picker_assets, drv_dir / picker_assets.name)
+        if "menu-memory" not in args.without:
+            (stage_dir / "EFI/UniXNU/baldur_pref.cfg").write_bytes(b"TB323FU-SDAM2-v1\n")
+        driver_toml += (
+            '[[driver]]\n'
+            'path = "Drivers/BaldurBootGui.efi"\n'
+            'connect = false\n'
         )
 
     # Keep unixnu.toml args strictly under 255 bytes (UniXNU parser limit);
@@ -375,6 +401,8 @@ def main() -> None:
         "pstore-console=0xc2040000 pstore-console-size=0x38000 "
         "pstore-console-zone=0x40000"
     )
+    if use_gui:
+        boot_args += " baldur-menu=1"
     if args.reset_after:
         boot_args += f" baldur-reset-after={args.reset_after}"
     assert len(boot_args) < 250, f"unixnu.toml boot_args too long ({len(boot_args)} B)"
@@ -390,7 +418,7 @@ def main() -> None:
     unixnu_toml = (
         'version = 1\n'
         '[boot]\n'
-        'timeout = 5\n'
+        f'timeout = {0 if use_gui else 5}\n'
         'default = "macos"\n'
         '[kits]\n'
         'autoload = false\n'
@@ -402,17 +430,20 @@ def main() -> None:
         'path = "Payloads/kernel.macho"\n'
         'initrd = "Payloads/scratch-disk.img"\n'
         f'args = "{boot_args}"\n'
-        '[[entry]]\n'
-        'id = "android"\n'
-        'title = "Restart to Android"\n'
-        'type = "action"\n'
-        'action = "reset"\n'
-        '[[entry]]\n'
-        'id = "shutdown"\n'
-        'title = "Shutdown"\n'
-        'type = "action"\n'
-        'action = "shutdown"\n'
     )
+    if not use_gui:
+        unixnu_toml += (
+            '[[entry]]\n'
+            'id = "android"\n'
+            'title = "Restart to Android"\n'
+            'type = "action"\n'
+            'action = "reset"\n'
+            '[[entry]]\n'
+            'id = "shutdown"\n'
+            'title = "Shutdown"\n'
+            'type = "action"\n'
+            'action = "shutdown"\n'
+        )
     (stage_dir / "EFI/UniXNU/unixnu.toml").write_text(unixnu_toml, encoding="utf-8")
 
     # 4. Build 1 GiB FAT32 image with 4096-byte sectors (exact match for UFS LUN0 sda15)
