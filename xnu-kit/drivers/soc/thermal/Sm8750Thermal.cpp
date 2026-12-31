@@ -272,6 +272,8 @@ class Sm8750Thermal : public IOService {
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                  void *param1, void *param2, void *param3, void *param4) override;
 };
 OSDefineMetaClassAndStructors(Sm8750Thermal, IOService)
 
@@ -487,6 +489,14 @@ void Sm8750Thermal::initAdc() {
         if (survErr != Err::none) {
             setProperty("adc-ready", false);
             setProperty("adc-status", errName(survErr));
+            return;
+        }
+        const Err chnlErr = adc.verifyWriteChannel(survey.type, survey.subtype);
+        if (chnlErr != Err::none) {
+            setProperty("adc-ready", false);
+            setProperty("adc-status", errName(chnlErr));
+            IOLog("Sm8750Thermal: SPMI v8 write channel TYPE/SUBTYPE verification failed (%s); ADC stays read-only\n",
+                  errName(chnlErr));
             return;
         }
         adc.enableWrites();
@@ -1278,4 +1288,17 @@ void Sm8750Thermal::stop(IOService *provider) {
     __atomic_store_n(&sm8750_thermal_state, -1, __ATOMIC_RELEASE);
     cleanup();
     IOService::stop(provider);
+}
+
+IOReturn Sm8750Thermal::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                             void *param1, void *param2, void *param3, void *param4) {
+    if (functionName && functionName->isEqualTo("sm8750-thermal-profile")) {
+        const uintptr_t mode = reinterpret_cast<uintptr_t>(param1);
+        if (mode > 1u) return kIOReturnBadArgument;
+        // Sm8750Policy contract: mode 1 = Power Saver (Quiet profile 2), mode 0 = Normal (Balanced profile 0).
+        const int targetProf = (mode == 1u) ? 2 : 0;
+        __atomic_store_n(&thermalProfile, targetProf, __ATOMIC_RELEASE);
+        return kIOReturnSuccess;
+    }
+    return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
