@@ -276,16 +276,38 @@ static int runDaemon(const char *configPath) {
     int lastDisplaySleepMin = -1;
     int appliedChargeLimit = -1;
     bool hotInputSuspended = false;
-    time_t lastWifiCheck = 0;
+    uint64_t lastWifiCheckNs = 0;
     BaldurCpuTicksState cpuTicks = {false, {0}};
+
+    bool (^queryDisplayAsleep)(void) = ^bool(void) {
+        io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NativeGopDisplay"));
+        if (!svc) return false;
+        CFTypeRef val = IORegistryEntryCreateCFProperty(svc, CFSTR("sm8750-display-power"), kCFAllocatorDefault, 0);
+        IOObjectRelease(svc);
+        bool asleep = false;
+        if (val) {
+            if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+                asleep = !CFBooleanGetValue((CFBooleanRef)val);
+            }
+            CFRelease(val);
+        }
+        return asleep;
+    };
 
     while (!gStop) {
         @autoreleasepool {
             loadConfigFile(configPath, &cfg, &lastMtime);
-            const time_t nowSec = time(NULL);
-            if (lastWifiCheck == 0 || (nowSec - lastWifiCheck) >= (time_t)cfg.wifiFixSec) {
+            if (queryDisplayAsleep()) {
+                cpuTicks.valid = false;
+                sleepInterruptibleSec(30);
+                continue;
+            }
+
+            const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+            const uint64_t wifiIntervalNs = (uint64_t)cfg.wifiFixSec * 1000000000ULL;
+            if (lastWifiCheckNs == 0 || (nowNs - lastWifiCheckNs) >= wifiIntervalNs) {
                 maintainWifiPowerSaveAndAwdl();
-                lastWifiCheck = nowSec;
+                lastWifiCheckNs = nowNs;
             }
 
             const bool manualPaused = (access("/tmp/baldur_power_manual", F_OK) == 0);
@@ -359,6 +381,9 @@ static int runDaemon(const char *configPath) {
 
                 sleepInterruptibleSec(dec.nextSleepSec);
             } else {
+                // Invalidate cached mode so removing /tmp/baldur_power_manual cleanly restores auto policy.
+                lastMode = BALDUR_MODE_UNKNOWN;
+                cpuTicks.valid = false;
                 sleepInterruptibleSec(ext ? cfg.acPollSec : cfg.batPollSec);
             }
         }

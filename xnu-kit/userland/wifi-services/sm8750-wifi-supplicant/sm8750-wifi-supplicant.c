@@ -22,6 +22,7 @@
 #include <CommonCrypto/CommonSymmetricKeywrap.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -35,6 +36,7 @@
 #include <sys/sys_domain.h>
 #include <sys/time.h>
 #include <syslog.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../../drivers/soc/wifi/Sm8750Wifi/Sm8750WifiNet.h"
@@ -230,8 +232,19 @@ static bool akm_uses_sha256(uint8_t akm)
 static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
 static void put_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
 
-static void mic_of(uint8_t akm, const uint8_t kck[16], const uint8_t *frame, size_t len, uint8_t mic[16])
+static int64_t mono_sec(void)
 {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) return (int64_t)ts.tv_sec;
+  return (int64_t)time(NULL);
+}
+
+static bool mic_of(uint8_t akm, const uint8_t kck[16], const uint8_t *frame, size_t len, uint8_t mic[16])
+{
+  if (len < K_DATA || len > SM8750_WIFI_8021X_EAPOL_MAX) {
+    memset(mic, 0, 16);
+    return false;
+  }
   uint8_t copy[SM8750_WIFI_8021X_EAPOL_MAX];
   memcpy(copy, frame, len);
   memset(copy + K_MIC, 0, 16);
@@ -244,6 +257,7 @@ static void mic_of(uint8_t akm, const uint8_t kck[16], const uint8_t *frame, siz
     wipe(digest, sizeof digest);
   }
   wipe(copy, len);
+  return true;
 }
 
 // An outgoing EAPOL-Key frame (version 2 of 802.1X); returns its length.
@@ -420,7 +434,10 @@ static uint64_t le64_of(const uint8_t *p)
 // One received EAPOL frame; returns 1 when the keys went to the kext (the caller then authorizes), 0 otherwise, <0 to leave.
 static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f, size_t len, send_fn send, void *ctx)
 {
-  if (len < K_DATA || f[1] != 3 || f[K_DESC] != 2) { say("an EAPOL frame of %zu bytes that is not an RSN key frame: ignored", len); return 0; }
+  if (len < K_DATA || len > SM8750_WIFI_8021X_EAPOL_MAX || f[1] != 3 || f[K_DESC] != 2) {
+    say("an EAPOL frame of %zu bytes that is not a valid RSN key frame: ignored", len);
+    return 0;
+  }
   uint16_t info = be16(f + K_INFO), data_len = be16(f + K_DATALEN), ver = key_desc_version(h->akm);
   if ((size_t)K_DATA + data_len > len || (info & KI_VERSION) != ver) {
     say("a key frame of %zu bytes with key data %u or descriptor version %u (expected %u): ignored",
@@ -833,15 +850,20 @@ static int run(const char *profile_path, bool once)
   struct profile menu_profile = {0};
   bool menu_profile_valid = false;
   uint32_t menu_profile_generation = 0;
-  struct timeval tv = { .tv_sec = 1 };
-  setsockopt(gSock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-  time_t associated_at = 0;
+  int64_t associated_at = 0;
   uint32_t nopmk_generation = 0;   // the association whose EAPOL frames found no profile (said once)
   for (;;) {
-    uint8_t msg[SM8750_WIFI_8021X_MSG_MAX];
-    ssize_t n = recv(gSock, msg, sizeof msg, 0);
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      if (h.state == 0 && associated_at && time(NULL) - associated_at > 10) {
+    // Only arm a 1 s poll timeout while actively waiting for 4-way M1; block indefinitely when idle/connected (0 Hz wakeups).
+    const bool awaiting_m1 = (h.state == 0 && associated_at != 0);
+    struct pollfd pfd = { .fd = gSock, .events = POLLIN, .revents = 0 };
+    int prc = poll(&pfd, 1, awaiting_m1 ? 1000 : -1);
+    if (prc < 0) {
+      if (errno == EINTR) continue;
+      say("poll failed (%s)", strerror(errno));
+      break;
+    }
+    if (prc == 0) {
+      if (h.state == 0 && associated_at && mono_sec() - associated_at > 10) {
         say("no four-way message 1 within 10 s of the association: leaving (reason 15)");
         sock_send(NULL, SM8750_WIFI_8021X_LEAVE, &(struct sm8750_wifi_8021x_request){ .generation = h.generation, .reason = 15 },
                   sizeof(struct sm8750_wifi_8021x_request), NULL, 0);
@@ -849,6 +871,9 @@ static int run(const char *profile_path, bool once)
       }
       continue;
     }
+    uint8_t msg[SM8750_WIFI_8021X_MSG_MAX];
+    ssize_t n = recv(gSock, msg, sizeof msg, 0);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
     if (n <= 0) { say("the port closed (%s)", n < 0 ? strerror(errno) : "end"); break; }
     if ((size_t)n < sizeof(struct sm8750_wifi_8021x_hdr)) continue;
     struct sm8750_wifi_8021x_hdr hd;
@@ -891,7 +916,7 @@ static int run(const char *profile_path, bool once)
         memcpy(h.own_rsn, l.own_rsn, h.own_rsn_len);
         h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
         if (link_arms_handshake(l.state, l.security)) {
-          associated_at = (l.akm == 8 && l.aid == 0) ? 0 : time(NULL);
+          associated_at = (l.akm == 8 && l.aid == 0) ? 0 : mono_sec();
           say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): %s",
               l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm,
               (l.akm == 8 && l.aid == 0) ? "WPA3-SAE pre-association" : "the four-way handshake's turn");
@@ -928,7 +953,7 @@ static int run(const char *profile_path, bool once)
         memcpy(h.ap_rsn, l.ap_rsn, h.ap_rsn_len);
         memcpy(h.own_rsn, l.own_rsn, h.own_rsn_len);
         h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
-        if (l.aid != 0 && h.state == 0) associated_at = time(NULL);
+        if (l.aid != 0 && h.state == 0) associated_at = mono_sec();
         say("link refreshed (generation %u, AID %u, own_rsn %zu bytes, AKM %u)",
             l.generation, l.aid, h.own_rsn_len, l.akm);
       } else if (l.state == SM8750_WIFI_8021X_STATE_AUTHORIZED) {
@@ -968,7 +993,7 @@ static int run(const char *profile_path, bool once)
     } else if (hd.type == SM8750_WIFI_8021X_EAPOL_RX && body_len >= sizeof(struct sm8750_wifi_8021x_eapol)) {
       struct sm8750_wifi_8021x_eapol e;
       memcpy(&e, body, sizeof e);
-      if (e.generation != h.generation || sizeof e + e.pdu_len > body_len) continue;
+      if (e.generation != h.generation || e.pdu_len > SM8750_WIFI_8021X_EAPOL_MAX || sizeof e + e.pdu_len > body_len) continue;
       const uint8_t *use_pmk = NULL;
       if (h.akm == 8) {
         if (sae_pmk_ready && sae_pmk_generation == h.generation) use_pmk = sae_pmk;
@@ -1301,6 +1326,13 @@ static int self_test(void)
   replay[7] = 3;
   n = build_key(8, f, 0 | KI_PAIRWISE | KI_ACK | KI_MIC | KI_INSTALL | KI_SECURE | KI_ENCRYPTED, replay, m8.anonce, wk, (uint16_t)wkl, a8.ptk);
   check(on_eapol(sta_sae.pmk, &h8_strip, f, n, model_send, &m8) < 0, "AKM 8: M3 with stripped RSNXE is rejected");
+
+  uint8_t oversized[SM8750_WIFI_8021X_EAPOL_MAX + 64];
+  memset(oversized, 0, sizeof oversized);
+  oversized[0] = 2; oversized[1] = 3; oversized[K_DESC] = 2;
+  check(on_eapol(pmk, &h, oversized, sizeof oversized, model_send, &m) == 0, "oversized EAPOL frame (>EAPOL_MAX) safely rejected");
+  uint8_t bad_mic[16];
+  check(!mic_of(2, h.ptk, oversized, sizeof oversized, bad_mic), "mic_of refuses oversized frame");
   sae_ctx_wipe(&sta_sae);
   sae_ctx_wipe(&ap_sae);
   printf("%s: %d failure(s)\n", gFails ? "FAIL" : "PASS", gFails);

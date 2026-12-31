@@ -166,9 +166,12 @@ static void onDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         CFIndex n = CFSetGetCount(set);
         oskLog("BaldurHidKbd: initial matched count=%ld", (long)n);
         if (n > 0) {
-            IOHIDDeviceRef devs[4];
-            CFSetGetValues(set, (const void **)devs);
-            [self attachDevice:devs[0]];
+            IOHIDDeviceRef *devs = (IOHIDDeviceRef *)calloc((size_t)n, sizeof(IOHIDDeviceRef));
+            if (devs) {
+                CFSetGetValues(set, (const void **)devs);
+                [self attachDevice:devs[0]];
+                free(devs);
+            }
         }
         CFRelease(set);
     } else {
@@ -2855,7 +2858,9 @@ static BOOL baldurRestartMenuEnabled(void) {
     }];
     [NSTimer scheduledTimerWithTimeInterval:0.40 repeats:YES block:^(NSTimer *t) {
         (void)t;
-        [weakSelf pollTextFocus];
+        BaldurOskApp *s = weakSelf;
+        if (!s || s->_screenOff || s->_displayAsleep) return;
+        [s pollTextFocus];
     }];
 }
 @end

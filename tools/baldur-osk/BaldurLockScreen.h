@@ -78,21 +78,10 @@ static inline BOOL baldurVerifySystemPasswordSync(NSString *password, NSString *
         }
     }
 
-    // Safe fallback if OpenDirectory is unavailable in a minimal session
-    NSTask *task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/dscl"];
-    task.arguments = @[ @"/Local/Default", @"-authonly", user, password ];
-    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
-    task.standardError = [NSFileHandle fileHandleWithNullDevice];
-    NSError *launchErr = nil;
-    if (![task launchAndReturnError:&launchErr]) {
-        if (errOut) *errOut = @"系统验证服务不可用";
-        return NO;
-    }
-    [task waitUntilExit];
-    BOOL ok = (task.terminationStatus == 0);
-    if (!ok && errOut) *errOut = @"系统密码不正确";
-    return ok;
+    // Never pass plaintext login passwords on the command line (e.g. `dscl -authonly` exposes
+    // argv in the system process table). Fail closed if OpenDirectory is unavailable.
+    if (errOut) *errOut = @"系统验证服务不可用";
+    return NO;
 }
 
 // -----------------------------------------------------------------------------
@@ -2051,6 +2040,7 @@ typedef struct {
     [_clockTimer invalidate];
     _clockTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
         (void)t;
+        if (CGDisplayIsAsleep(CGMainDisplayID())) return;
         [weakSelf updateClockAndLockout];
     }];
 
