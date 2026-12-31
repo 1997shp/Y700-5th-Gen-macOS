@@ -63,7 +63,9 @@ tools/baldur-boot-gui/
 chmod +x tools/baldur-boot-gui/deploy_dualboot_gui.sh
 ./tools/baldur-boot-gui/deploy_dualboot_gui.sh install
 ```
-安装器将 `BaldurBootGui.efi` 和 `src/menu_assets.rgb` 一起写入 `macos_esp` 的 `EFI/UniXNU/Drivers/`，校验两个文件和 `unixnu.toml` 的 SHA-256。它注册图形菜单，将 UniXNU 的 `timeout` 设为 `0`，移除打包器生成的重复 Android 和关机选项。仅当安装器成功退出且看到 `ARMED_OK` 后才重启平板。失败或断连时不要重启，先查看下方日志。
+安装器将 `BaldurBootGui.efi` 和 `src/menu_assets.rgb` 一起写入 `macos_esp` 的 `EFI/UniXNU/Drivers/`，校验两个文件和 `unixnu.toml` 的 SHA-256。它注册图形菜单，将 UniXNU 的 `timeout` 设为 `0`，移除打包器生成的重复 Android 和关机选项。仅当安装器成功退出且看到 `ARMED_OK` 后才重启平板。
+
+安装器先上传并校验模块，再持锁替换 ESP 文件和 KernelSU 模块。若 KernelSU 已禁用模块或标记为待删除，请先在 KernelSU 中处理该状态。替换失败时尝试恢复原文件。两者已同步但预置失败时，保留配套的新文件，尝试回到 A，并保持自动预置停用。请保留安装器输出和下方日志，核对下一次启动槽位，排查后重新执行完整安装。不要直接删除停用文件或强行重启。
 
 ### 可选：跨重启记住方向和上次确认的系统
 
@@ -93,6 +95,8 @@ chmod +x tools/baldur-boot-gui/deploy_dualboot_gui.sh
 ```bash
 adb shell "su -c 'cat /data/adb/dualboot_bootmenu.log'"
 ```
+若安装器提示 `Cleanup incomplete`，请保留锁目录和 ESP 上的 `.baldur-update` 备份，暂时不要重启或再次安装。
+
 若看到 `Cannot acquire`，请按[刷机指南](FLASHING_AND_DUALBOOT.md)检查是否已有 ESP 更新或菜单预置正在执行，切勿强行删除锁。正常输出末尾为 `ARMED_OK: Next reboot/power-on will launch BaldurBootGui.efi (Android / macOS).`
 
 ### 3. 临时停用 Android 端自动预置（不卸载）

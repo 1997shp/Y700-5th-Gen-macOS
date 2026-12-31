@@ -15,28 +15,7 @@ install_gui() {
   # Fail before changing the ESP or installing an automatic slot trigger.
   adb shell "su -c '/data/adb/baldur-set-tries1 --check-b-slot --require-sync'"
   deploy_picker gui
-  adb push "$MOD_LOCAL/module.prop" /data/local/tmp/dualboot_module.prop >/dev/null
-  adb push "$MOD_LOCAL/baldur-arm-once.sh" /data/local/tmp/dualboot_arm_once.sh >/dev/null
-  adb push "$MOD_LOCAL/service.sh" /data/local/tmp/dualboot_service.sh >/dev/null
-  echo "Installing KernelSU module dualboot_bootmenu & arming Slot B (tries=1)..."
-  adb shell "su -c '
-    set -e
-    mkdir -p /data/adb/modules/dualboot_bootmenu
-    mv /data/local/tmp/dualboot_module.prop /data/adb/modules/dualboot_bootmenu/module.prop
-    mv /data/local/tmp/dualboot_arm_once.sh /data/adb/modules/dualboot_bootmenu/baldur-arm-once.sh
-    mv /data/local/tmp/dualboot_service.sh /data/adb/modules/dualboot_bootmenu/service.sh
-    chmod 644 /data/adb/modules/dualboot_bootmenu/module.prop /data/adb/modules/dualboot_bootmenu/baldur-arm-once.sh
-    chmod 755 /data/adb/modules/dualboot_bootmenu/service.sh
-    rm -f /data/adb/dualboot_bootmenu_disable
-
-    if ! sh /data/adb/modules/dualboot_bootmenu/service.sh; then
-      cat /data/adb/dualboot_bootmenu.log
-      exit 1
-    fi
-    cat /data/adb/dualboot_bootmenu.log
-    grep -q \"^ARMED_OK:\" /data/adb/dualboot_bootmenu.log
-    echo \"ALL_DEPLOYED_AND_ARMED\"
-  '"
+  echo "ALL_DEPLOYED_AND_ARMED"
 }
 
 uninstall_gui() {

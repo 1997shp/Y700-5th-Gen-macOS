@@ -36,16 +36,6 @@ ensure_next_a() {
   fi
 }
 
-# The picker sources only these functions under its own lock.
-if [ "$1" = --slot-functions ]; then return 0; fi
-
-case "$1" in
-  --next-slot) next_slot; exit $? ;;
-  --update-esp-stdin) tool=/data/local/tmp/baldur-set-tries1 ;;
-  --menu) tool=/data/adb/baldur-set-tries1 ;;
-  *) echo "Usage: $0 --next-slot | --update-esp-stdin < image.gz | --menu" >&2; exit 1 ;;
-esac
-
 preflight() {
   if ! slot=$(getprop ro.boot.slot_suffix) || [ "$slot" != _a ]; then
     echo "ERROR: Expected Android Slot A. Cannot arm Slot B." >&2
@@ -89,6 +79,27 @@ rollback() {
     echo "ROLLBACK_UNVERIFIED: Cannot confirm the next boot slot. Do not reboot." >&2
   fi
 }
+
+# Caller owns the update lock and keeps rollback armed until its commit.
+arm_slot_b() {
+  preflight || return 1
+  echo "Boot LUN: $lun"
+  needs_rollback=1
+  service call "$hal" 9 i32 1 &&
+    blockdev --flushbufs "$lun" &&
+    run_tries "DRY RUN OK" --dry &&
+    run_tries "SET_TRIES1_OK!" &&
+    sync && blockdev --flushbufs "$lun" && [ "$(next_slot)" = 1 ]
+}
+
+if [ "$1" = --slot-functions ]; then return 0; fi
+
+case "$1" in
+  --next-slot) next_slot; exit $? ;;
+  --update-esp-stdin) tool=/data/local/tmp/baldur-set-tries1 ;;
+  --menu) tool=/data/adb/baldur-set-tries1 ;;
+  *) echo "Usage: $0 --next-slot | --update-esp-stdin < image.gz | --menu" >&2; exit 1 ;;
+esac
 
 # Both entry points own the same lock through the last flush or rollback.
 # Only its creator may remove it. Never reclaim another process's directory.
@@ -144,6 +155,9 @@ if [ "$1" = --update-esp-stdin ]; then
     exit 1
   fi
   exec 3<&- 4<&- 5<&-
+elif [ -e /data/adb/dualboot_bootmenu_disable ]; then
+  echo "ERROR: Menu disabled. Cannot arm Slot B." >&2
+  exit 1
 elif [ -e "$incomplete" ]; then
   echo "ERROR: Incomplete ESP update. Repeat the full ESP update before arming." >&2
   exit 1
@@ -153,14 +167,7 @@ elif ! next_slot >/dev/null; then
 fi
 
 # Recheck the boot LUN and firmware after any ESP write.
-preflight || exit 1
-echo "Boot LUN: $lun"
-needs_rollback=1
-if service call "$hal" 9 i32 1 &&
-   blockdev --flushbufs "$lun" &&
-   run_tries "DRY RUN OK" --dry &&
-   run_tries "SET_TRIES1_OK!" &&
-   sync && blockdev --flushbufs "$lun" && [ "$(next_slot)" = 1 ]; then
+if arm_slot_b; then
   needs_rollback=0
   finish
   if [ "$1" = --menu ]; then
