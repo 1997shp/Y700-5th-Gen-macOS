@@ -86,9 +86,17 @@ def build_seed_files() -> list[tuple[Path, str, int]]:
     write_bplist(p_setup, {"SkipSetupItems": SKIP_PANES}, 0o644)
     add(p_setup, "opt/baldur/seed/com.apple.SetupAssistant.managed.plist", 0o644)
 
-    # 3. GlobalPreferences (Simplified Chinese + en-CN fallback)
+    # 3. GlobalPreferences (Simplified Chinese + en-CN fallback + touch tap menu fix)
     p_global = SEED_DIR / "GlobalPreferences.plist"
-    write_bplist(p_global, {"AppleLanguages": ["zh-Hans-CN", "en-CN"], "AppleLocale": "zh_CN"}, 0o644)
+    write_bplist(
+        p_global,
+        {
+            "AppleLanguages": ["zh-Hans-CN", "en-CN"],
+            "AppleLocale": "zh_CN",
+            "NSMouseEmulationPostsMouseMoved": False,
+        },
+        0o644,
+    )
     add(p_global, "opt/baldur/seed/GlobalPreferences.plist", 0o644)
 
     # 4. HIToolbox (ABC + Pinyin Simplified)
@@ -301,6 +309,11 @@ _music_pref=/Library/Preferences/com.apple.Music
 # (UID 88) and console user apps (UID 501) can populate air-v3 subdirectories without EACCES.
 /bin/mkdir -p /private/var/tmp/NMAdrenoMetal.cache/air-v3 2>/dev/null || :
 /bin/chmod 1777 /private/var/tmp/NMAdrenoMetal.cache /private/var/tmp/NMAdrenoMetal.cache/air-v3 2>/dev/null || :
+/usr/bin/find /private/var/tmp/NMAdrenoMetal.cache/air-v3 -maxdepth 1 -type d -exec /bin/chmod 1777 {{}} + 2>/dev/null || :
+# Apply idempotent Preview CoreImage shim, touch tap menu defaults, and QQ compat launcher
+if [ -x /opt/baldur/bin/baldur-compat-fix ]; then
+    /opt/baldur/bin/baldur-compat-fix --boot --user {USER} --home "/Users/{USER}" 2>/dev/null || :
+fi
 _bt_skip=/private/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate
 [ -e "$_bt_skip" ] || {{ /bin/mkdir -p /private/etc/bluetool && : > "$_bt_skip" && say "created $_bt_skip"; }}
 _bt_dbg=/Library/Preferences/com.apple.MobileBluetooth.debug
@@ -482,7 +495,7 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
     while [ "$_dp_flushes" -lt 6 ] && [ "$_dp_ticks" -lt 120 ]; do
         /bin/sleep 5
         _dp_ticks=$((_dp_ticks + 1))
-        if /usr/sbin/ioreg -l -r -c NativeGopDisplay -d 1 2>/dev/null | /usr/bin/grep -q '"sm8750-display-power" = 0'; then
+        if /usr/sbin/ioreg -l -r -c NativeGopDisplay -d 1 2>/dev/null | /usr/bin/grep -Eq '"sm8750-display-power" = (No|0)'; then
             /bin/sleep 10
             continue
         fi
@@ -568,8 +581,8 @@ fi
     </array>
     <key>WatchPaths</key>
     <array>
-        <string>/tmp/baldur-reboot-now</string>
-        <string>/tmp/baldur-power-req</string>
+        <string>/private/tmp/baldur-reboot-now</string>
+        <string>/private/tmp/baldur-power-req</string>
     </array>
     <key>ThrottleInterval</key><integer>1</integer>
     <key>StandardOutPath</key><string>/dev/null</string>
@@ -690,6 +703,9 @@ fi
     kick_dst.write_text(kick_txt, encoding="utf-8")
     os.chmod(kick_dst, 0o755)
     add(kick_dst, "opt/baldur/libexec/sm8750-airportd-kick", 0o755)
+
+    add(ROOT / "tools/baldur-qq-compat.sh", "opt/baldur/bin/baldur-qq", 0o755)
+    add(ROOT / "tools/baldur-compat-fix.sh", "opt/baldur/bin/baldur-compat-fix", 0o755)
 
     return files
 
