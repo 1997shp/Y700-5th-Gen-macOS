@@ -12,9 +12,9 @@
 2. **Windows 电脑工具**：
    - Android Platform Tools（`adb.exe` 已加入 `PATH` 或与工作目录同级）。
    - Python 3（用于以本机 `boot_a` 重打包 `boot_b`）。
-3. **下载好的预编译文件**（按本机内存版本严格匹配 **12GB / 16GB**，放在同一目录，例如 `D:\y700-macos\`）：
-   - 首次安装需要：`boot-baldur-uefi-v4-{12gb|16gb}.img`（从对应 `.zip` 解压）、`baldur-macos-disk.img.gz`、`baldur-macos-esp-{12gb|16gb}.img.gz`、`baldur-set-tries1`、`baldur-arm-once.sh`、`baldur-partition.sh`、`boot-repack-kernel.py`。
-   - 仅日常更新 `macos_esp` 需要：`baldur-macos-esp-{12gb|16gb}.img.gz`、同一版本的 `baldur-set-tries1` 和 `baldur-arm-once.sh`。
+3. **下载好的预编译文件**（按本机内存版本严格匹配 **12GB / 16GB / 24GB**，放在同一目录，例如 `D:\y700-macos\`）：
+   - 首次安装需要：`boot-baldur-uefi-v4-{12gb|16gb|24gb}.img`（从对应 `.zip` 解压）、`baldur-macos-disk.img.gz`、`baldur-macos-esp-{12gb|16gb|24gb}.img.gz`、`baldur-set-tries1`、`baldur-arm-once.sh`、`baldur-partition.sh`、`boot-repack-kernel.py`。
+   - 仅日常更新 `macos_esp` 需要：`baldur-macos-esp-{12gb|16gb|24gb}.img.gz`、同一版本的 `baldur-set-tries1` 和 `baldur-arm-once.sh`。
 
 ---
 
@@ -38,7 +38,7 @@
 4. **严禁手动计算 LBA 或硬编码 `sda` 编号**：禁止让我手动计算或输入原始 LBA / 扇区偏移量，也禁止在命令中写死 `sda14/15/16/17`（原厂 ZUI 为 15 个保护分区，ColorOS 17 为 13 个保护分区）。
    - 划分 macOS 分区一律在已 Root 的 Android 下使用本仓库的 **`baldur-partition.sh`**（先只读预览确认 `DRY-RUN OK`，经我同意后再带 `--apply` 执行并拉回 `sda-gpt-backup.bin`）。
    - 所有 ADB 镜像写入与读取命令一律使用 `/dev/block/by-name/<分区名>`。
-5. **严禁 12GB / 16GB 混刷，严禁覆盖 `boot_a`**：先向我确认本机内存版本（12GB 刷 `-12gb` 版 `boot_b` 与 `macos_esp`，16GB 刷 `-16gb` 版，严禁混刷）。`boot_a` 保留原厂 Android；UEFI 镜像只能写入 `/dev/block/by-name/boot_b`，且写入 `boot_b` 之前必须先把本机 `boot_a` 完整备份到 Windows 本地目录。
+5. **严禁 12GB / 16GB / 24GB 混刷，严禁覆盖 `boot_a`**：先向我确认本机内存版本（12GB 刷 `-12gb` 版 `boot_b` 与 `macos_esp`，16GB 刷 `-16gb` 版，24GB 刷 `-24gb` 版，严禁混刷）。`boot_a` 保留原厂 Android；UEFI 镜像只能写入 `/dev/block/by-name/boot_b`，且写入 `boot_b` 之前必须先把本机 `boot_a` 完整备份到 Windows 本地目录。
 6. **强制双槽单次启动安全回退**。只用配套的 `baldur-arm-once.sh --update-esp-stdin` 完成更新和预置，禁止拆开执行切槽与设置 `tries=1` 的命令。仅在退出码为 0 且最终输出 `ARMED_OK` 时允许重启。
 7. **检查失败即停止**：遇到设备不是 `TB-323FU` / `baldur`、当前不在 `_a` 槽位、分区缺失、分区容量不足或任何命令返回非零退出码时，必须立即停止并向我报告完整错误，禁止跳过检查或自行降级重试。
 
@@ -48,9 +48,9 @@
 
 - 每次只推进一个阶段，汇报该阶段的实际命令输出与校验结果。
 - 涉及 **执行 `baldur-partition.sh --apply` 写入分区表、Recovery 格式化 `userdata`、写入 `boot_b`、写入 `macos` 系统盘、最终切槽重启** 之前，必须暂停并等待我明确回复「确认」或「已完成」，不得自行假设我已完成物理操作。
-- 第一步先问我当前需要执行哪一种场景，以及本机内存版本（**12GB** 还是 **16GB**）：
+- 第一步先问我当前需要执行哪一种场景，以及本机内存版本（**12GB**、**16GB** 还是 **24GB**）：
   - **场景 A：首次装机（0 → 1）**（已 Root Android 自动分区 → 备份 `boot_a` 并重打包 → 写入 `boot_b` + `macos` + `macos_esp` → 首次进入 macOS）
-  - **场景 B：日常无损更新 `macos_esp`**（已完成首次装机，仅更新对应内存版本的最新版 `baldur-macos-esp-{12gb|16gb}.img.gz` 并单次启动 macOS）
+  - **场景 B：日常无损更新 `macos_esp`**（已完成首次装机，仅更新对应内存版本的最新版 `baldur-macos-esp-{12gb|16gb|24gb}.img.gz` 并单次启动 macOS）
 
 ---
 
@@ -148,7 +148,7 @@ adb shell "su -c 'for p in macos_esp macos_nvram macos; do echo -n \"$p: \"; blo
    ```bat
    adb push baldur-set-tries1 baldur-arm-once.sh /data/local/tmp/ && adb shell "su -c 'chmod 755 /data/local/tmp/baldur-set-tries1 && /data/local/tmp/baldur-set-tries1 --check-b-slot --require-sync'"
    ```
-2. **步骤 4.2：更新 ESP 并设置单次启动**。征得我最后一次确认后，用 Windows CMD 的输入重定向 `<` 传输压缩包。下例适用于 16GB 机型，12GB 机型必须将文件名改为 `baldur-macos-esp-12gb.img.gz`。保持供电和 USB 连接。
+2. **步骤 4.2：更新 ESP 并设置单次启动**。征得我最后一次确认后，用 Windows CMD 的输入重定向 `<` 传输压缩包。下例适用于 16GB 机型，12GB / 24GB 机型必须将文件名改为 `baldur-macos-esp-12gb.img.gz` 或 `baldur-macos-esp-24gb.img.gz`。保持供电和 USB 连接。
    ```bat
    adb shell -T "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp-stdin'" < baldur-macos-esp-16gb.img.gz
    ```

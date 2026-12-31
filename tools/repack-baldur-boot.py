@@ -6,14 +6,14 @@ Why this exists:
   Under locked-BL + efisp, Qualcomm ABL bypasses the boot_b kernel hash check but still
   enforces the stock AVB vbmeta signature block and rollback_index at the tail of boot_b.
   Flashing a prebuilt boot-baldur-uefi-v4-*.img from a different ZUI/ColorOS build or
-  different RAM SKU (12 GB vs 16 GB) causes a black screen.
+  different RAM SKU (12 GB vs 16 GB vs 24 GB) causes a black screen.
 
 This zero-dependency Python 3.9+ utility:
   1. Validates the stock boot_a backup (Android Boot v3/v4 magic, optional AVB footer,
      and refuses Magisk/KernelSU-patched boot_a images unless --force is passed).
   2. Extracts the UEFI kernel payload from either a prebuilt boot-baldur-uefi-v4-*.img
      or a raw kernel image.
-  3. Checks 12 GB / 16 GB RAM-SKU consistency when --ram-gb is specified.
+  3. Checks 12 GB / 16 GB / 24 GB RAM-SKU consistency when --ram-gb is specified.
   4. Repacks the UEFI kernel into the exact stock boot_a envelope, preserving the stock
      header fields, ramdisk, AVB footer, and vbmeta signature/rollback_index byte-for-byte.
   5. Supports --self-test to verify exact round-trip preservation on any stock boot_a image.
@@ -194,16 +194,22 @@ def repack_boot_image(stock: bytes, new_kernel: bytes) -> bytes:
     return bytes(out)
 
 
+SUPPORTED_RAM_GB = (12, 16, 24)
+
+
 def check_ram_sku_filename(uefi_path: Path, ram_gb: Optional[int]) -> None:
     if ram_gb is None:
         return
     name = uefi_path.name.lower()
-    other = "12gb" if ram_gb == 16 else "16gb"
-    if other in name:
-        raise SystemExit(
-            f"RAM SKU MISMATCH: --ram-gb {ram_gb} specified, but UEFI filename '{uefi_path.name}' contains '{other}'! "
-            f"Never mix 12GB and 16GB boot_b images."
-        )
+    for sku in SUPPORTED_RAM_GB:
+        if sku == ram_gb:
+            continue
+        other = f"{sku}gb"
+        if other in name:
+            raise SystemExit(
+                f"RAM SKU MISMATCH: --ram-gb {ram_gb} specified, but UEFI filename '{uefi_path.name}' contains '{other}'! "
+                f"Never mix 12GB, 16GB, and 24GB boot_b images."
+            )
 
 
 def self_test(stock_path: Path) -> None:
@@ -224,12 +230,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Safe TB-323FU boot_b repacker & validator")
     ap.add_argument("--self-test", type=Path, metavar="STOCK_BOOT_A",
                     help="Verify round-trip byte-for-byte identity on a stock boot_a image")
-    ap.add_argument("--ram-gb", type=int, choices=(12, 16), default=None,
-                    help="Optional RAM SKU guard (12 or 16) checked against UEFI image filename")
+    ap.add_argument("--ram-gb", type=int, choices=SUPPORTED_RAM_GB, default=None,
+                    help="Optional RAM SKU guard (12, 16, or 24) checked against UEFI image filename")
     ap.add_argument("--force", action="store_true",
                     help="Proceed even if stock boot_a appears patched (e.g. Magisk/KernelSU) or lacks AVB footer")
     ap.add_argument("stock_boot_a", nargs="?", type=Path, help="Original unpatched stock boot_a_backup.img")
-    ap.add_argument("uefi_image", nargs="?", type=Path, help="Prebuilt boot-baldur-uefi-v4-{12gb|16gb}.img or raw kernel")
+    ap.add_argument("uefi_image", nargs="?", type=Path, help="Prebuilt boot-baldur-uefi-v4-{12gb|16gb|24gb}.img or raw kernel")
     ap.add_argument("output_image", nargs="?", type=Path, help="Output boot_b custom image path")
     args = ap.parse_args()
 

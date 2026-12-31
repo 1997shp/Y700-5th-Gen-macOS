@@ -103,6 +103,24 @@ def main() -> None:
                            capture_output=True, text=True)
         assert r.returncode != 0 and "RAM SKU MISMATCH" in r.stderr
 
+        r24 = subprocess.run([sys.executable, str(SCRIPT), "--ram-gb", "24", str(p_stock), str(p_uefi), str(p_out)],
+                             capture_output=True, text=True)
+        assert r24.returncode != 0 and "RAM SKU MISMATCH" in r24.stderr
+
+        p_uefi24 = td_p / "boot-baldur-uefi-v4-24gb.img"
+        p_out24 = td_p / "boot-baldur-uefi-v4-24gb-custom.img"
+        p_uefi24.write_bytes(uefi_img)
+        subprocess.run([sys.executable, str(SCRIPT), "--ram-gb", "24", str(p_stock), str(p_uefi24), str(p_out24)], check=True)
+        assert p_out24.read_bytes() == out
+
+        r16_on_24 = subprocess.run([sys.executable, str(SCRIPT), "--ram-gb", "16", str(p_stock), str(p_uefi24), str(p_out24)],
+                                   capture_output=True, text=True)
+        assert r16_on_24.returncode != 0 and "RAM SKU MISMATCH" in r16_on_24.stderr
+
+        r12_on_24 = subprocess.run([sys.executable, str(SCRIPT), "--ram-gb", "12", str(p_stock), str(p_uefi24), str(p_out24)],
+                                   capture_output=True, text=True)
+        assert r12_on_24.returncode != 0 and "RAM SKU MISMATCH" in r12_on_24.stderr
+
     # Edge case: AVB footer present with vbmeta_offset == 0 must still protect trailing 64-byte footer.
     no_vbmeta_stock = bytearray(make_android_v4_boot(b"\x11" * 4096, b"\x22" * 4096, total_size=4096 * 12, with_avb=True))
     struct.pack_into(">Q", no_vbmeta_stock, len(no_vbmeta_stock) - 64 + 16, 0)

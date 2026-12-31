@@ -88,13 +88,14 @@ adb shell "su -c 'ls -l /dev/block/by-name/macos_esp /dev/block/by-name/macos_nv
 
 ### 步骤 3：按本机内存版本下载镜像，备份 `boot_a`，写入 `boot_b`（UEFI）与 `macos` 系统盘
 
-> **重要（12GB / 16GB 必须严格对应，严禁混刷）**：请先前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 群文件下载对应内存版本的刷机包：
+> **重要（12GB / 16GB / 24GB 必须严格对应，严禁混刷）**：请先前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 群文件下载对应内存版本的刷机包：
 > - **12GB RAM（12+256）**：`boot-baldur-uefi-v4-12gb.zip`（解压得 `boot-baldur-uefi-v4-12gb.img`）+ `baldur-macos-esp-12gb.img.gz` + 通用 `baldur-macos-disk.img.gz`
 > - **16GB RAM（16+512）**：`boot-baldur-uefi-v4-16gb.zip`（解压得 `boot-baldur-uefi-v4-16gb.img`）+ `baldur-macos-esp-16gb.img.gz` + 通用 `baldur-macos-disk.img.gz`
+> - **24GB RAM（24+1024）**：`boot-baldur-uefi-v4-24gb.zip`（解压得 `boot-baldur-uefi-v4-24gb.img`）+ `baldur-macos-esp-24gb.img.gz` + 通用 `baldur-macos-disk.img.gz`
 >
 > 严禁覆盖 `boot_a`，写入 `boot_b` 前必须先备份本机当前 `boot_a`。
 
-1. 解压对应内存版本的 UEFI 压缩包，得到 `boot-baldur-uefi-v4-{12gb|16gb}.img`。
+1. 解压对应内存版本的 UEFI 压缩包，得到 `boot-baldur-uefi-v4-{12gb|16gb|24gb}.img`。
 
 2. 在 Android Root 下将本机现役 `boot_a` 备份到电脑保存：
 
@@ -107,7 +108,7 @@ adb shell "su -c 'rm -f /data/local/tmp/boot_a_backup.img'"
 3. 用本机的 `boot_a_backup.img` 重打包 UEFI 镜像，再写入 **`boot_b`**。不要直接刷入预编译镜像：防回滚值与本机不匹配时会黑屏。把 `boot_a_backup.img`、`boot-baldur-uefi-v4-16gb.img` 与 `boot-repack-kernel.py` 放在同一目录执行（需 Python 3）：
 
 ```bat
-:: 16GB 机型示例（12GB 机型请将文件名中的 16gb 全部替换为 12gb）
+:: 16GB 机型示例（12GB / 24GB 机型请将文件名中的 16gb 全部替换为 12gb 或 24gb）
 python -c "import struct; b=open('boot-baldur-uefi-v4-16gb.img','rb').read(); n=struct.unpack_from('<I',b,8)[0]; open('baldur-uefi-kernel.img','wb').write(b[4096:4096+n]); print('OK', n)"
 python boot-repack-kernel.py --self-test boot_a_backup.img
 python boot-repack-kernel.py boot_a_backup.img baldur-uefi-kernel.img boot-baldur-uefi-v4-16gb-custom.img
@@ -142,10 +143,10 @@ adb push baldur-set-tries1 baldur-arm-once.sh /data/local/tmp/ && adb shell "su 
 
 ## 二、日常更新 `macos_esp` 与单次启动 macOS
 
-前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 下载对应内存版本的最新 ESP（**16GB 刷 `baldur-macos-esp-16gb.img.gz`，12GB 刷 `baldur-macos-esp-12gb.img.gz`**），确认设备处于 Android 槽位 A（`adb shell getprop ro.boot.slot_suffix` 输出 `_a`），先按上文第 6 步更新工具，然后在 Windows CMD 中执行：
+前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 下载对应内存版本的最新 ESP（**12GB 刷 `baldur-macos-esp-12gb.img.gz`，16GB 刷 `baldur-macos-esp-16gb.img.gz`，24GB 刷 `baldur-macos-esp-24gb.img.gz`**），确认设备处于 Android 槽位 A（`adb shell getprop ro.boot.slot_suffix` 输出 `_a`），先按上文第 6 步更新工具，然后在 Windows CMD 中执行：
 
 ```bat
-:: 16GB 机型示例（12GB 机型请将文件名替换为 baldur-macos-esp-12gb.img.gz）
+:: 16GB 机型示例（12GB / 24GB 机型请将文件名替换为 baldur-macos-esp-12gb.img.gz 或 baldur-macos-esp-24gb.img.gz）
 adb shell -T "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp-stdin'" < baldur-macos-esp-16gb.img.gz
 ```
 

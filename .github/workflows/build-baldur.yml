@@ -217,15 +217,17 @@ jobs:
           PY
 
           PATH="$(pwd)/build/host-bin:$PATH" python3 tools/build-baldur-project.py
+          python3 tools/pack-baldur-esp.py --ram-gb 24 --output build/esp/baldur-macos-esp-24gb.img
           python3 tools/pack-baldur-esp.py --ram-gb 16 --output build/esp/baldur-macos-esp-16gb.img
           python3 tools/pack-baldur-esp.py --ram-gb 12 --output build/esp/baldur-macos-esp-12gb.img
           mkdir -p build/release
+          gzip -c -1 build/esp/baldur-macos-esp-24gb.img > build/release/baldur-macos-esp-24gb.img.gz
           gzip -c -1 build/esp/baldur-macos-esp-16gb.img > build/release/baldur-macos-esp-16gb.img.gz
           gzip -c -1 build/esp/baldur-macos-esp-12gb.img > build/release/baldur-macos-esp-12gb.img.gz
           cp -f build/release/baldur-macos-esp-16gb.img.gz build/release/baldur-macos-esp.img.gz
-          (cd build/release && sha256sum baldur-macos-esp-16gb.img.gz baldur-macos-esp-12gb.img.gz > SHA256SUMS.txt)
+          (cd build/release && sha256sum baldur-macos-esp-24gb.img.gz baldur-macos-esp-16gb.img.gz baldur-macos-esp-12gb.img.gz > SHA256SUMS.txt)
           cat build/release/SHA256SUMS.txt
-          echo "Local dual-RAM ESP images ready on runner under $(pwd)/build/release/"
+          echo "Local tri-RAM (12/16/24GB) ESP images ready on runner under $(pwd)/build/release/"
 
       - name: Upload checksum summary only (no proprietary binaries)
         if: ${{ inputs.build_target != 'kdk-and-preflight' }}

@@ -24,13 +24,13 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
-if [[ "$RAM_GB" != "16" && "$RAM_GB" != "12" ]]; then
-  echo "ERROR: unsupported --ram-gb '$RAM_GB' (expected 16 or 12)" >&2
+if [[ "$RAM_GB" != "16" && "$RAM_GB" != "12" && "$RAM_GB" != "24" ]]; then
+  echo "ERROR: unsupported --ram-gb '$RAM_GB' (expected 12, 16, or 24)" >&2
   exit 1
 fi
 RAM_SUFFIX=""
-if [[ "$RAM_GB" == "12" ]]; then
-  RAM_SUFFIX="-12gb"
+if [[ "$RAM_GB" != "16" ]]; then
+  RAM_SUFFIX="-${RAM_GB}gb"
 fi
 WORK="${POSITIONAL[0]:-$ROOT/build/uefi}"
 # Always prefer the target device's own live boot backup (boot_b.img) so AVB rollback index & vbmeta match!
@@ -133,6 +133,31 @@ else
   echo "WARN: $UNIXNU_MENU_C not found; skipped UniXNU timeout=0 Menu.c patch"
 fi
 
+DARWINBOOT_WINDOW_H="$WORK/UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/WindowSize.h"
+if [[ -f "$DARWINBOOT_WINDOW_H" ]]; then
+  python3 - "$DARWINBOOT_WINDOW_H" <<'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+win_path = Path(sys.argv[1])
+src = win_path.read_text(encoding="utf-8")
+m = re.search(r"size\s*<=\s*(0x[0-9A-Fa-f]+)ULL", src)
+if not m:
+    sys.exit(f"ERROR: upper bound not found in {win_path}")
+cur_max = int(m.group(1), 16)
+target_max = 0x600000000
+if cur_max >= target_max:
+    print(f"DarwinBoot WindowSize.h already allows up to {cur_max:#x}: {win_path}")
+else:
+    patched = src[:m.start(1)] + f"{target_max:#x}" + src[m.end(1):]
+    win_path.write_text(patched, encoding="utf-8")
+    print(f"Patched DarwinBoot WindowSize.h max window {cur_max:#x} -> {target_max:#x}: {win_path}")
+PYEOF
+else
+  echo "WARN: $DARWINBOOT_WINDOW_H not found; skipped DarwinBoot 24GB WindowSize.h patch"
+fi
+
 docker run --rm \
   "${PROXY_ENV[@]}" \
   -e "BALDUR_RAM_GB=${RAM_GB}" \
@@ -152,9 +177,10 @@ docker run --rm \
     fi
     source /work/venv/bin/activate
     cd /work/Mu-Silicium
-    # Force MemoryMapLib + Sec rebuild when switching BALDUR_RAM_GB so stale objects are never reused.
+    # Force MemoryMapLib + Sec + DarwinBoot rebuild when switching BALDUR_RAM_GB so stale objects are never reused.
     rm -rf Build/baldurPkg/DEBUG_CLANGPDB/AARCH64/baldurPkg/Library/MemoryMapLib \
-           Build/baldurPkg/DEBUG_CLANGPDB/AARCH64/SiliciumPkg/Sec
+           Build/baldurPkg/DEBUG_CLANGPDB/AARCH64/SiliciumPkg/Sec \
+           Build/baldurPkg/DEBUG_CLANGPDB/AARCH64/DarwinBootPkg
     stuart_update -c Platforms/Lenovo/baldurPkg/DeviceBuild.py
     python3 build_uefi.py -d baldur -r DEBUG
     fd=Build/baldurPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd

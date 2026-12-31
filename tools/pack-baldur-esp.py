@@ -38,10 +38,34 @@ LOW_2G_OUTSIDE_SPANS: tuple[tuple[int, int], ...] = (
     (0xC2200000, 0x15600000),  # 342 MiB (above ramoops 0xC2000000..0xC20C0000 with guard)
     (0xDFE00000, 0x0E200000),  # 226 MiB (0xEE000000..0xF0000000 reserved for 32 MiB ext DP scanout)
 )
+# Verified 2 MiB-aligned free HLOS RAM spans below 4 GiB from live-fdt-24gb.dtb (baldur-memory-24gb.json,
+# SM8850P_24+1024_13): splits 0xC2200000..0xD7800000 around Gunyah hypervisor_extended_heap_region@0xc3dd0000
+# (0xC3DD0000..0xC4800000, no-map), adopting 622 MiB total into XNU VM.
+LOW_2G_OUTSIDE_SPANS_24GB: tuple[tuple[int, int], ...] = (
+    (0x9D000000, 0x02C00000),  # 44 MiB
+    (0xA5A00000, 0x01600000),  # 22 MiB
+    (0xC2200000, 0x01A00000),  # 26 MiB (above ramoops 0xC2000000..0xC20C0000, below hyp_ext_heap 0xC3DD0000)
+    (0xC4800000, 0x13000000),  # 304 MiB (above hyp_ext_heap 0xC3DD0000..0xC4800000, below xbl_ramdump 0xD7800000)
+    (0xDFE00000, 0x0E200000),  # 226 MiB (0xEE000000..0xF0000000 reserved for 32 MiB ext DP scanout)
+)
 EXT_DP_SCANOUT_BASE = 0xEE000000
 EXT_DP_SCANOUT_SIZE = 0x02000000  # 32 MiB: fits 3072x1920x4 (22.5 MiB) & 3840x2160x4 (31.6 MiB)
 
 RAM_PROFILES: dict[int, dict[str, object]] = {
+    24: {
+        # 24 GB TB-323FU (24+1024): low 2 GiB (0x80000000..0x100000000) + high 22 GiB (0x880000000..0xE00000000).
+        # Clean contiguous high-DDR bank above 0x8C0000000 is 21 GiB (0x540000000);
+        # 20.9375 GiB (0x53C000000) managed window leaves 64 MiB top-down headroom for UEFI DXE,
+        # plus 622 MiB adopted from low 2 GiB via darwinboot-memory-outside (~21.54 GiB usable).
+        # Requires matching 24 GB UEFI boot_b (RAM_High_21G @ 0x8C0000000 + 0x540000000, DarwinWindowSizeValid <= 24 GiB).
+        "dts_reg": "<0x8 0xc0000000 0x5 0x40000000>",
+        "dram_size": 0x540000000,
+        "total_dram_size": 0x600000000,
+        "dram_banks": [(0x80000000, 0x80000000), (0x880000000, 0x580000000)],
+        "owned_memory_size": 0x53C000000,
+        "outside": LOW_2G_OUTSIDE_SPANS_24GB,
+        "outside_kept": [(0xC3DD0000, 0x00A30000), (0x8C0000000, 0x140000000), (0xA00000000, 0x400000000)],
+    },
     16: {
         # 16 GB TB-323FU: low 2 GiB (0x80000000..0x100000000) + high 14 GiB (0x880000000..0xC00000000).
         # Clean contiguous high-DDR bank above 0x8C0000000 is 13 GiB (0x340000000);
@@ -83,7 +107,7 @@ def main() -> None:
     ap.add_argument("--volumes-dir", type=Path, default=ROOT / "build/macos-volumes/volumes")
     ap.add_argument("--output", type=Path, default=None)
     ap.add_argument("--ram-gb", type=int, choices=sorted(RAM_PROFILES), default=16,
-                    help="Target TB-323FU RAM variant in GiB (16 = 12.75 GiB window, 12 = 8.75 GiB window)")
+                    help="Target TB-323FU RAM variant in GiB (12 = 8.94 GiB, 16 = 12.94 GiB, 24 = 20.94 GiB main window + low-2G outside)")
     ap.add_argument("--unique-chip-id", default="0000000042414C44")
     ap.add_argument("--reset-after", type=int, default=0, help="Auto-reset seconds (0 = continuous)")
     ap.add_argument("--with", dest="with_drivers", action="append", default=[],
@@ -170,8 +194,9 @@ def main() -> None:
     gop = tomllib.loads((ROOT / "boards/baldur/gop.toml").read_text(encoding="utf-8"))
 
     # Match target RAM variant clean high-DDR span above 0x8C0000000:
-    # - 16 GB: 13 GiB (0x340000000) bank, 12.75 GiB (0x330000000) managed window
-    # - 12 GB:  9 GiB (0x240000000) bank,  8.75 GiB (0x230000000) managed window
+    # - 24 GB: 21 GiB (0x540000000) bank, 20.9375 GiB (0x53C000000) managed window
+    # - 16 GB: 13 GiB (0x340000000) bank, 12.9375 GiB (0x33C000000) managed window
+    # - 12 GB:  9 GiB (0x240000000) bank,  8.9375 GiB (0x23C000000) managed window
     dram_size = int(ram_cfg["dram_size"])
     owned_size = int(ram_cfg["owned_memory_size"])
     board.setdefault("payload", {})["dram_size"] = hex(dram_size)

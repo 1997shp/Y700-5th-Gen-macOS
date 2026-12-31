@@ -10,7 +10,7 @@
 # Compatible with:
 #   - Stock Lenovo ZUI  (15 protected partitions before userdata)
 #   - ColorOS 17 port   (13 protected partitions before userdata)
-#   - 256 GB and 512 GB UFS 4.1 SKUs (4096-byte logical sectors)
+#   - 256 GB, 512 GB, and 1 TB UFS 4.1 SKUs (4096-byte logical sectors)
 #
 # Usage (from Windows CMD via adb):
 #   1. Dry-run preview (default — makes NO changes):

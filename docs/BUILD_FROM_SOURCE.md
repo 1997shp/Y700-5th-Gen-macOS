@@ -90,7 +90,9 @@ python3 firmware/baldur/validate_memory_map.py
 ## 三、编译 SM8850 UEFI（`boot_b` 镜像，仅首次或改动 UEFI 时需要）
 
 ```bash
-bash tools/build-baldur-uefi.sh
+bash tools/build-baldur-uefi.sh               # 16GB (默认)
+bash tools/build-baldur-uefi.sh --ram-gb 12   # 12GB
+bash tools/build-baldur-uefi.sh --ram-gb 24   # 24GB
 ```
 
 输出位于 `build/uefi/`。重打包 `boot-baldur-uefi-v4.img` 时，必须使用目标机本机备份的 `boot_a` 作为底座，再写入 `boot_b`。
@@ -169,14 +171,16 @@ python3 tools/build-baldur-camera.py
 PATH="$(pwd)/build/host-bin:$PATH" python3 tools/build-baldur-project.py
 
 # 3. 完整镜像默认带双语菜单，使用第三节生成的 build/uefi/BaldurButtonsDxe.efi。
-# 打包 1 GiB FAT32 macos_esp 镜像并压缩、生成 SHA-256
-python3 tools/pack-baldur-esp.py
+# 同步打包 12GB / 16GB / 24GB 1 GiB FAT32 macos_esp 镜像并压缩、生成 SHA-256
 mkdir -p build/release
-gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.gz
-sha256sum build/release/baldur-macos-esp.img.gz > build/release/SHA256SUMS.txt
+for ram in 12 16 24; do
+  python3 tools/pack-baldur-esp.py --ram-gb "$ram" --output "build/esp/baldur-macos-esp-${ram}gb.img"
+  gzip -c -1 "build/esp/baldur-macos-esp-${ram}gb.img" > "build/release/baldur-macos-esp-${ram}gb.img.gz"
+done
+(cd build/release && sha256sum baldur-macos-esp-24gb.img.gz baldur-macos-esp-16gb.img.gz baldur-macos-esp-12gb.img.gz > SHA256SUMS.txt)
 ```
 
-12 GB 和 16 GB 完整镜像都包含[图形菜单](DUALBOOT_BOOT_GUI.md)和 `baldur-menu=1`。需要关闭 SDAM2 记忆时，在打包命令中加入 `--without menu-memory`。需要原版 UniXNU 菜单时加入 `--without boot-gui`。仅打包内核、未提供 Project 时沿用 UniXNU。
+12 GB、16 GB 和 24 GB 完整镜像都包含[图形菜单](DUALBOOT_BOOT_GUI.md)和 `baldur-menu=1`（打包时传 `--ram-gb {12|16|24}`）。需要关闭 SDAM2 记忆时，在打包命令中加入 `--without menu-memory`。需要原版 UniXNU 菜单时加入 `--without boot-gui`。仅打包内核、未提供 Project 时沿用 UniXNU。
 
 完成后可按 [docs/FLASHING_AND_DUALBOOT.md](FLASHING_AND_DUALBOOT.md) 或 [docs/AI_WINDOWS_INSTALL_PROMPT.md](AI_WINDOWS_INSTALL_PROMPT.md) 刷入设备。
 
