@@ -43,6 +43,7 @@ case "${0##*/}" in
     if [ "$1" = check ]; then echo "IBootControl: found"; exit 0; fi
     [ -d baldur-arm-once.lock ] || exit 1
     if [ "$3" = 1 ]; then
+      [ "$VERIFY" != unsupported ] || exit 1
       case "$FAULT" in
         exception) echo "Result: Parcel(ffffffff 00000000   '........')" ;;
         malformed) echo "Result: Parcel(00000000 00000000 00000001)" ;;
@@ -83,6 +84,7 @@ case "${0##*/}" in
     if [ "$FAULT" = dry ] && ! grep -q 'i32 0' calls; then cat next; exit 0; fi
     case "$VERIFY" in
       unsupported) echo 0; exit 1 ;;
+      hidl-bootctl) echo "Error getting bootctrl v1.0 module." >&2; exit 1 ;;
       unknown) echo unknown ;;
       stuck) echo 1 ;;
       *) cat next ;;
@@ -282,3 +284,12 @@ manual 1
 grep -q '^dd next=0' calls
 grep -q '^ARMED_OK:' log
 echo "PASS: strict AIDL next-slot query without bootctl"
+
+# KernelSU puts a legacy HIDL v1.0 bootctl in PATH that fails on Android 16
+# AIDL-only ZUXOS; next_slot must fall back to strict AIDL IBootControl.
+mv bootctl.off mock-bootctl
+VERIFY=hidl-bootctl FAULT=none
+manual 1
+grep -q '^dd next=0' calls
+grep -q '^ARMED_OK:' log
+echo "PASS: legacy HIDL bootctl failure falls back to strict AIDL"

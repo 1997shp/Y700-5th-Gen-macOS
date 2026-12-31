@@ -3,21 +3,24 @@
 hal=android.hardware.boot.IBootControl/default
 incomplete=/data/adb/baldur-esp-incomplete
 
-# ro.boot.slot_suffix only describes the running OS. On builds without
-# bootctl, IBootControl AIDL v1 transaction 1 is getActiveBootSlot (NOT 2,
-# getCurrentSlot). Accept only an OK binder status and one 0/1 int32.
+# ro.boot.slot_suffix only describes the running OS. Prefer bootctl when it
+# succeeds; KernelSU bundles a legacy HIDL v1.0 /data/adb/ksu/bin/bootctl in
+# PATH that fails on Android 16 AIDL-only ROMs ("Error getting bootctrl v1.0
+# module."), so fall back to IBootControl AIDL v1 transaction 1
+# (getActiveBootSlot, NOT 2 getCurrentSlot). Accept only an OK binder status
+# and one 0/1 int32.
 next_slot() {
   if command -v bootctl >/dev/null 2>&1; then
-    active=$(bootctl get-active-boot-slot) || return 1
-    case "$active" in 0|1) echo "$active" ;; *) return 1 ;; esac
-  else
-    reply=$(service call "$hal" 1) || return 1
-    case "$(printf '%s' "$reply" | tr -d '[:space:]')" in
-      "Result:Parcel(0000000000000000'........')") echo 0 ;;
-      "Result:Parcel(0000000000000001'........')") echo 1 ;;
-      *) return 1 ;;
-    esac
+    if active=$(bootctl get-active-boot-slot 2>/dev/null); then
+      case "$active" in 0|1) echo "$active"; return 0 ;; *) return 1 ;; esac
+    fi
   fi
+  reply=$(service call "$hal" 1) || return 1
+  case "$(printf '%s' "$reply" | tr -d '[:space:]')" in
+    "Result:Parcel(0000000000000000'........')") echo 0 ;;
+    "Result:Parcel(0000000000000001'........')") echo 1 ;;
+    *) return 1 ;;
+  esac
 }
 
 # Called under the update lock, immediately before a destructive operation.
