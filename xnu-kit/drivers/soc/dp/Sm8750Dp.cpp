@@ -693,12 +693,13 @@ class Sm8750Dp : public IOService {
     const auto &td = engine.trainDiag();
     if (td.valid || td.d0Attempted || td.auxErrors) {
       snprintf(buf, sizeof(buf),
-               "gen=%u idx=%u hp=%u edid=%u phy=%u stm=%u caps=0x%02x/%ukHz/x%u enh=%u eq=%u ds=%u dual_lm=%u wide=%u "
+               "gen=%u idx=%u hp=%u edid=%u phy=%u stm=%u s6=0x%x q=%u caps=0x%02x/%ukHz/x%u enh=%u eq=%u ds=%u dual_lm=%u wide=%u "
                "d0=%u(0x%02x->0x%02x) tr=att:%u/ret:%u/fb:%u/pat:%u/tps1:%u/cr:%u/eq:%u/sw:%u/pe:%u/r:%u->%u/x%u/aux:%u(%u) "
                "f:%02x%02x%02x%02x%02x%02x l:%02x%02x%02x%02x%02x%02x",
                engine.generation(), engine.activeModeIndex(),
                unsigned(engine.lastHotplugStatus()), unsigned(engine.lastEdidStatus()),
                unsigned(engine.lastPhyStage()), unsigned(engine.lastStreamStage()),
+               engine.lastStm6Flags(), engine.quarantined() ? 1u : 0u,
                caps.revision, caps.maxRateKhz, caps.maxLanes,
                caps.enhancedFraming, unsigned(caps.eqPattern), unsigned(caps.downstream),
                engine.dualLmActive(), engine.wideBusActive(),

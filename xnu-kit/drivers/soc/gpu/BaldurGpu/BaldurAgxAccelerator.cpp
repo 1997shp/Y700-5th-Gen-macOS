@@ -69,6 +69,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include "BaldurGpuDiag.h"
 #include "BaldurGlSurface.h"
+#include "BaldurPowerProto.h"
 #include "BaldurRecoveryGuard.h"
 #include <os/cpp_util.h>
 #include <kern/clock.h>

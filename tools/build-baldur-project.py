@@ -297,6 +297,10 @@ _airdrop_pref=/Library/Preferences/com.apple.Sharing
 _music_pref=/Library/Preferences/com.apple.Music
 /usr/bin/defaults read "$_music_pref" noHLS >/dev/null 2>&1 || \
     {{ /usr/bin/defaults write "$_music_pref" noHLS -bool true 2>/dev/null && say "set Music noHLS=true"; }}
+# Pre-create NMAdrenoMetal AIR shader cache with sticky world-writable perms so both _windowserver
+# (UID 88) and console user apps (UID 501) can populate air-v3 subdirectories without EACCES.
+/bin/mkdir -p /private/var/tmp/NMAdrenoMetal.cache/air-v3 2>/dev/null || :
+/bin/chmod 1777 /private/var/tmp/NMAdrenoMetal.cache /private/var/tmp/NMAdrenoMetal.cache/air-v3 2>/dev/null || :
 _bt_skip=/private/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate
 [ -e "$_bt_skip" ] || {{ /bin/mkdir -p /private/etc/bluetool && : > "$_bt_skip" && say "created $_bt_skip"; }}
 _bt_dbg=/Library/Preferences/com.apple.MobileBluetooth.debug
@@ -368,7 +372,7 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
         {{
             echo "=== BALDUR DIAG ($1) ==="
             /bin/date
-            /usr/sbin/sysctl hw.memsize kern.baldur_bootargs 2>&1
+            /usr/sbin/sysctl hw.memsize hw.memsize_usable kern.baldur_bootargs 2>&1
             echo "--- Firmware & libexec ---"
             /bin/ls -la /Library/Firmware/WCN7860 /Library/Firmware/Sm8750Video /Library/Firmware/BaldurAudio /System/Library/Extensions/BaldurMetalGL.bundle/Contents/MacOS /opt/baldur/libexec 2>&1
             echo "--- Launchd jobs ---"
@@ -384,7 +388,7 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             /usr/sbin/ioreg -r -c BaldurVirtualKbdHID -d 3 2>&1 | /usr/bin/head -n 40
             /usr/sbin/ioreg -l -r -c BaldurVkbdCtrlHID -d 2 2>&1 | /usr/bin/grep -v '"Elements" =' | /usr/bin/head -n 35
             echo "--- baldur-osk logs & TCC ---"
-            /usr/bin/sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "SELECT service,client,client_type,auth_value FROM access WHERE client LIKE '%baldur%';" 2>&1 || true
+            /usr/bin/sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "SELECT service,client,client_type,auth_value FROM access WHERE auth_value=2 OR client LIKE '%baldur%';" 2>&1 || true
             for lf in /tmp/baldur-osk*.log; do
                 if [ -f "$lf" ]; then
                     echo ">>> $lf"
@@ -593,6 +597,22 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
     os.chmod(rot_plist, 0o644)
     add(rot_plist, "System/Library/LaunchAgents/org.baldur.sm8750-rotated.plist", 0o644)
     add(ROOT / "tools/baldur-osk/org.baldur.osk.plist", "System/Library/LaunchAgents/org.baldur.osk.plist", 0o644)
+
+    # 13b. NativeMetal GUI session environment (match Apple Silicon: disable incomplete D24S8 so
+    # Chromium/Electron/Skia apps such as QQ & Douyin use Depth32Float_Stencil8 instead of D24S8).
+    nm_env_plist = SEED_DIR / "org.baldur.nativemetal-env.plist"
+    nm_env_plist.write_bytes(
+        plistlib.dumps(
+            {
+                "Label": "org.baldur.nativemetal-env",
+                "ProgramArguments": ["/bin/launchctl", "setenv", "NM_A840_D24S8", "0"],
+                "LimitLoadToSessionType": "Aqua",
+                "RunAtLoad": True,
+            }
+        )
+    )
+    os.chmod(nm_env_plist, 0o644)
+    add(nm_env_plist, "System/Library/LaunchAgents/org.baldur.nativemetal-env.plist", 0o644)
 
     # 14. WCN7860 Wi-Fi LaunchDaemons + airportd kick script (paths rewritten to /opt/baldur/libexec/)
     wifi_install = ROOT / "build/xnu-sm8850/wifi/install"

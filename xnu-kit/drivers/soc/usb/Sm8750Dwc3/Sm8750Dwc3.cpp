@@ -982,7 +982,7 @@ void shellThread(void *, wait_result_t)
 volatile uint32_t gDevicePort = 1u;
 volatile bool gDevicePortChanged = false;
 
-void usbcPublished(void *, void *, IOService *, IONotifier *) { gWake.kick(); }
+bool usbcPublished(void *, void *, IOService *, IONotifier *) { gWake.kick(); return true; }
 
 // ------------------------------------------------------------------------------------------------------- the gadget's Hal
 struct KernelHal {

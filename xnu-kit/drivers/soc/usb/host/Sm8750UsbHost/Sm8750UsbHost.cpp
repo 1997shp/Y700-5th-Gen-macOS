@@ -2651,6 +2651,19 @@ bool baldurReclaimToDevice(uint8_t devicePort)
   return reclaimed;
 }
 
+// ---- the live host session (the switch's "host")
+struct LiveHost {
+  bool active = false;
+  SwitchResult sw;
+  Probe pr;
+  Xhci x;
+  AppleWatch apple;
+  uint64_t nextPoll = 0, start = 0;
+  uint32_t last[16] = {};
+  unsigned changes = 0, sessions = 0;
+};
+LiveHost gLive;
+
 // Glitch-free Device-mode port switch (bottom <-> side) while xHCI is inactive:
 // parks Sm8750Dwc3, flips TLMM GPIO 30, informs Sm8750Dwc3 which UCSI presence resource to watch,
 // then reclaims so the PC enumerates cleanly without touching Host mode.
@@ -2745,19 +2758,6 @@ void loanFailure(const char *step)
   note("usb-a2d loan FAIL step=%s stage=%d now-ms=%llu deadline-ms=%llu [Sm8750UsbLoanA2d]", step,
        sm8750_usbhost_stage, (unsigned long long)nowMs(), (unsigned long long)gLoan.deadline);
 }
-
-// ---- the live host session (the switch's "host")
-struct LiveHost {
-  bool active = false;
-  SwitchResult sw;
-  Probe pr;
-  Xhci x;
-  AppleWatch apple;
-  uint64_t nextPoll = 0, start = 0;
-  uint32_t last[16] = {};
-  unsigned changes = 0, sessions = 0;
-};
-LiveHost gLive;
 
 // Host mode now (the switch, then our probe or Apple's xHCI). False: it did not work and the core is back in device mode.
 bool liveUp(LiveHost &h, uint8_t targetPort = 1u)
@@ -3017,7 +3017,7 @@ void portManager(IOService *self)
   rs.enabled = gArgs.handoff != 0;
   rs.debounceMs = gArgs.debounce;
   rs2.enabled = rs.enabled;
-  rs2.debounceMs = rs.debounce;
+  rs2.debounceMs = rs.debounceMs;
   PortWitnesses w, w2;
   PortView v, v2;
   PortSession session, session2;
@@ -3186,7 +3186,10 @@ void portManager(IOService *self)
         const bool reclaimed = stopped && baldurReclaimToDevice(restoreDevPort);
         const uint64_t downMs = nowMs() - t0;
         gLoan.returned(stopped, stopped, reclaimed);
-        if (reclaimed) gTrace.end();
+        if (reclaimed) {
+          gLoan.disconnected();
+          gTrace.end();
+        }
         rs.done(SwitchAction::toDevice, reclaimed);
         rs2.done(SwitchAction::toDevice, reclaimed);
         IOLockLock(gBaldurPmLock);
@@ -3287,6 +3290,8 @@ void portManager(IOService *self)
           publishLoan(self, gLoan.phase == LoanPhase::device ? "device after a failed start" : "held for the boot guard");
         }
         activeRs.done(SwitchAction::toHost, ok);
+      } else {
+        activeRs.defer(nowMs() + 2000);
       }
     } else if (wantToDevice) {
       const bool stopped = liveDown(gLive);
@@ -3329,7 +3334,8 @@ void portManager(IOService *self)
         }
       } else {
         sideDevGate.reset();
-        if (shouldRetryDeviceReclaim(gDeviceReclaimPending, detached, detached2, gLive.returned)) {
+        const bool liveReturned = (gLoan.phase == LoanPhase::idle || gLoan.phase == LoanPhase::device);
+        if (shouldRetryDeviceReclaim(gDeviceReclaimPending, detached, detached2, liveReturned)) {
           const bool reclaimed = baldurReclaimToDevice(gActiveDevicePort);
           note("the controller asked back again (port %u): %s", gActiveDevicePort, reclaimed ? "device" : "no role");
           if (!reclaimed) devDue = nowMs() + 1000;

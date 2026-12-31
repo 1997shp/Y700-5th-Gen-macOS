@@ -408,7 +408,7 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
         if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
             sm8750_contract_fail(c, SM8750_CONTRACT_CCI, 0); return -1;
         }
-        const unsigned after = c->connector_event ? Sm8750ContractStatus :
+        const unsigned after = c->connector_event ? (unsigned)Sm8750ContractStatus :
                                (c->other_event && c->other_connector) ?
                                    (c->other_then_status = 1, (unsigned)Sm8750ContractOtherStatus) :
                                    (unsigned)Sm8750ContractIdle;

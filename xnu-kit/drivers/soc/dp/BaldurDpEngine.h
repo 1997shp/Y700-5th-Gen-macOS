@@ -312,6 +312,7 @@ class BaldurDpEngine {
   EdidStatus lastEdidStatus() const { return lastEdidStatus_; }
   uint8_t lastPhyStage() const { return lastPhyStage_; }
   uint8_t lastStreamStage() const { return lastStreamStage_; }
+  uint32_t lastStm6Flags() const { return lastStm6Flags_; }
 
   void setManaged(bool enable) { managed_ = enable; }
   void setRgb10(bool enable) { rgb10_ = enable; }
@@ -2236,12 +2237,22 @@ class BaldurDpEngine {
     snap.bpc = tpg ? 8u : dpPixelFormatInfo(plan_.format).bpc;
     snap.srcFormat = tpg ? 0u : plan_.srcFormat;
     refreshActiveTelemetry(snap);
+    lastStm6Flags_ = 0;
+    if (!snap.valid) lastStm6Flags_ |= 1u << 0;
+    if (!snap.mainlinkReady) lastStm6Flags_ |= 1u << 1;
     if (!snap.valid || !snap.mainlinkReady) return false;
     if (!tpg) {
       if (snap.smmu.fsr & kSmmuFsrFaults) {
-        if (!recoverSplashSmmuFaultIfNeeded(snap)) return quarantine();
+        if (!recoverSplashSmmuFaultIfNeeded(snap)) {
+          lastStm6Flags_ |= (1u << 2) | (1u << 6);
+          return quarantine();
+        }
       }
-      if (!snap.intf0FrameDelta || snap.intf0Underrun || !activeScanoutValid()) return false;
+      if (!snap.intf0FrameDelta) lastStm6Flags_ |= 1u << 3;
+      if (snap.intf0Underrun) lastStm6Flags_ |= 1u << 4;
+      const bool scanOk = activeScanoutValid();
+      if (!scanOk) lastStm6Flags_ |= 1u << 5;
+      if (!snap.intf0FrameDelta || snap.intf0Underrun || !scanOk) return false;
     }
     if (busy()) candidate_ = snap;
     else lastActive_ = snap;
@@ -2645,6 +2656,7 @@ class BaldurDpEngine {
   EdidStatus lastEdidStatus_ = EdidStatus::Ok;
   uint8_t lastPhyStage_ = 0;
   uint8_t lastStreamStage_ = 0;
+  uint32_t lastStm6Flags_ = 0;
 };
 
 }  // namespace sm8750dp::baldur
