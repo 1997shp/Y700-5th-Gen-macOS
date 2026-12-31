@@ -22,6 +22,7 @@ Patches `0002`–`0020` below are ported from [`juniorWee/y700-gen5-macos`](http
 | `0015-wait-for-the-gpu-before-a-surface-is-read.patch` | **`ReadWait.h`** (enabled by default; opt-out: `nm-read=0` or `NATIVE_METAL_DISABLE_READ_WAIT=1`): hooks `-[NMV2CommandBuffer waitUntilScheduled]` to wait for GPU completion on IOSurface-writing command buffers before CPU `IOSurfaceLock` readback — fixes CoreGraphics and Safari 2D Canvas (`toDataURL`) readback corruption. Does **not** cover Electron/Chromium (`QQ`) paths that use `addScheduledHandler:`/`IOSurface` cross-process handoff (use `~/Applications/QQ 兼容启动.app` / `/opt/baldur/bin/baldur-qq` if needed) |
 | `0020-read-legacy-stores-and-debug-locations.patch` | Support LLVM `FN_INST_STORE_OLD (24)` typed-pointer stores and skip debug location records `(35)` in `air-to-nir` (`UniXNU/NativeMetal#161`, fixes DaVinci Resolve & legacy Metal shaders) |
 | `0021-default-disable-a840-d24s8.patch` | Default `NM_A840_D24S8` to **OFF** on gen8 (matching Apple Silicon; explicit `NM_A840_D24S8=1` opt-in) so sandboxed App Store / Electron helper processes (`QQ Helper (GPU)`) never advertise `Depth24Stencil8` even if they miss `launchctl setenv` |
+| `0023-fix-bc-tail-mip-copy.patch` | Use the logical mip size for padded 4×4 copies between matching single-block BC1, BC3 or BC7 levels of 2D textures. Preserve all other bounds checks. |
 
 ### Mesa IR3 Compiler Patches (`mesa/`)
 
