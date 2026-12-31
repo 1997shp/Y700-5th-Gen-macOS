@@ -208,6 +208,7 @@ AGXAccelerator::start(IOService * provider)
 
 extern "C" {
 bool opd2515_gpu_agx_up(void);
+bool opd2515_gpu_wait_if_recovering(uint32_t maxMs);
 void opd2515_gpu_agx_status(uint32_t * lost, uint32_t * back, uint32_t * issued, uint32_t * retired);
 int opd2515_gpu_wait(uint32_t fence, uint32_t ms);
 IOReturn baldur_gpu_set_ceiling(uintptr_t client, uintptr_t khz);
@@ -231,6 +232,7 @@ baldur_gpu_platform_function(const OSSymbol * functionName,
 			*result = kIOReturnBadArgument;
 			return true;
 		}
+		(void)opd2515_gpu_wait_if_recovering(3000u);
 		if (!opd2515_gpu_agx_up()) {
 			*result = kIOReturnNotReady;
 			return true;
@@ -247,11 +249,6 @@ baldur_gpu_platform_function(const OSSymbol * functionName,
 			*result = kIOReturnBadArgument;
 			return true;
 		}
-		if (!opd2515_gpu_agx_up()) {
-			*static_cast<IOReturn *>(param3) = kIOReturnNotReady;
-			*result = kIOReturnSuccess;
-			return true;
-		}
 		const uint32_t fence = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param1));
 		const uint64_t deadlineAbs = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param2));
 		uint32_t waitMs = 2000u;
@@ -266,6 +263,7 @@ baldur_gpu_platform_function(const OSSymbol * functionName,
 				waitMs = remMs > 2000ull ? 2000u : (remMs < 1ull ? 1u : static_cast<uint32_t>(remMs));
 			}
 		}
+		// Let opd2515_gpu_wait() block across transient hang recovery instead of short-circuiting.
 		if (opd2515_gpu_wait(fence, waitMs) == 0) {
 			*static_cast<IOReturn *>(param3) = kIOReturnSuccess;
 		} else {
@@ -2067,6 +2065,8 @@ AGXDeviceUserClient::mount(void)
 	if (agx_clients_lock_get() == NULL) {
 		return kIOReturnNoMemory;
 	}
+	// Do not bind a client permanently to the skeleton userclient if a transient hang recovery is in flight.
+	(void)opd2515_gpu_wait_if_recovering(3000u);
 	IOLockLock(agx_clients_lock);
 	if (agx_a840.up()) {
 		gpu_ = &agx_a840;
@@ -3976,7 +3976,9 @@ AGXDeviceUserClient::glBrokerAttach(IOExternalMethodArguments * arguments)
 		r = kIOReturnNoResources;
 	} else {
 		BaldurGlSurfaceEntry * e = &agx_gl_surfs[idx];
-		if ((clientGen == 0ULL || glBrokerSlotRefs_[idx] == 0u) && glBrokerSlotRefs_[idx] < 255u) {
+		const bool addBrokerRef = (clientGen == 0ULL || glBrokerSlotRefs_[idx] == 0u) && glBrokerSlotRefs_[idx] < 255u;
+		const bool prevAttached = e->clientAttached;
+		if (addBrokerRef) {
 			glBrokerSlotRefs_[idx]++;
 			e->brokerRefs++;
 		}
@@ -4025,6 +4027,15 @@ AGXDeviceUserClient::glBrokerAttach(IOExternalMethodArguments * arguments)
 				if (r == kIOReturnSuccess) {
 					OSAddAtomic(2, &agx_gl_surf_ports);
 				}
+			}
+		}
+		if (r != kIOReturnSuccess) {
+			if (addBrokerRef) {
+				if (glBrokerSlotRefs_[idx] > 0u) glBrokerSlotRefs_[idx]--;
+				if (e->brokerRefs > 0u) e->brokerRefs--;
+			}
+			if (e->brokerRefs == 0u) {
+				e->clientAttached = prevAttached;
 			}
 		}
 	}
