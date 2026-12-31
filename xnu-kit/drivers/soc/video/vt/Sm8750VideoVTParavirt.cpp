@@ -198,12 +198,20 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     size = size < FirstSendBytes ? FirstSendBytes : (size + page_size - 1) & ~uint64_t(page_size - 1);
     if (size > MaxSendBytes + page_size) { droidvm_vtpv_buffer_fail = 5; return kIOReturnNoMemory; }
     if (!queue) {
-        queue = IOSharedDataQueue::withCapacity(QueueBytes);
-        if (!queue) { droidvm_vtpv_buffer_fail = 1; return kIOReturnNoMemory; }
-        IOMemoryDescriptor *memory = queue->getMemoryDescriptor();
-        queueMap = memory ? memory->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
+        IOSharedDataQueue *newQueue = IOSharedDataQueue::withCapacity(QueueBytes);
+        if (!newQueue) { droidvm_vtpv_buffer_fail = 1; return kIOReturnNoMemory; }
+        IOMemoryDescriptor *memory = newQueue->getMemoryDescriptor();
+        IOMemoryMap *newMap = memory ? memory->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
         OSSafeReleaseNULL(memory);
-        if (!queueMap) { droidvm_vtpv_buffer_fail = 2; return kIOReturnNoMemory; }
+        if (!newMap) {
+            OSSafeReleaseNULL(newQueue);
+            droidvm_vtpv_buffer_fail = 2;
+            return kIOReturnNoMemory;
+        }
+        IOLockLock(sendLock);
+        queue = newQueue;
+        queueMap = newMap;
+        IOLockUnlock(sendLock);
     }
     if (!send || size > capacity) {
         IOBufferMemoryDescriptor *buffer =
@@ -351,7 +359,9 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
         result = buffers(FirstSendBytes, out);
     }
     if (queue) {
-        queue->setNotificationPort(port);
+        IOLockLock(sendLock);
+        if (queue) queue->setNotificationPort(port);
+        IOLockUnlock(sendLock);
         result = kIOReturnSuccess;
     }
     IOLockUnlock(lock);

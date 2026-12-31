@@ -1006,6 +1006,7 @@ class Sm8750Bluetooth : public IOService {
   static void thread(void *self, wait_result_t);
   IOLock *fLock = nullptr;
   bool fWant = false, fSuspended = false, fUartSuspended = false, fJoined = false;
+  bool fWorkerStarted = false, fStopping = false, fWorkerExited = false;
   unsigned fRuns = 0;
   bool fTransport = false, fPowerRequest = false;
   int fBootError = EAGAIN;
@@ -1074,18 +1075,37 @@ bool Sm8750Bluetooth::start(IOService *provider)
     if (fTransport) transportResult();
     return true;
   }
+  fWorkerStarted = true;
   thread_deallocate(t);
   return true;
 }
 
 void Sm8750Bluetooth::stop(IOService *provider)
 {
+  __atomic_store_n(&gAbort, true, __ATOMIC_RELEASE);
+  if (fLock) {
+    IOLockLock(fLock);
+    fStopping = true;
+    fUartIrq.kick();
+    while (fWorkerStarted && !fWorkerExited) {
+      IOLockSleep(fLock, &fWorkerExited, THREAD_UNINT);
+    }
+    IOLockUnlock(fLock);
+  }
   fUartIrq.destroy();
   if (fTransport) qbt_transport_unregister_sysctls();
   if (fShim) {
     fShim->~BaldurBtHciShim();
     IOFreeData(fShim, sizeof(BaldurBtHciShim));
     fShim = nullptr;
+  }
+  if (fRadio) {
+    fRadio->terminate(kIOServiceSynchronous);
+    OSSafeReleaseNULL(fRadio);
+  }
+  if (fLock) {
+    IOLockFree(fLock);
+    fLock = nullptr;
   }
   IOService::stop(provider);
 }
@@ -1116,6 +1136,12 @@ void Sm8750Bluetooth::thread(void *self, wait_result_t)
   thread_set_thread_name(current_thread(), "sm8750-bt");
   auto *me = static_cast<Sm8750Bluetooth *>(self);
   if (me->openEndpoint()) me->run();
+  if (me->fLock) {
+    IOLockLock(me->fLock);
+    me->fWorkerExited = true;
+    IOLockWakeup(me->fLock, &me->fWorkerExited, false);
+    IOLockUnlock(me->fLock);
+  }
 }
 
 // The service's name is the actual IOServiceNameMatching contract in 26C5035r.
@@ -1588,8 +1614,8 @@ void Sm8750Bluetooth::run()
   survey();
   IOLockLock(fLock);
   fWant = !fSuspended;
-  for (;;) {
-    while (fSuspended || (!fWant && !fPowerRequest && (!fTransport || fBootError))) {
+  while (!fStopping) {
+    while (!fStopping && (fSuspended || (!fWant && !fPowerRequest && (!fTransport || fBootError)))) {
       if (fTransport && !qbt_transport_active()) {
         if (fSessionActive) {
           fShim->resetSession();
@@ -1599,6 +1625,7 @@ void Sm8750Bluetooth::run()
       }
       IOLockSleep(fLock, &fWant, THREAD_UNINT);
     }
+    if (fStopping) break;
     if (fWant) {
       fWant = false;
       fPowerRequest = false;
@@ -1611,34 +1638,39 @@ void Sm8750Bluetooth::run()
       transportResult();
     }
     bool slept = false, fastYield = false;
-    if (fTransport && !fBootError && gB.up && !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE)) {
+    if (!fStopping && fTransport && !fBootError && gB.up && !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE)) {
       const uint32_t obs = fUartIrq.wake.load();
       const uint64_t rxBefore = gB.port.rxBytes, txBefore = fTxPackets, shimBefore = fShimRxDelivered;
       pump();
-      const bool rxPending = (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
-      const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
-      const bool attached = qbt_transport_active();
-      const bool txWork = attached && fShim->hasTxWork();
-      const bool idle = !fWant && !fPowerRequest && !fSuspended && !fBootError &&
-                        !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE) &&
-                        !gB.port.rawHave && !qbt_transport_tx_pending() &&
-                        !txWork && !fShim->hasDrainableRx() && !drainPending;
-      slept = fUartIrq.sleepIfIdle(idle, obs, rxPending);
-      const bool rxNow = !slept && !fSuspended && gB.uart.clocked &&
-                         (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
-      // Never put stalled/backpressured shim RX buffers into fastYield: let IOSleep(1) pace retries.
-      fastYield = !slept && (gB.port.rxBytes != rxBefore || fTxPackets != txBefore ||
-                             fShimRxDelivered != shimBefore || txWork ||
-                             fWant || fPowerRequest || fSuspended ||
-                             fUartIrq.wake.load() != obs ||
-                             (rxNow && gB.port.rawHave < gB.port.rawCap));
+      // pump() may have torn down the UART clocks (safeOff) on H4 TX failure: never touch SE MMIO unclocked.
+      if (!fStopping && !fBootError && gB.up && gB.uart.clocked && !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE)) {
+        const bool rxPending = (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
+        const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
+        const bool attached = qbt_transport_active();
+        const bool txWork = attached && fShim->hasTxWork();
+        const bool idle = !fWant && !fPowerRequest && !fSuspended && !fBootError && !fStopping &&
+                          !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE) &&
+                          !gB.port.rawHave && !qbt_transport_tx_pending() &&
+                          !txWork && !fShim->hasDrainableRx() && !drainPending;
+        slept = fUartIrq.sleepIfIdle(idle, obs, rxPending);
+        const bool rxNow = !slept && !fSuspended && !fStopping && gB.uart.clocked &&
+                           (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
+        // Never put stalled/backpressured shim RX buffers into fastYield: let IOSleep(1) pace retries.
+        fastYield = !slept && (gB.port.rxBytes != rxBefore || fTxPackets != txBefore ||
+                               fShimRxDelivered != shimBefore || txWork ||
+                               fWant || fPowerRequest || fSuspended || fStopping ||
+                               fUartIrq.wake.load() != obs ||
+                               (rxNow && gB.port.rawHave < gB.port.rawCap));
+      }
     }
-    if (!slept) {
+    if (!slept && !fStopping) {
       IOLockUnlock(fLock);
       if (!fastYield) IOSleep(1);  // GeniUart.h polled fallback if IRQ unattached, draining TX, or RX-backpressured
       IOLockLock(fLock);
     }
   }
+  if (gB.up) tearDownRadio(ENETDOWN);
+  IOLockUnlock(fLock);
 }
 
 void Sm8750Bluetooth::tearDownRadio(int err)

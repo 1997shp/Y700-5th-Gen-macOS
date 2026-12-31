@@ -937,7 +937,9 @@ static void worker(void *, wait_result_t) {
                 {},
             };
             for (unsigned i = 0; i < 16; ++i) keyOther.status[i] = observationOther.status[i];
-            notifyUsbc = usbcWakeTracker.observe(key) || usbcWakeTrackerOther.observe(keyOther);
+            const bool n1 = usbcWakeTracker.observe(key);
+            const bool n2 = usbcWakeTrackerOther.observe(keyOther);
+            notifyUsbc = n1 || n2;
         }
         if (notifyUsbc) {
             IOLockUnlock(runtime.lock);

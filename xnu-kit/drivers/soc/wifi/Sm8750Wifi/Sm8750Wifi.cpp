@@ -3332,6 +3332,13 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
 // are disabled, and WLAN_EN goes low with PERST# asserted. Nothing is brought back on the wake.
 PowerState gPowerStorage;       // the rails and pins as level 2 left them: what safeOff needs, from any thread
 volatile uint32_t gSleeps, gWakes;   // system sleeps and wakes seen with the radio kept on (level 8)
+int gParkWakeEvent;
+inline void wifiWakeParked() { thread_wakeup(reinterpret_cast<event_t>(&gParkWakeEvent)); }
+inline void wifiParkWaitMs(unsigned ms)
+{
+  assert_wait_timeout(reinterpret_cast<event_t>(&gParkWakeEvent), THREAD_UNINT, ms, NSEC_PER_MSEC);
+  (void)thread_block(THREAD_CONTINUE_NULL);
+}
 PowerState *gPowerState;
 Options gPowerOptions;
 bool gRadioStopped;
@@ -3346,6 +3353,7 @@ void stopRadio(const char *why)
   profileClear();   // the join profile does not outlive the radio
   gStopWhy = why;
   __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
+  wifiWakeParked();
   const uint64_t deadline = nowMs() + 2500;   // level 7's fast teardown (each answer 300 ms) fits in it
   while (gLinkRunning && nowMs() < deadline) IOSleep(10);
   note("%s: stopping the radio (the ladder's thread %s)", why, gLinkRunning ? "did not finish in 2.5 s" : "is done");
@@ -3706,6 +3714,7 @@ extern "C" int sm8750_wifi_user_control(uint32_t operation)
     if (!alreadyNative || operation == SM8750_WIFI_USER_OFF) gJoinRequest.cancel();
   }
   IOLockUnlock(gProfileLock);
+  wifiWakeParked();
   note("Sm8750WifiPowerLifecycleV1 request %s serial %u: power %u, join %u, cycle %u",
        operation == SM8750_WIFI_USER_LEAVE ? "leave" : operation == SM8750_WIFI_USER_ON ? "on" : "off",
        WifiUserControl::serial(w), WifiUserControl::power(w) ? 1u : 0u, (w & WifiUserControl::kJoin) ? 1u : 0u,
@@ -4046,7 +4055,7 @@ bool level8Event(uint32_t id, const uint8_t *payload, uint32_t length);
 enum : uint32_t { kBgScanNone = 0, kBgScanArmed, kBgScanSent, kBgScanOver };
 uint32_t gBgScan, gBgScanIdNow, gBgScanSeed, gBgScanCount;
 bool gBgScanDone, gBgScanRefused;
-uint64_t gBgScanAt, gBgScanNext, gBgScanDueSince, gLastTrafficUs;
+uint64_t gBgScanAt, gBgScanGoodAt, gBgScanNext, gBgScanDueSince, gLastTrafficUs;
 uint32_t gBgScanLastS;
 // 2026-11-23 (20261123-wifi-rejoin/ANALYSIS.md, Sm8750WifiScanExpireV1): an idle background scan (no station) ends its round
 // with scanExpire; the access point of an association that ended by itself is its suspect, and until gBgScanQuickUntil the
@@ -6649,13 +6658,15 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
     // the boot's whole list)
     // (a list that began with more than the fast pass's one seeded entry is published refreshed even when it did not grow: its
     // entries' signals and ages are the scan's; and one that forgot a network is published, so that airportd stops seeing it)
-    const bool publish = gBgScanDone && !gBgScanRefused && (gLink.scan.count > gBgScanSeed || gBgScanSeed > 1 || expired);
+    const bool scanGood = gBgScanDone && !gBgScanRefused;
+    if (scanGood) gBgScanGoodAt = now;
+    const bool publish = scanGood && (gLink.scan.count > gBgScanSeed || gBgScanSeed > 1 || expired);
     note("level 7: the background scan %s after %llu ms: %u network(s) in the list (%u before it), %s",
          gBgScanRefused ? "was refused at its start" : gBgScanDone ? "ended" : stopping ? "was cut short by the stop" : "ran out of time",
          (unsigned long long)(now - gBgScanAt), gLink.scan.count, gBgScanSeed,
          publish ? "published" : "not published: the list published before stays");
     if (publish) publishScan(owner, gLink.scan, gArgs.bssid != 0);
-    liveBgEnded(gBgScanDone && !gBgScanRefused);
+    liveBgEnded(scanGood);
   }
 }
 
@@ -6687,7 +6698,7 @@ __attribute__((noinline)) void liveScanTurn(IOService *owner, uint64_t now, bool
     break;
   case kLiveArmBg:
     if (liveScanCanUseCache(gSta.step == kStaAssociated, bgScanTrafficBusy(nowUs(), gLastTrafficUs),
-                            gLink.scan.count, now, gBgScanAt)) {
+                            gLink.scan.count, now, gBgScanGoodAt)) {
       liveBgEnded(true);
       note("level 7: Sm8750WifiLiveScanV1 ask %u: every network: served from fresh scan cache (%u network(s), active traffic)",
            asked, gLink.scan.count);
@@ -7925,6 +7936,7 @@ IOReturn Sm8750Wifi::setPowerState(unsigned long state, IOService *)
     }
     if (state == sm8750power::kOn && gSleeps != gWakes) {
       __atomic_store_n(&gWakes, __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+      wifiWakeParked();
       IOLog("Sm8750Wifi: power: the wake (%u): the ladder brings the radio up again (the restart)\n", gWakes);
     }
     return sm8750power::kAckNow;
@@ -8445,7 +8457,7 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
       break;
     }
     if (userParked && !WifiUserControl::power(gUserControl.read()) &&
-        !__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST)) { IOSleep(20); continue; }
+        !__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST)) { wifiParkWaitMs(500); continue; }
     if (__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST)) {
       if (!parked) {
         if (chipOn) {
@@ -8474,7 +8486,7 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
           parked = false;
           continue;
         }
-        if (!WifiUserControl::power(gUserControl.read())) { IOSleep(20); continue; }
+        if (!WifiUserControl::power(gUserControl.read())) { wifiParkWaitMs(500); continue; }
         woke = true;
         break;
       }
@@ -8486,7 +8498,7 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
       }
       if (!untilWake && nowMs() >= until) break;
     }
-    IOSleep(50);
+    wifiParkWaitMs(200);
   }
   if (gRadioStopped) {   // a shutdown that came with the wake: no pass begins (review F6)
     if (__atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
