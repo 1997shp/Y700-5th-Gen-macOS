@@ -201,6 +201,11 @@ def check_ram_sku_filename(uefi_path: Path, ram_gb: Optional[int]) -> None:
     if ram_gb is None:
         return
     name = uefi_path.name.lower()
+    # build-baldur-uefi.sh leaves these two 16 GB outputs unsuffixed.
+    if ram_gb != 16 and name in ("baldur-uefi-kernel.img", "boot-baldur-uefi-v4.img"):
+        raise SystemExit(
+            f"RAM SKU MISMATCH: --ram-gb {ram_gb} specified, but '{uefi_path.name}' is the default 16GB output."
+        )
     for sku in SUPPORTED_RAM_GB:
         if sku == ram_gb:
             continue
