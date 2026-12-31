@@ -38,6 +38,11 @@ mv() {
 }
 service() {
   [ -d "$SIM/baldur-arm-once.lock" ] || exit 2
+  if [ "$3" = 1 ]; then
+    [ "$FAULT" != unknown ] || return 1
+    printf "Result: Parcel(\t00000000 0000000%s   '........')\n" "$(cat "$SIM/next")"
+    return 0
+  fi
   echo "slot $5" >> "$SIM/calls"
   if [ "$5" = 1 ]; then
     [ -f "$SIM/dualboot_bootmenu_disable" ] && [ -d "$SIM/EFI" ] || exit 2
