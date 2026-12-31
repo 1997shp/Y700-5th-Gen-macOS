@@ -361,10 +361,12 @@ class Sm8750Dp : public IOService {
     if (!self || !self->baldurMode || !self->queueLock) return kIOReturnSuccess;
     auto *pmNote = static_cast<IOPowerStateChangeNotification *>(messageArgument);
     sm8750dp::baldur::DpPmCallbackAction act{};
+    bool kick = false;
     switch (messageType) {
       case kIOMessageSystemWillSleep:
         IOLockLock(self->queueLock);
         act = self->sleepPm.onWillSleep(pmNote ? pmNote->powerRef : nullptr, self->lastLinkActive);
+        kick = act.kickWorker;
         IOLockUnlock(self->queueLock);
         if (act.needAck && pmNote) pmNote->returnValue = sm8750dp::baldur::BaldurDpSleep::kSleepAckUs;
         break;
@@ -372,13 +374,15 @@ class Sm8750Dp : public IOService {
       case kIOMessageSystemHasPoweredOn:
         IOLockLock(self->queueLock);
         act = self->sleepPm.onWake();
+        // Drain any hotplug, initial survey, or display catchup queued while sleeping.
+        kick = act.kickWorker || self->portQueue.pending() || self->initialSurveyPending || self->displayCatchupPending;
         IOLockUnlock(self->queueLock);
         break;
       default:
         return kIOReturnSuccess;
     }
     if (act.staleRef) acknowledgeSleepWakeNotification(act.staleRef);
-    if (act.kickWorker && self->workCall) thread_call_enter(self->workCall);
+    if (kick && self->workCall) thread_call_enter(self->workCall);
     return kIOReturnSuccess;
   }
 
@@ -1042,6 +1046,13 @@ class Sm8750Dp : public IOService {
 
   void stop(IOService *provider) override
   {
+    if (sleepNotifier) {
+      sleepNotifier->remove();
+      sleepNotifier = nullptr;
+    }
+    if (workCall) {
+      thread_call_cancel_wait(workCall);
+    }
     if (baldurMode && engineAttached && workLock && queueLock) {
       IOLockLock(workLock);
       const uint32_t gen = engine.generation();

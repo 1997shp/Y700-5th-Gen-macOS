@@ -150,6 +150,7 @@ baldurpanel::PanelSleep<Hardware> gPanel(gHardware);
 class BaldurPanel : public IOService {
     OSDeclareDefaultStructors(BaldurPanel)
     IOLock *lock = nullptr;
+    bool stopped = false;
     bool watchOptIn = false;
     baldurpanel::HealthWatch healthWatch{};
     void release();
@@ -158,6 +159,7 @@ class BaldurPanel : public IOService {
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    void free() override;
     IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 };
 OSDefineMetaClassAndStructors(BaldurPanel, IOService)
@@ -190,9 +192,15 @@ bool BaldurPanel::start(IOService *provider)
 
 void BaldurPanel::release()
 {
-    gHardware.close();
-    if (lock) IOLockFree(lock);
-    lock = nullptr;
+    if (lock) {
+        IOLockLock(lock);
+        stopped = true;
+        gHardware.close();
+        IOLockUnlock(lock);
+    } else {
+        stopped = true;
+        gHardware.close();
+    }
 }
 
 void BaldurPanel::stop(IOService *provider)
@@ -202,10 +210,24 @@ void BaldurPanel::stop(IOService *provider)
     IOService::stop(provider);
 }
 
+void BaldurPanel::free()
+{
+    if (lock) {
+        IOLockFree(lock);
+        lock = nullptr;
+    }
+    IOService::free();
+}
+
 // kIOReturnIOError either way makes NativeGopDisplay ask for the wake once more or keep to the backlight.
 IOReturn BaldurPanel::power(bool on)
 {
+    if (!lock) return kIOReturnOffline;
     IOLockLock(lock);
+    if (stopped) {
+        IOLockUnlock(lock);
+        return kIOReturnOffline;
+    }
     const uint32_t before = gPanel.failures;
     const bool done = on ? gPanel.up() : gPanel.down();
     const uint32_t steps = gPanel.failures - before;
