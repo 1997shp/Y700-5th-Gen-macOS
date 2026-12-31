@@ -160,6 +160,7 @@ docker run --rm \
     fd=Build/baldurPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
     shim=Build/baldurPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd-bootshim
     test "$(stat -c %s "$fd")" -eq $((0x300000))
+    cp Build/baldurPkg/DEBUG_CLANGPDB/AARCH64/BaldurButtonsDxe.efi /work/BaldurButtonsDxe.efi
     cp "$fd" "/work/SILICIUM_UEFI${RAM_SUFFIX}.fd"
     cp "$shim" "/work/SILICIUM_UEFI${RAM_SUFFIX}.fd-bootshim"
     sha256sum "/work/SILICIUM_UEFI${RAM_SUFFIX}.fd" "/work/SILICIUM_UEFI${RAM_SUFFIX}.fd-bootshim"

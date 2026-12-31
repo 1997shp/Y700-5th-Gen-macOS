@@ -136,7 +136,7 @@ adb push baldur-set-tries1 baldur-arm-once.sh /data/local/tmp/ && adb shell "su 
 
 `--require-sync` 用于拒绝不会检查 GPT 同步和关闭错误的旧工具。若出现用法提示，请更新工具，切勿删除参数重试。预检成功只输出当前启动盘路径。工具先确认 `boot_a`、`boot_b` 是同一启动盘上的不同块设备，再读取 `xbl_b`、`xbl_config_b`、`uefi_b`、`abl_b`、`tz_b`、`init_boot_b` 各自开头最多 1 MiB。缺失、无法完整读取、小于 4 KiB、样本全零或全为 `0xff` 都会中止。**抽样无法证明固件版本匹配或一定能启动。** 失败时请留在 Android 排查，切勿跳过检查。
 
-7. 按下节更新 `macos_esp`，确认单次启动设置成功后再重启进入 macOS 27.3。首次启动会自动跳过设置向导并登录默认账户（用户名：`baldur`，密码：`baldur`）。
+7. 按下节更新 `macos_esp`，确认单次启动设置成功后再重启，从图形菜单选择 macOS 27.3。首次启动会自动跳过设置向导并登录默认账户（用户名：`baldur`，密码：`baldur`）。
 
 ---
 
@@ -164,6 +164,8 @@ ESP 验证完成并再次通过固件预检后，脚本请求切 B、刷新缓�
 ```bat
 adb reboot
 ```
+
+使用内置图形菜单的镜像时，首次启动默认选中 Android。**在 8 秒内按音量键暂停倒计时，选中 macOS 后短按电源键确认。** 此后默认选中上次手动确认的系统。macOS 正常重启可回到菜单。若希望每次从 Android 重启也显示菜单，请安装 [KernelSU 自动预置模块](DUALBOOT_BOOT_GUI.md)。
 
 ### 切槽失败时的处理
 

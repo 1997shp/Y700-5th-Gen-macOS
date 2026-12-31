@@ -168,12 +168,15 @@ python3 tools/build-baldur-camera.py
 # 2. 构建 Project APFS 叠加镜像 (scratch-project.img)
 PATH="$(pwd)/build/host-bin:$PATH" python3 tools/build-baldur-project.py
 
-# 3. 打包 1 GiB FAT32 macos_esp 镜像并压缩、生成 SHA-256
+# 3. 完整镜像默认带双语菜单，使用第三节生成的 build/uefi/BaldurButtonsDxe.efi。
+# 打包 1 GiB FAT32 macos_esp 镜像并压缩、生成 SHA-256
 python3 tools/pack-baldur-esp.py
 mkdir -p build/release
 gzip -c -1 build/esp/baldur-macos-esp.img > build/release/baldur-macos-esp.img.gz
 sha256sum build/release/baldur-macos-esp.img.gz > build/release/SHA256SUMS.txt
 ```
+
+12 GB 和 16 GB 完整镜像都包含[图形菜单](DUALBOOT_BOOT_GUI.md)和 `baldur-menu=1`。需要关闭 SDAM2 记忆时，在打包命令中加入 `--without menu-memory`。需要原版 UniXNU 菜单时加入 `--without boot-gui`。仅打包内核、未提供 Project 时沿用 UniXNU。
 
 完成后可按 [docs/FLASHING_AND_DUALBOOT.md](FLASHING_AND_DUALBOOT.md) 或 [docs/AI_WINDOWS_INSTALL_PROMPT.md](AI_WINDOWS_INSTALL_PROMPT.md) 刷入设备。
 
