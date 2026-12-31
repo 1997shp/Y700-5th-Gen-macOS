@@ -54,6 +54,8 @@ static uint64_t relinkAt, relinkMs; // UCSI quarantine recovery
 static uint32_t relinks;
 static IOLock *snapshotLock;
 static Sm8750UsbcObservation observation;
+static Sm8750UsbcObservation observationOther;
+static uint32_t otherPresenceWord;
 static uint32_t observationGeneration;
 static uint32_t observationPD;
 // The charge pump driver's side (PumpLink.h). The wake-up is set without a lock, so the pump can attach before this
@@ -80,6 +82,7 @@ struct PenLinkState {
 static PenLinkState penLink;
 static baldurpower::UsbcWakeSlot usbcWake;
 static baldurpower::UsbcWakeTracker usbcWakeTracker;
+static baldurpower::UsbcWakeTracker usbcWakeTrackerOther;
 // While a pump session is wanted or closing the battery manager is read this often: the session takes the gauge
 // on its 250 ms tick (sc8547a's attach work) and counts a reading older than 1 s as failed.
 constexpr uint64_t pumpPeriodMs = 250;
@@ -93,6 +96,21 @@ extern "C" void sm8750_usbc_observation(Sm8750UsbcObservation *out) {
     IOLockLock(lock);
     if (runtime.up && (baldurMode || pd == observationPD)) *out = observation;
     IOLockUnlock(lock);
+}
+
+extern "C" void sm8750_usbc_observation_other(Sm8750UsbcObservation *out) {
+    IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
+    *out = {};
+    if (!lock) return;
+    uint32_t pd = 1;
+    if (!baldurMode && sm8750_qrtr_charger_pd(&pd) != pdUp) return;
+    IOLockLock(lock);
+    if (runtime.up && (baldurMode || pd == observationPD)) *out = observationOther;
+    IOLockUnlock(lock);
+}
+
+extern "C" uint32_t sm8750_usbc_other_presence(void) {
+    return __atomic_load_n(&otherPresenceWord, __ATOMIC_ACQUIRE);
 }
 
 // Every field, so a change of any reaches the other side: a field added to ChargePump.h is added here too.
@@ -360,6 +378,19 @@ static void connector(uint64_t now) {
     if (status && c.pdos)
         runtime.service->setProperty("SourcePDOs", c.source_pdo, c.pdos*sizeof(c.source_pdo[0]));
     else runtime.service->removeProperty("SourcePDOs");
+    if (c.cap_connectors > 1 && c.other_connector) {
+        const bool otherFresh = c.other_valid && !c.notify_pending &&
+            now >= c.other_updated_ms && (now - c.other_updated_ms) <= SM8750_CONTRACT_FRESH_MS;
+        number("OtherConnectorNumber", c.other_connector);
+        flag("OtherConnectorStatusKnown", otherFresh);
+        if (otherFresh) {
+            flag("OtherUSBConnected", c.other_connected != 0);
+            flag("OtherUSBSink", c.other_connected && c.other_sink);
+        } else {
+            runtime.service->removeProperty("OtherUSBConnected");
+            runtime.service->removeProperty("OtherUSBSink");
+        }
+    }
 }
 static void sample(uint64_t now) {
     PbmState &b = session.battery;
@@ -694,7 +725,7 @@ static void pump(uint64_t now) {
         if (slow) s.slowRefresh = now + 60000;
     }
     const bool useUcsi = !baldurMode || baldurUcsi;
-    if (useUcsi && now >= s.contractRefresh) {
+    if (useUcsi && (now >= s.contractRefresh || (c.initialized && c.cap_connectors > 1 && c.other_connector && !c.other_valid && !c.other_event && c.stage == Sm8750ContractIdle))) {
         sm8750_contract_refresh(&c); s.contractRefresh = now + 5000;
     }
     /* One UCSI transport timeout quarantines the contract until the link is
@@ -782,20 +813,36 @@ static void feedPump(uint64_t now) {
     if (changed) wakePump();
 }
 
-// The port for Sm8750Dwc3 (UsbcPresence), after each pass: a committed status stands until a failure, a link change or a change
-// indication invalidates it, so a refresh or a repeated reply leaves the word as it is.
+// The ports for Sm8750Dwc3 (UsbcPresence / UsbcPresence2), after each pass: a committed status stands until a
+// failure, a link change or a change indication invalidates it, so a refresh or a repeated reply leaves the word as it is.
 static void publishPresence() {
-    static uint32_t *word;
-    if (!word) {
-        const uint32_t unknown = 0;
+    static UsbcPort *port;
+    static UsbcPort *port2;
+    if (!port) {
+        const UsbcPort unknown = {};
         OSData *d = OSData::withBytes(&unknown, sizeof unknown);
         if (!d) return;
-        word = static_cast<uint32_t *>(const_cast<void *>(d->getBytesNoCopy()));
+        port = static_cast<UsbcPort *>(const_cast<void *>(d->getBytesNoCopy()));
         IOService::publishResource(UsbcPresence::kResource, d);
         d->release();
     }
     const Sm8750ChargeContract &c = session.contract;
-    __atomic_store_n(word, UsbcPresence::next(*word, c.status_valid, c.connected), __ATOMIC_RELEASE);
+    if (!port2 && (c.cap_connectors > 1 || c.connector == 2)) {
+        const UsbcPort unknown2 = {};
+        if (OSData *d2 = OSData::withBytes(&unknown2, sizeof unknown2)) {
+            port2 = static_cast<UsbcPort *>(const_cast<void *>(d2->getBytesNoCopy()));
+            IOService::publishResource(UsbcPresence::kResource2, d2);
+            d2->release();
+        }
+    }
+    const auto phys = UsbcPresence::mapPhysical(
+        c.connector, c.status_valid != 0, c.connected != 0,
+        c.other_valid != 0, c.other_connected != 0);
+    port->publish(UsbcPresence::next(port->read(), phys.port1Valid, phys.port1Connected));
+    if (port2) port2->publish(UsbcPresence::next(port2->read(), phys.port2Valid, phys.port2Connected));
+    const uint32_t prevOther = __atomic_load_n(&otherPresenceWord, __ATOMIC_RELAXED);
+    const uint32_t nextOther = UsbcPresence::next(prevOther, phys.port2Valid, phys.port2Connected);
+    __atomic_store_n(&otherPresenceWord, nextOther, __ATOMIC_RELEASE);
 }
 
 static void pumpPen(bool ready, uint64_t now) {
@@ -865,6 +912,8 @@ static void worker(void *, wait_result_t) {
         if (((!baldurMode && portEvents) || (baldurMode && baldurUcsi)) && runtime.epoch == session.epoch) {
             observation = sm8750_usbc_observe(&session.contract, true, ready, now);
             observation.generation = observationGeneration;
+            observationOther = sm8750_usbc_observe_other(&session.contract, true, ready, now);
+            observationOther.generation = observationGeneration;
             observationPD = session.pd;
             baldurpower::UsbcWakeKey key = {
                 observation.ready != 0,
@@ -877,7 +926,18 @@ static void worker(void *, wait_result_t) {
                 {},
             };
             for (unsigned i = 0; i < 16; ++i) key.status[i] = observation.status[i];
-            notifyUsbc = usbcWakeTracker.observe(key);
+            baldurpower::UsbcWakeKey keyOther = {
+                observationOther.ready != 0,
+                observationOther.valid != 0,
+                session.pd,
+                observationOther.generation,
+                observationOther.ucsi_version,
+                observationOther.connector,
+                observationOther.status_bytes,
+                {},
+            };
+            for (unsigned i = 0; i < 16; ++i) keyOther.status[i] = observationOther.status[i];
+            notifyUsbc = usbcWakeTracker.observe(key) || usbcWakeTrackerOther.observe(keyOther);
         }
         if (notifyUsbc) {
             IOLockUnlock(runtime.lock);

@@ -84,6 +84,7 @@
 #include "Sm8750Irq.h"
 #include "UcsiClient.h"       // levels 3/4: the UCSI client (H4)
 #include "PortRole.h"         // the witnesses and the role switch
+#include "BaldurUsbMux.h"     // SM8850 GPIO 30 dual USB-C arbitration
 #include "UsbHandoff.h"       // Sm8750Dwc3's side of the hand-off (package/Sm8750Dwc3)
 #include <Sm8750UsbcContract.h>   // Sm8750Power's USB-C relay (UCSI)
 #include <Sm8750AdspContract.h>   // Sm8750Power's USB-C port events (the port notifications, read only)
@@ -1352,9 +1353,9 @@ void nubSecPoll(thread_call_param_t, thread_call_param_t)
   ml_set_interrupts_enabled(was);
   const uint64_t now = mach_absolute_time();
   if (busy) q.busyUntil = now + q.holdAbs;
-  // With nothing plugged in there is no transfer to complete, only 50 wakeups a second that keep a CPU warm. A plug raises
-  // interrupt 0, which makes the next poll busy.
-  armSecPollMs((now < q.busyUntil) ? 4u : rootPortConnected() ? 20u : 100u);
+  // With nothing plugged in there is no transfer to complete; relax disconnected idle polling from 100 ms to 250 ms
+  // when no secondary action is registered. A plug raises interrupt 0, which makes the next poll busy.
+  armSecPollMs((now < q.busyUntil) ? 4u : rootPortConnected() ? 20u : hasSec ? 100u : 250u);
 }
 
 void startSecPoll()
@@ -2087,7 +2088,7 @@ void appleTick(const Xhci &x, AppleWatch &w)
     // and neither host port nor Sm8750Dwc3 gadget link is active.
     const bool anyConnected = ((s.portsc[0] | s.portsc[1]) & kPortCcs) != 0;
     baldurSetWfiHold(anyConnected);
-    if (gArgs.usbPort < 0) {
+    if (gArgs.level != 4 && gArgs.usbPort < 0) {
       if (anyConnected || baldurGadgetLinkActive()) {
         gBaldurEmptyTicks = 0;
       } else if (++gBaldurEmptyTicks >= 15u) {
@@ -2597,6 +2598,147 @@ ControllerLoan gLoan;
 bool gReturnSafe = true;
 const char *gLoanFailure = "none";
 
+// ---- dual-port HS mux (TLMM GPIO 30 on SM8850 baldur: 0=bottom USB3.2+DP, 1=side USB2.0)
+struct BaldurTlmmHal {
+  uint32_t rd(uint64_t addr) const { return load(addr); }
+  void wr(uint64_t addr, uint32_t v) const { store(addr, v); }
+};
+uint32_t gMuxPolicy = 0;
+uint32_t gSideDeviceEnabled = 1u;
+bool gMuxHigh = false;
+uint8_t gActiveHostPort = 0;
+uint8_t gActiveDevicePort = 1;
+bool gMuxRouteUnconfirmed = false;
+bool gDeviceReclaimPending = false;
+bool gMuxSysctlsRegistered = false;
+struct sysctl_oid gMuxOid, gSideDeviceOid;
+
+void dwc3SetDevicePort(uint8_t port)
+{
+  dwc3Find();
+  if (!gDwc3) return;
+  (void)gDwc3->callPlatformFunction(sm8750usb::kDevicePortFunction, false,
+                                    reinterpret_cast<void *>(uintptr_t(sm8750usb::sanitizeDevicePort(port))),
+                                    nullptr, nullptr, nullptr);
+}
+
+bool baldurApplyMux(bool high)
+{
+  const BaldurTlmmHal hal{};
+  const bool ok = setHsMuxLevel(hal, kBaldurMuxGpio, high);
+  if (ok) {
+    gMuxHigh = high;
+    gBaldurUsbPort = high ? 1u : 0u;
+    gMuxRouteUnconfirmed = false;
+  } else {
+    bool rdOk = false;
+    const bool hwHigh = readHsMuxHigh(hal, kBaldurMuxGpio, &rdOk);
+    if (rdOk) {
+      gMuxHigh = hwHigh;
+      gBaldurUsbPort = hwHigh ? 1u : 0u;
+    }
+    gMuxRouteUnconfirmed = true;
+  }
+  return ok;
+}
+
+bool baldurReclaimToDevice(uint8_t devicePort)
+{
+  gActiveDevicePort = sm8750usb::sanitizeDevicePort(devicePort);
+  dwc3SetDevicePort(gActiveDevicePort);
+  const bool reclaimed = dwc3Ask(sm8750usb::kAskReclaim, 5000) == sm8750usb::kHoDevice;
+  gDeviceReclaimPending = !reclaimed;
+  return reclaimed;
+}
+
+// Glitch-free Device-mode port switch (bottom <-> side) while xHCI is inactive:
+// parks Sm8750Dwc3, flips TLMM GPIO 30, informs Sm8750Dwc3 which UCSI presence resource to watch,
+// then reclaims so the PC enumerates cleanly without touching Host mode.
+bool switchDevicePort(IOService *self, uint8_t targetPort)
+{
+  using namespace sm8750usb;
+  if (!gArgs.baldur || gLive.active) return false;
+  targetPort = sanitizeDevicePort(targetPort);
+  uint32_t st = dwc3Ask(kAskRelease, 2000);
+  if (st == kHoDevice || st == kHoReleasing) st = dwc3Ask(kAskCancel, 5000);
+  if (!handoffCoreFree(true, st)) {
+    if (handoffNeedsReclaimRecovery(st)) {
+      const bool recovered = baldurReclaimToDevice(gActiveDevicePort);
+      note("hs-mux: device port %u switch deferred (%s, recovery=%s)",
+           targetPort, handoffStateName(st), recovered ? "device" : "failed");
+    } else {
+      note("hs-mux: device port %u switch deferred (%s)", targetPort, handoffStateName(st));
+    }
+    return false;
+  }
+  const bool wantHigh = (targetPort == 2u);
+  bool muxOk = baldurApplyMux(wantHigh);
+  if (muxOk) {
+    gActiveDevicePort = targetPort;
+  } else if (wantHigh && baldurApplyMux(false)) {
+    gActiveDevicePort = 1u;
+  } else {
+    gActiveDevicePort = gMuxHigh ? 2u : 1u;
+  }
+  IOSleep(2);
+  const bool reclaimed = baldurReclaimToDevice(gActiveDevicePort);
+  note("hs-mux: device mode routed -> port %u (%s, GPIO30=%u, %s, reclaim=%s)",
+       gActiveDevicePort, gActiveDevicePort == 2 ? "side USB 2.0" : "bottom",
+       unsigned(gMuxHigh), muxOk ? "ok" : "READBACK MISMATCH",
+       reclaimed ? "device" : "failed");
+  self->setProperty("sm8750-usbhost-device-port", uint64_t(gActiveDevicePort), 32);
+  return muxOk && reclaimed;
+}
+
+int muxSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gMuxPolicy, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value < 0 || value > 2) return EINVAL;
+  __atomic_store_n(&gMuxPolicy, uint32_t(value), __ATOMIC_RELEASE);
+  gPortWake.kick();
+  return 0;
+}
+
+int sideDeviceSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gSideDeviceEnabled, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(&gSideDeviceEnabled, uint32_t(value), __ATOMIC_RELEASE);
+  gPortWake.kick();
+  return 0;
+}
+
+void registerMuxSysctls()
+{
+  if (gMuxSysctlsRegistered) return;
+  gMuxOid = {};
+  gMuxOid.oid_parent = &sysctl__kern_children;
+  gMuxOid.oid_number = OID_AUTO;
+  gMuxOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gMuxOid.oid_name = "sm8750_usbhost_mux_policy";
+  gMuxOid.oid_handler = muxSysctl;
+  gMuxOid.oid_fmt = "I";
+  gMuxOid.oid_descr = "Baldur dual USB-C GPIO 30 mux policy (0=auto, 1=bottom, 2=side)";
+  gMuxOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gMuxOid);
+
+  gSideDeviceOid = {};
+  gSideDeviceOid.oid_parent = &sysctl__kern_children;
+  gSideDeviceOid.oid_number = OID_AUTO;
+  gSideDeviceOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gSideDeviceOid.oid_name = "sm8750_usbhost_side_device";
+  gSideDeviceOid.oid_handler = sideDeviceSysctl;
+  gSideDeviceOid.oid_fmt = "I";
+  gSideDeviceOid.oid_descr = "Route USB 2.0 Device mode to side port when bottom port is PD charging or idle (0=off, 1=on)";
+  gSideDeviceOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gSideDeviceOid);
+  gMuxSysctlsRegistered = true;
+}
+
 void loanFailure(const char *step)
 {
   gLoanFailure = step;
@@ -2618,7 +2760,7 @@ struct LiveHost {
 LiveHost gLive;
 
 // Host mode now (the switch, then our probe or Apple's xHCI). False: it did not work and the core is back in device mode.
-bool liveUp(LiveHost &h)
+bool liveUp(LiveHost &h, uint8_t targetPort = 1u)
 {
   h.sessions++;
   gReturnSafe = true;
@@ -2628,9 +2770,18 @@ bool liveUp(LiveHost &h)
     if (!sharedDomain(false)) { loanFailure("shared-domain"); return false; }
     if (!controllerClassPresent()) { loanFailure("apple-class"); return false; }
   }
-  note("hand-off: host session %u: %s", h.sessions, gArgs.handoff == 6 ? "the switch, then Apple's xHCI on the nub" : "the switch, then our xHCI probe");
+  note("hand-off: host session %u (port %u): %s", h.sessions, targetPort,
+       gArgs.handoff == 6 ? "the switch, then Apple's xHCI on the nub" : "the switch, then our xHCI probe");
   if (gArgs.baldur) {
-    if (gArgs.usbPort >= 0) baldurSetUsbPort(uint32_t(gArgs.usbPort));
+    if (gArgs.level == 4) {
+      if (!baldurApplyMux(targetPort == 2u)) {
+        loanFailure("gpio30-mux");
+        return false;
+      }
+      IOSleep(2);
+    } else if (gArgs.usbPort >= 0) {
+      baldurSetUsbPort(uint32_t(gArgs.usbPort));
+    }
     gBaldurEmptyTicks = 0;
     baldurPrepHostPhy();
     baldurSetWfiHold(true);
@@ -2861,13 +3012,16 @@ void portManager(IOService *self)
   note("port events: slot %d, %u seen", portSlot, sm8750_port_seen());
   const uint32_t usbLevel = bootArg("sm8750-usb", 0);
   const bool dwc3Owns = usbLevel >= 2;
-  RoleSwitch rs;
+  const bool muxActive = gArgs.baldur && ucsiOn;
+  RoleSwitch rs, rs2;
   rs.enabled = gArgs.handoff != 0;
   rs.debounceMs = gArgs.debounce;
-  PortWitnesses w;
-  PortView v;
-  PortSession session;
-  bool ready = false;
+  rs2.enabled = rs.enabled;
+  rs2.debounceMs = rs.debounce;
+  PortWitnesses w, w2;
+  PortView v, v2;
+  PortSession session, session2;
+  bool ready = false, ready2 = false;
   uint32_t panLogged = 0;
   uint8_t lastPan[3] = {0xff, 0xff, 0xff};
   char line[400], lastLine[400] = "";
@@ -2878,7 +3032,23 @@ void portManager(IOService *self)
   }
   if (ucsiOn) sm8750_usbc_wake_attach(usbcWake, nullptr);
   if (gArgs.handoff && bootArg("sm8750-usbhost-test-loan", 0)) registerLoanSysctl();
-  Sm8750UsbcObservation previous = {};
+  if (muxActive) {
+    gMuxPolicy = gArgs.usbPort == 0 ? uint32_t(MuxPolicy::BottomOnly) :
+                 gArgs.usbPort == 1 ? uint32_t(MuxPolicy::SidePrefer) : uint32_t(MuxPolicy::Auto);
+    gSideDeviceEnabled = (gArgs.usbPort == 0) ? 0u : (bootArg("baldur-usb-side-device", 1u) != 0 ? 1u : 0u);
+    bool rdOk = false;
+    const bool hwHigh = readHsMuxHigh(BaldurTlmmHal{}, kBaldurMuxGpio, &rdOk);
+    gMuxHigh = rdOk ? hwHigh : (gArgs.usbPort == 1);
+    gActiveDevicePort = gMuxHigh ? 2u : 1u;
+    gBaldurUsbPort = gMuxHigh ? 1u : 0u;
+    gMuxRouteUnconfirmed = !rdOk;
+    if (rs.enabled) registerMuxSysctls();
+  }
+  Sm8750UsbcObservation previous = {}, previous2 = {};
+  MuxPortLatch latch1, latch2;
+  MuxDecision muxDec = {};
+  SideDeviceGate sideDevGate;
+  bool muxResyncPending = false;
   if (gArgs.uor) note("ucsi: SET_UOR disabled: Sm8750Power owns the mailbox");
   stage(41, "port manager: running (event-driven)");
   bool first = true;   // the properties from the start ("waiting for Sm8750Power's DSP channel")
@@ -2906,18 +3076,29 @@ void portManager(IOService *self)
       }
     }
     if (ucsiOn) {
-      Sm8750UsbcObservation observed = {};
+      Sm8750UsbcObservation observed = {}, observed2 = {};
       sm8750_usbc_observation(&observed);
-      const bool fresh = observePort(w, observed, now);
-      if (fresh != ready || observed.generation != previous.generation || observed.seq != previous.seq) {
-        if (observed.generation != previous.generation) w.panSeen = false;
-        ready = fresh;
-        viewDirty = true;
-        note("usb-a2c UCSI shared fresh %u owned %u ready %u gen %u seq %u connector %u connected %u provider %u partner %u [Sm8750UsbUcsiSharedA2c]",
-             fresh, observed.owned, observed.ready, observed.generation, observed.seq, observed.connector,
-             w.ucsi.connected, w.ucsi.provider, w.ucsi.partnerType);
+      if (muxActive) sm8750_usbc_observation_other(&observed2);
+      auto handleObs = [&](const Sm8750UsbcObservation &obs, PortWitnesses &pw, Sm8750UsbcObservation &prevObs, bool &rdy, const char *label) {
+        const bool fresh = muxActive ? observePortAny(pw, obs, now) : observePort(pw, obs, now);
+        if (fresh != rdy || obs.generation != prevObs.generation || obs.seq != prevObs.seq) {
+          if (obs.generation != prevObs.generation) pw.panSeen = false;
+          rdy = fresh;
+          viewDirty = true;
+          note("usb-a2c UCSI %s shared fresh %u owned %u ready %u gen %u seq %u connector %u connected %u provider %u partner %u [Sm8750UsbUcsiSharedA2c]",
+               label, fresh, obs.owned, obs.ready, obs.generation, obs.seq, obs.connector,
+               pw.ucsi.connected, pw.ucsi.provider, pw.ucsi.partnerType);
+        }
+        prevObs = obs;
+      };
+      if (!muxActive) {
+        handleObs(observed, w, previous, ready, "port1");
+      } else {
+        const Sm8750UsbcObservation &o1 = (observed2.connector == 1) ? observed2 : observed;
+        const Sm8750UsbcObservation &o2 = (observed.connector == 2) ? observed : observed2;
+        handleObs(o1, w, previous, ready, "port1");
+        handleObs(o2, w2, previous2, ready2, "port2");
       }
-      previous = observed;
     }
     if (viewDirty) {
       const PortView nv = portView(w);
@@ -2925,6 +3106,7 @@ void portManager(IOService *self)
         note("role: %s: %s%s", roleName(nv.role.role), nv.role.why,
              !rs.enabled && nv.role.role == Role::host ? " (would switch to host: sm8750-usbhost-handoff=0)" : "");
       v = nv;
+      if (muxActive) v2 = portView(w2);
       publishPort(self, ucsiOn, w, v, rs, line, sizeof line);
       if (strcmp(line, lastLine)) {
         note("port: %s", line);
@@ -2933,14 +3115,59 @@ void portManager(IOService *self)
     }
     // The switch and the loan act on the session's view (PortSession): a status in flight leaves it, a confirmed detach ends the
     // connection.
-    uint32_t presence = 0;
-    const bool published = ucsiOn && baldurpower::UsbcPresence::read(&presence);
+    uint32_t presence = 0, presence2 = 0;
+    const bool published = ucsiOn && baldurpower::UsbcPresence::read(&presence, 1);
     const bool detached = session.follow(ready, v, published ? &presence : nullptr);
     if (detached) {
       rs.detached(now);
-      note("USB-C detach %u (UCSI)%s", session.detaches, gLive.active ? ": the host session ends" : "");
+      note("USB-C detach %u (UCSI)%s", session.detaches, (gLive.active && (!muxActive || gActiveHostPort == 1)) ? ": the host session ends" : "");
     }
     const bool connected = session.connected && !detached;
+    bool detached2 = false, connected2 = false;
+    if (muxActive) {
+      const bool published2 = baldurpower::UsbcPresence::read(&presence2, 2);
+      const uint32_t rawPres2 = published2 ? presence2 : sm8750_usbc_other_presence();
+      detached2 = session2.follow(ready2, v2, (published2 || rawPres2) ? &rawPres2 : nullptr);
+      if (detached2) {
+        rs2.detached(now);
+        note("USB-C port2 detach %u (UCSI)%s", session2.detaches, (gLive.active && gActiveHostPort == 2) ? ": the host session ends" : "");
+      }
+      connected2 = session2.connected && !detached2;
+    }
+    if (muxActive) {
+      const ConnectorStatus *latched1 = latch1.follow(ready ? &w.ucsi : nullptr, connected, detached);
+      const ConnectorStatus *latched2 = latch2.follow(ready2 ? &w2.ucsi : nullptr, connected2, detached2);
+      uint32_t vidPid = 0;
+      const bool p1Enum = (!gLive.active && gActiveDevicePort == 1 && baldurGadgetLinkActive()) ||
+                          (gLive.active && gActiveHostPort == 1 && usbDevices(&vidPid) != 0);
+      const bool p2Enum = (!gLive.active && gActiveDevicePort == 2 && baldurGadgetLinkActive()) ||
+                          (gLive.active && gActiveHostPort == 2 && usbDevices(&vidPid) != 0);
+      const MuxPortSnapshot snap1 = snapshotFromUcsi(latched1, session.host, connected, p1Enum);
+      const MuxPortSnapshot snap2 = snapshotFromUcsi(latched2, session2.host, connected2, p2Enum);
+      const MuxPolicy policy = muxPolicyFromCode(__atomic_load_n(&gMuxPolicy, __ATOMIC_ACQUIRE));
+      const bool allowSideDev = __atomic_load_n(&gSideDeviceEnabled, __ATOMIC_ACQUIRE) != 0;
+      const MuxDecision newMux = decideMuxTarget(policy, true, snap1, snap2, false, allowSideDev);
+      if (newMux.port != muxDec.port || newMux.wantHost != muxDec.wantHost || viewDirty) {
+        if (newMux.port != muxDec.port || newMux.wantHost != muxDec.wantHost)
+          note("hs-mux: target port %u %s (%s)", newMux.port, newMux.wantHost ? "host" : "device", newMux.why);
+        muxDec = newMux;
+        self->setProperty("sm8750-usbhost-mux-available", true);
+        self->setProperty("sm8750-usbhost-mux-policy", muxPolicyName(policy));
+        self->setProperty("sm8750-usbhost-mux-policy-code", uint64_t(policy), 32);
+        self->setProperty("sm8750-usbhost-mux-port", uint64_t(gActiveHostPort ? gActiveHostPort : gActiveDevicePort), 32);
+        self->setProperty("sm8750-usbhost-device-port", uint64_t(gActiveDevicePort), 32);
+        self->setProperty("sm8750-usbhost-mux-gpio30", uint64_t(gMuxHigh ? 1u : 0u), 32);
+        self->setProperty("sm8750-usbhost-mux-why", muxDec.why);
+        char p2buf[160];
+        if (!v2.known) snprintf(p2buf, sizeof p2buf, "unknown");
+        else if (!v2.connected) snprintf(p2buf, sizeof p2buf, "empty");
+        else snprintf(p2buf, sizeof p2buf, "%s, %s, %s",
+                      ready2 ? partnerTypeName(w2.ucsi.partnerType) : "partner",
+                      v2.vbus == 1 ? "source" : "sink",
+                      ready2 ? powerModeName(w2.ucsi.powerMode) : "-");
+        self->setProperty("sm8750-usbhost-port2", p2buf);
+      }
+    }
     // A diagnostic request is allowed once only after CDC + ssh baseline;
     // it does not claim to have negotiated VBUS or a Type-C host partner.
     bool pmSleepWanted = false;
@@ -2953,17 +3180,22 @@ void portManager(IOService *self)
         const uint64_t t0 = nowMs();
         note("baldur pm (dual-role): system will sleep -> returning controller to Sm8750Dwc3");
         const bool stopped = liveDown(gLive);
-        const bool reclaimed = stopped && dwc3Ask(sm8750usb::kAskReclaim, 5000) == sm8750usb::kHoDevice;
+        const uint8_t restoreDevPort = (gArgs.usbPort == 1) ? 2u : 1u;
+        if (muxActive) (void)baldurApplyMux(restoreDevPort == 2u);
+        gActiveHostPort = 0;
+        const bool reclaimed = stopped && baldurReclaimToDevice(restoreDevPort);
         const uint64_t downMs = nowMs() - t0;
         gLoan.returned(stopped, stopped, reclaimed);
         if (reclaimed) gTrace.end();
         rs.done(SwitchAction::toDevice, reclaimed);
+        rs2.done(SwitchAction::toDevice, reclaimed);
         IOLockLock(gBaldurPmLock);
         void *ref = gBaldurPm.finishTeardown(stopped && reclaimed, downMs, gNub == nullptr);
         IOLockUnlock(gBaldurPmLock);
         publishBaldurPm(self, reclaimed ? "asleep" : "teardown-warn", 0, 0);
         if (ref) acknowledgeSleepWakeNotification(ref);
       } else if (pmStep == HostPmStep::restore) {
+        muxResyncPending = muxActive;
         IOLockLock(gBaldurPmLock);
         void *ref = gBaldurPm.finishRestore(true, 0, false);
         gBaldurPm.state = HostPmState::idle;
@@ -2973,34 +3205,59 @@ void portManager(IOService *self)
       }
     }
     bool diagnostic = __atomic_load_n(&gLoanRequest, __ATOMIC_ACQUIRE) == 1;
-    SwitchAction a = rs.step(session.host ? Role::host : Role::device, connected, now);
-    if (bootArg("sm8750-usbhost-test-loan", 0)) a = SwitchAction::none;
+    SwitchAction a = SwitchAction::none, a2 = SwitchAction::none;
+    if (!muxActive) {
+      a = rs.step(session.host ? Role::host : Role::device, connected, now);
+    } else {
+      const Role want1 = (muxDec.wantHost && muxDec.port == 1) ? (session.host ? Role::host : Role::device) : Role::device;
+      const Role want2 = (muxDec.wantHost && muxDec.port == 2) ? (session2.host ? Role::host : Role::device) : Role::device;
+      a = rs.step(want1, connected, now);
+      a2 = rs2.step(want2, connected2, now);
+    }
+    if (bootArg("sm8750-usbhost-test-loan", 0)) a = a2 = SwitchAction::none;
     if (diagnostic && ready && w.ucsiReady && gLoan.phase == LoanPhase::idle && nowMs() >= __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE)) a = SwitchAction::toHost;
     bool present = false;
     LoanEnd ended = LoanEnd::none;
     if (gLive.active) {
       for (unsigned i = 1; i <= gLive.x.maxPorts; ++i) present |= (gHal.rd(portscAt(gLive.x, i)) & kPortCcs) != 0;
-      ended = gLoan.end(nowMs(), connected, session.host, present);
+      const bool activeConn = (muxActive && gActiveHostPort == 2) ? connected2 : connected;
+      const bool activeHost = (muxActive && gActiveHostPort == 2) ? session2.host : session.host;
+      ended = gLoan.end(nowMs(), activeConn, activeHost, present);
       if (ended != LoanEnd::none) {
         gLoanEndReason = loanEndName(ended);
         note("usb-a2b loan END reason %s present %u", gLoanEndReason, present);
-        a = SwitchAction::toDevice;
-      } else if (gLoan.diagnostic) a = SwitchAction::none;
+        if (muxActive && gActiveHostPort == 2) a2 = SwitchAction::toDevice;
+        else a = SwitchAction::toDevice;
+      } else if (gLoan.diagnostic) {
+        a = a2 = SwitchAction::none;
+      }
     }
     if (gArgs.roleOverride == 1) {
       a = gLive.active ? SwitchAction::toDevice : SwitchAction::none;
+      a2 = SwitchAction::none;
     } else if (gArgs.roleOverride == 2 && !pmSleepWanted) {
       if (!gLive.active && rs.enabled && dwc3Owns) a = SwitchAction::toHost;
-      else if (gLive.active) a = SwitchAction::none;
+      else if (gLive.active) a = a2 = SwitchAction::none;
     }
-    if (pmSleepWanted && a == SwitchAction::toHost) a = SwitchAction::none;
-    if (a == SwitchAction::toHost) {
+    if (pmSleepWanted) {
+      if (a == SwitchAction::toHost) a = SwitchAction::none;
+      if (a2 == SwitchAction::toHost) a2 = SwitchAction::none;
+    }
+    const bool wantToDevice = (a == SwitchAction::toDevice || a2 == SwitchAction::toDevice) && gLoan.returning();
+    const bool wantToHost = !wantToDevice && !gLive.active && (a == SwitchAction::toHost || a2 == SwitchAction::toHost);
+    uint64_t devDue = 0;
+    if (wantToHost) {
+      const uint8_t targetPort = (muxActive && a2 == SwitchAction::toHost && muxDec.port == 2) ? 2u : 1u;
+      RoleSwitch &activeRs = (targetPort == 2u) ? rs2 : rs;
+      const PortView &activeV = (targetPort == 2u) ? v2 : v;
       if (!dwc3Owns || !sharedDomain(diagnostic)) {
-        rs.defer(nowMs() + 2000);
+        activeRs.defer(nowMs() + 2000);
       } else if (gLoan.begin(nowMs(), gArgs.diagnosticSeconds <= 3600 ? gArgs.diagnosticSeconds * 1000 : 0, diagnostic)) {
-        note("usb-a2b loan BEGIN budget-s %u diagnostic %u VBUS-witness %d", diagnostic ? gArgs.diagnosticSeconds : 0, diagnostic, v.vbus);
+        sideDevGate.reset();
+        note("usb-a2b loan BEGIN port %u budget-s %u diagnostic %u VBUS-witness %d", targetPort,
+             diagnostic ? gArgs.diagnosticSeconds : 0, diagnostic, activeV.vbus);
         __atomic_store_n(&gLoanRequest, 2u, __ATOMIC_RELEASE);
-        traceBegin(v.vbus, diagnostic);
+        traceBegin(activeV.vbus, diagnostic);
         traceStep(trace::kRelease);
         uint32_t st = dwc3Ask(sm8750usb::kAskRelease, 2000);
         // Not done in time: cancelled. A release the USB thread already took is waited out, and a released controller is lent
@@ -3011,30 +3268,78 @@ void portManager(IOService *self)
         gLoanFailure = "none";
         if (!free) loanFailure("gadget-release");
         else traceStep(trace::kReleased);
-        const bool ok = free && liveUp(gLive);
-        if (!ok) {
+        const bool ok = free && liveUp(gLive, targetPort);
+        if (ok) {
+          gActiveHostPort = targetPort;
+          gDeviceReclaimPending = false;
+        } else {
           gLoan.returning();
+          gActiveHostPort = 0;
+          const uint8_t restoreDevPort = (gArgs.usbPort == 1) ? 2u : 1u;
+          if (free && muxActive) (void)baldurApplyMux(restoreDevPort == 2u);
           bool reclaimed = st == sm8750usb::kHoDevice;
-          if ((free && gReturnSafe) || st == sm8750usb::kHoUnsafe)
-            reclaimed = dwc3Ask(sm8750usb::kAskReclaim, 5000) == sm8750usb::kHoDevice;
+          if ((free && gReturnSafe) || st == sm8750usb::kHoUnsafe) {
+            reclaimed = baldurReclaimToDevice(restoreDevPort);
+          }
           gLoan.returned(gReturnSafe, gReturnSafe, reclaimed);
           if (gLoan.phase == LoanPhase::device) gTrace.end();
           note("usb-a2b loan FAILED return %s step=%s", gLoan.phase == LoanPhase::device ? "device" : "HELD for boot guard", gLoanFailure);
           publishLoan(self, gLoan.phase == LoanPhase::device ? "device after a failed start" : "held for the boot guard");
         }
-        rs.done(a, ok);
+        activeRs.done(SwitchAction::toHost, ok);
       }
-    } else if (a == SwitchAction::toDevice && gLoan.returning()) {
+    } else if (wantToDevice) {
       const bool stopped = liveDown(gLive);
-      const bool reclaimed = stopped && dwc3Ask(sm8750usb::kAskReclaim, 5000) == sm8750usb::kHoDevice;
+      const uint8_t restoreDevPort = (gArgs.usbPort == 1) ? 2u : 1u;
+      if (muxActive) {
+        (void)baldurApplyMux(restoreDevPort == 2u);
+        IOSleep(2);
+      }
+      gActiveHostPort = 0;
+      const bool reclaimed = stopped && baldurReclaimToDevice(restoreDevPort);
       gLoan.returned(stopped, stopped, reclaimed);
       if (reclaimed) gTrace.end();
-      rs.done(a, reclaimed);
-      if (loanEndBars(ended)) rs.failedThisConnection = true; // not again until the partner goes away
-      note("usb-a2b loan RETURN %s domain-pinned %u", reclaimed ? "device" : "FAILED held for boot guard", sharedDomain(false));
+      if (a == SwitchAction::toDevice) rs.done(SwitchAction::toDevice, reclaimed);
+      if (a2 == SwitchAction::toDevice) rs2.done(SwitchAction::toDevice, reclaimed);
+      if (loanEndBars(ended)) {
+        if (a2 == SwitchAction::toDevice) rs2.failedThisConnection = true;
+        else rs.failedThisConnection = true;
+      }
+      note("usb-a2b loan RETURN %s domain-pinned %u device-port %u", reclaimed ? "device" : "FAILED held for boot guard",
+           sharedDomain(false), gActiveDevicePort);
       publishLoan(self, reclaimed ? "device" : "held for the boot guard");
+    } else if (muxActive && !gLive.active && !pmSleepWanted && dwc3Owns && rs.enabled && !muxDec.wantHost) {
+      if (muxResyncPending) {
+        muxResyncPending = false;
+        bool rdOk = false;
+        const bool hwHigh = readHsMuxHigh(BaldurTlmmHal{}, kBaldurMuxGpio, &rdOk);
+        if (rdOk) {
+          gMuxHigh = hwHigh;
+          gBaldurUsbPort = hwHigh ? 1u : 0u;
+          gActiveDevicePort = hwHigh ? 2u : 1u;
+          gMuxRouteUnconfirmed = false;
+          dwc3SetDevicePort(gActiveDevicePort);
+        } else {
+          gMuxRouteUnconfirmed = true;
+        }
+      }
+      if (shouldRetryDeviceMuxSwitch(gActiveDevicePort, muxDec.port, gMuxHigh, gMuxRouteUnconfirmed)) {
+        if (sideDevGate.ready(gActiveDevicePort, muxDec.port, now, devDue, detached2)) {
+          if (!switchDevicePort(self, muxDec.port)) devDue = nowMs() + 1000;
+        }
+      } else {
+        sideDevGate.reset();
+        if (shouldRetryDeviceReclaim(gDeviceReclaimPending, detached, detached2, gLive.returned)) {
+          const bool reclaimed = baldurReclaimToDevice(gActiveDevicePort);
+          note("the controller asked back again (port %u): %s", gActiveDevicePort, reclaimed ? "device" : "no role");
+          if (!reclaimed) devDue = nowMs() + 1000;
+        }
+      }
+    } else {
+      sideDevGate.reset();
     }
-    if (!connected && !diagnostic) gLoan.disconnected();   // after a return: a detach's own pass frees the next connection
+    const bool anyConnected = connected || (muxActive && connected2);
+    if (!anyConnected && !diagnostic) gLoan.disconnected();   // after a return: a detach's own pass frees the next connection
     if (gLive.active && nowMs() >= gLive.nextPoll) {
       livePoll(gLive);
       gLive.nextPoll = nowMs() + gArgs.period;
@@ -3044,7 +3349,8 @@ void portManager(IOService *self)
     // Sleep until woken or the next deadline (none: no timer at all).
     uint64_t deadline = 0;
     const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
-    earliest(rs.deadline());
+    earliest(muxActive ? muxDec.deadline(rs, rs2) : rs.deadline());
+    earliest(devDue);
     if (gLive.active) { earliest(gLive.nextPoll); earliest(gLoan.deadline); }
     if (fast) earliest(nowMs() + 20);
     if (diagnostic && gLoan.phase == LoanPhase::idle) {
