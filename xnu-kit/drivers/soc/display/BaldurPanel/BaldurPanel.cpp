@@ -11,6 +11,7 @@
 #include <IOKit/IOService.h>
 #include <pexpert/pexpert.h>
 #include <Sm8850Spmi.h>
+#include "PanelHealthWatch.h"
 #include "PanelSleep.h"
 
 namespace {
@@ -131,6 +132,14 @@ struct Hardware {   // for PanelSleep.h
     {
         controller.close(), links[0].close(), links[1].close(), commands.close(), arbiter.close();
     }
+    // DSI0 BTA readback hook for PanelHealthWatch (SM8850 DSI0 at kDsi[0] = 0x09ac0000).
+    // Intentionally unimplemented until DSI0 readback register offsets (DSI_RDBK_DATA_CTRL / DSI_RDBK_DATA0)
+    // and video-mode BTA safety are verified on Y700 5th Gen (CSOT NT36523) hardware.
+    bool readPanelPowerMode(uint32_t &word)
+    {
+        word = 0;
+        return false;
+    }
 };
 
 Hardware gHardware;   // one glass, one service
@@ -141,6 +150,8 @@ baldurpanel::PanelSleep<Hardware> gPanel(gHardware);
 class BaldurPanel : public IOService {
     OSDeclareDefaultStructors(BaldurPanel)
     IOLock *lock = nullptr;
+    bool watchOptIn = false;
+    baldurpanel::HealthWatch healthWatch{};
     void release();
     IOReturn power(bool on);
 
@@ -163,6 +174,14 @@ bool BaldurPanel::start(IOService *provider)
         release();
         IOService::stop(provider);
         return false;
+    }
+    unsigned watchWanted = 0;
+    watchOptIn = PE_parse_boot_argn("baldur-panel-watch", &watchWanted, sizeof(watchWanted)) && watchWanted == 1;
+    setProperty("BaldurPanelWatchEnabled", watchOptIn);
+    setProperty("BaldurPanelWatchHook", "dsi0-rdbk-unverified");
+    if (watchOptIn) {
+        // DSI0 BTA readback is not yet verified on SM8850/NT36523; keep health watch disarmed rather than probing unverified MMIO.
+        IOLog("BaldurPanel: baldur-panel-watch=1 requested, but SM8850 DSI0 readback hook is unverified on-device; keeping watch disarmed\n");
     }
     IOLog("BaldurPanel: ready, the glass sleeps while the display is off\n");
     registerService();
