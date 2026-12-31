@@ -6,12 +6,15 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 #include <LogLine.h>
 #include "BaldurAudioBoard.h"
 #include "Hardware.h"
 #include "HardwareJobs.h"
 #include "AudioRecovery.h"
 #include "AudioSleepGuard.h"
+#include "AudioIdleGuard.h"
+#include "AudioChannelSwap.h"
 #include "AudioPcm.h"
 #include "CapturePipeline.h"
 #include "OutputVolume.h"
@@ -20,6 +23,7 @@
 #include "Sm8750AdspContract.h"
 #include "Sm8750PowerContract.h"
 extern "C" void baldur_adsp_irq_counters(uint64_t *irqs,uint64_t *wakeups,uint64_t *fallbacks);
+SYSCTL_DECL(_machdep);
 namespace {
 using namespace baldur;
 // Linux AudioReach constrains playback periods to 480-frame (10 ms) steps (q6apm-dai.c); depth=4 (40 ms in-flight).
@@ -58,6 +62,11 @@ DspSession dsp;
 GraphLeftovers leftovers;
 Amplifiers amps;
 AudioSleepGuard sleepGuard;
+AudioIdleGuard idleGuard;
+AudioChannelSwapState swapState;
+uint64_t nextTouchRotSyncMs;
+struct sysctl_oid gSwapModeOid, gRotationOid;
+bool gAudioSysctlsRegistered;
 IONotifier *sleepNotifier;
 bool playbackActiveLocked;
 Sm8750OutputSink outputSink;
@@ -86,6 +95,117 @@ Sm8750OutputSink snapshotSink() {
 void wake() {
     wakeup=true;
     IOLockWakeup(lock,&wakeup,true);
+}
+void publishChannelSwapProperties(bool swapEffective,uint32_t modeRaw,uint32_t rotDeg) {
+    if(!service) return;
+    service->setProperty("PlaybackChannelSwap",swapEffective?kOSBooleanTrue:kOSBooleanFalse);
+    service->setProperty("PlaybackChannelSwapMode",uint64_t(modeRaw),32);
+    service->setProperty("PlaybackDisplayRotation",uint64_t(rotDeg),32);
+}
+bool applyDisplayRotation(uint32_t raw,const char *source) {
+    if(!lock) return false;
+    IOLockLock(lock);
+    const uint32_t prevDeg=swapState.rotationDegrees;
+    const bool prevSwap=swapState.effectiveSwap();
+    const bool valid=swapState.setRotation(raw);
+    const uint32_t newDeg=swapState.rotationDegrees;
+    const bool newSwap=swapState.effectiveSwap();
+    const uint32_t modeRaw=uint32_t(swapState.mode);
+    IOLockUnlock(lock);
+    if(!valid) return false;
+    if(newDeg!=prevDeg || newSwap!=prevSwap) {
+        publishChannelSwapProperties(newSwap,modeRaw,newDeg);
+        IOLog("BaldurAudio: display rotation=%u deg via %s -> speaker L/R swap=%d (mode=%s)\n",
+              newDeg,source?source:"update",newSwap?1:0,
+              modeRaw==1?"normal":modeRaw==2?"swap":"auto");
+    }
+    return true;
+}
+bool applyChannelSwapMode(uint32_t raw,const char *source) {
+    if(!lock) return false;
+    IOLockLock(lock);
+    const uint32_t prevMode=uint32_t(swapState.mode);
+    const bool prevSwap=swapState.effectiveSwap();
+    const bool valid=swapState.setMode(raw);
+    const uint32_t newMode=uint32_t(swapState.mode);
+    const uint32_t deg=swapState.rotationDegrees;
+    const bool newSwap=swapState.effectiveSwap();
+    IOLockUnlock(lock);
+    if(!valid) return false;
+    if(newMode!=prevMode || newSwap!=prevSwap) {
+        publishChannelSwapProperties(newSwap,newMode,deg);
+        IOLog("BaldurAudio: channel swap mode=%u via %s -> speaker L/R swap=%d (rot=%u)\n",
+              newMode,source?source:"update",newSwap?1:0,deg);
+    }
+    return true;
+}
+void syncTouchRotation() {
+    if(!lock) return;
+    IOLockLock(lock);
+    const bool isAuto=(swapState.mode==ChannelSwapMode::Auto);
+    IOLockUnlock(lock);
+    if(!isAuto) return;
+    OSDictionary *match=IOService::serviceMatching("BaldurTouchHID");
+    if(!match) return;
+    if(OSIterator *it=IOService::getMatchingServices(match)) {
+        while(OSObject *o=it->getNextObject()) {
+            IOService *touch=OSDynamicCast(IOService,o);
+            if(!touch) continue;
+            OSObject *prop=touch->copyProperty("baldur-touch-rotation");
+            OSNumber *num=OSDynamicCast(OSNumber,prop);
+            if(num) {
+                (void)applyDisplayRotation(num->unsigned32BitValue(),"BaldurTouchHID");
+                OSSafeReleaseNULL(prop);
+                break;
+            }
+            OSSafeReleaseNULL(prop);
+        }
+        it->release();
+    }
+    match->release();
+}
+int sysctlChannelSwap(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req) {
+    if(!lock) return ENOENT;
+    IOLockLock(lock);
+    int value=int(swapState.mode);
+    IOLockUnlock(lock);
+    const int err=sysctl_handle_int(oidp,&value,0,req);
+    if(err || !req->newptr) return err;
+    return applyChannelSwapMode(uint32_t(value),"sysctl")?0:EINVAL;
+}
+int sysctlDisplayRotation(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req) {
+    if(!lock) return ENOENT;
+    IOLockLock(lock);
+    int value=int(swapState.rotationDegrees);
+    IOLockUnlock(lock);
+    const int err=sysctl_handle_int(oidp,&value,0,req);
+    if(err || !req->newptr) return err;
+    return applyDisplayRotation(uint32_t(value),"sysctl")?0:EINVAL;
+}
+void registerAudioSysctls() {
+    if(gAudioSysctlsRegistered) return;
+    bzero(&gSwapModeOid,sizeof gSwapModeOid);
+    gSwapModeOid.oid_parent=&sysctl__machdep_children;
+    gSwapModeOid.oid_number=OID_AUTO;
+    gSwapModeOid.oid_kind=int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gSwapModeOid.oid_name="baldur_audio_channel_swap";
+    gSwapModeOid.oid_handler=sysctlChannelSwap;
+    gSwapModeOid.oid_fmt="I";
+    gSwapModeOid.oid_descr="BaldurAudio speaker L/R channel swap: 0=auto(rotation), 1=normal, 2=swap";
+    gSwapModeOid.oid_version=SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gSwapModeOid);
+
+    bzero(&gRotationOid,sizeof gRotationOid);
+    gRotationOid.oid_parent=&sysctl__machdep_children;
+    gRotationOid.oid_number=OID_AUTO;
+    gRotationOid.oid_kind=int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gRotationOid.oid_name="baldur_audio_rotation";
+    gRotationOid.oid_handler=sysctlDisplayRotation;
+    gRotationOid.oid_fmt="I";
+    gRotationOid.oid_descr="BaldurAudio display rotation in degrees (0, 90, 180, 270 or 0..3)";
+    gRotationOid.oid_version=SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gRotationOid);
+    gAudioSysctlsRegistered=true;
 }
 void linkState(void *,int state) {
     IOLockLock(lock);
@@ -167,6 +287,7 @@ void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
     IOLockLock(lock);
     const unsigned vol=volume;
     const bool muted=mute;
+    const bool swapLR=swapState.effectiveSwap();
     ++stats.periods;
     if(n<periodFrames) {
         ++stats.zeroPadPeriods;
@@ -175,8 +296,10 @@ void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
     IOLockUnlock(lock);
     const int32_t gain=muted?0:baldur_output_volume_q15(int(vol));
     for(unsigned j=0;j<n;++j) {
-        const int16_t left=int16_t(baldur_output_scale_sample(stereo[2*j],gain));
-        const int16_t right=int16_t(baldur_output_scale_sample(stereo[2*j+1],gain));
+        const int16_t rawLeft=int16_t(baldur_output_scale_sample(stereo[2*j],gain));
+        const int16_t rawRight=int16_t(baldur_output_scale_sample(stereo[2*j+1],gain));
+        int16_t left=0, right=0;
+        pickStereoChannels(rawLeft,rawRight,swapLR,left,right);
 #if defined(BALDUR_AUDIO_SM8850) && BALDUR_AUDIO_SM8850
         *dst++=left; *dst++=right;
 #else
@@ -207,6 +330,8 @@ void speakerPlan() {
 // One build per open; a failed one is tried again at the next open.
 bool beginGraph(uint32_t epoch) {
     attemptedEpoch=openedEpoch=epoch;
+    syncTouchRotation();
+    nextTouchRotSyncMs=nowMs()+500u;
     if(!preparePlaybackHardware()) {
         IOLog("BaldurAudio: playback hardware preparation failed\n");
         service->setProperty("PlaybackStartupPhase","hardware preparation failed; tried again at the next open");
@@ -447,6 +572,7 @@ void worker(void *,wait_result_t) {
             IOLog("BaldurAudio: DSP state lost (channel %s, fatal reports %u%s): graphs unwound, rebuilt on the next link\n",
                   seen.up?"up":"down",health.fatal_reports,health.fatal?", fatal now":"");
             tdmClockHeld=false; acquiringHeldClock=releasingHeldClock=false;
+            idleGuard.reset();
             if(started) abortGraph(ArSeqErrDspDown,true);
             if(enableCapture) {
                 baldurcapture::disconnect(true);
@@ -501,6 +627,10 @@ void worker(void *,wait_result_t) {
             }
         }
         const bool ready=!dsp.down && spfAnnounced && enablePlayback;
+        if(started && now>=nextTouchRotSyncMs) {
+            syncTouchRotation();
+            nextTouchRotSyncMs=now+500u;
+        }
         if(ready && output && !started && attemptedEpoch!=epoch && !beginGraph(epoch)) {
             releasePlaybackHardware();
             failedEpoch=epoch;
@@ -522,14 +652,43 @@ void worker(void *,wait_result_t) {
         if(sleepGuard.waitingQuiesce) {
             sleepAckRef=sleepGuard.pollQuiesce(started,nowMs(),&sleepTimedOut);
         }
-        // Run a pending new open after its previous graph has finished unwinding.
         const bool captureActive=enableCapture && baldurcapture::active();
+        const bool captureWanted=enableCapture && baldurcapture::wantsCaptureLocked();
+        const bool clientActive=started || requested || captureActive || captureWanted;
+        const bool sleepingOrWaiting=sleepGuard.sleeping || sleepGuard.waitingQuiesce;
+        AudioIdleGuard::Decision idleDecision=idleGuard.evaluate(
+            !dsp.down && spfAnnounced && gAudioMode>=2u,clientActive,sleepingOrWaiting,nowMs());
+        const bool idleResumed=(idleDecision.action==AudioIdleGuard::Action::Resume);
+        const bool idleQuiesceNow=(idleDecision.action==AudioIdleGuard::Action::Quiesce);
+        const uint32_t idleQuiesceCount=idleGuard.quiesces;
+        const uint32_t idleResumeCount=idleGuard.resumes;
+        if(idleResumed) attemptedEpoch=~0u;
+        IOLockUnlock(lock);
+        if(idleResumed) {
+            service->setProperty("AudioIdleQuiesced",kOSBooleanFalse);
+            service->setProperty("AudioIdleResumes",idleResumeCount,32);
+            IOLog("BaldurAudio: runtime idle quiesce resumed on client demand (resumes=%u)\n",idleResumeCount);
+        }
+        if(idleQuiesceNow) {
+            ampsQuiesce();
+            amps.probed(false);
+            if(!tdmClockHeld) releasePlaybackHardware();
+            ampsReportDiagnostics(service);
+            service->setProperty("PlaybackAmplifiers","quiesced (idle)");
+            service->setProperty("AudioIdleQuiesced",kOSBooleanTrue);
+            service->setProperty("AudioIdleQuiesces",idleQuiesceCount,32);
+            IOLog("BaldurAudio: runtime idle quiesce after %llu ms inactivity (quiesces=%u)\n",
+                  (unsigned long long)idleGuard.timeoutMs,idleQuiesceCount);
+        }
+        IOLockLock(lock);
+        // Run a pending new open after its previous graph has finished unwinding.
+        const bool captureActiveTail=enableCapture && baldurcapture::active();
         const bool sleepingTail=sleepGuard.sleeping;
         bool needStart=(!sleepingTail && available && requested && !started && attemptedEpoch!=playbackEpoch) ||
-                       (!sleepingTail && inputAvailable && !captureActive && baldurcapture::needsStartLocked());
+                       (!sleepingTail && inputAvailable && !captureActiveTail && baldurcapture::needsStartLocked());
         if(!sleepAckRef && !wakeup && !rx.count && !needStart) {
-            if(started || sleepGuard.waitingQuiesce || captureActive || (link.up && !dsp.down && probe.state!=SpfReady)) {
-                const unsigned waitMs=(started||sleepGuard.waitingQuiesce||captureActive)?10:100;
+            if(started || sleepGuard.waitingQuiesce || captureActiveTail || (link.up && !dsp.down && probe.state!=SpfReady)) {
+                const unsigned waitMs=(started||sleepGuard.waitingQuiesce||captureActiveTail)?10:100;
                 const uint64_t sleepStart=nowMs();
                 uint64_t deadline;
                 clock_interval_to_deadline(waitMs,kMillisecondScale,&deadline);
@@ -542,6 +701,11 @@ void worker(void *,wait_result_t) {
                     for(unsigned s=0;s<AR_PUMP_MAX_SLOTS;++s)
                         if(pump.busy[s]) pump.sent_ms[s]+=uint32_t(slept);
                 }
+            } else if(idleDecision.nextWaitMs>0) {
+                const unsigned waitMs=idleDecision.nextWaitMs>60000u?60000u:unsigned(idleDecision.nextWaitMs);
+                uint64_t deadline;
+                clock_interval_to_deadline(waitMs,kMillisecondScale,&deadline);
+                IOLockSleepDeadline(lock,&wakeup,deadline,THREAD_UNINT);
             } else IOLockSleep(lock,&wakeup,THREAD_UNINT);
         }
         wakeup=false; IOLockUnlock(lock);
@@ -604,8 +768,20 @@ public:
         if(PE_parse_boot_argn("baldur-audio-atten",&atten,sizeof(atten))) {
             ampsSetAttenuation(atten);
         }
-        IOLog("BaldurAudio: starting mode=%u atten=%u (floor=%u)\n",
-              gAudioMode,ampsAttenuation(),BALDUR_AUDIO_MIN_ATTEN);
+        uint32_t idleQuiesceArg=0;
+        (void)PE_parse_boot_argn("baldur-audio-idle-quiesce",&idleQuiesceArg,sizeof(idleQuiesceArg));
+        idleGuard.enabled=(idleQuiesceArg!=0u);
+        uint32_t swapArg=0;
+        if(PE_parse_boot_argn("baldur-audio-swap",&swapArg,sizeof(swapArg))) {
+            (void)swapState.setMode(swapArg);
+        }
+        uint32_t rotArg=0;
+        if(PE_parse_boot_argn("baldur-audio-rotation",&rotArg,sizeof(rotArg))) {
+            (void)swapState.setRotation(rotArg);
+        }
+        IOLog("BaldurAudio: starting mode=%u atten=%u (floor=%u) idle-quiesce=%u swap-mode=%u rot=%u\n",
+              gAudioMode,ampsAttenuation(),BALDUR_AUDIO_MIN_ATTEN,idleGuard.enabled?1u:0u,
+              uint32_t(swapState.mode),swapState.rotationDegrees);
         lock=IOLockAlloc(); if(!lock) return false;
         static const Sm8750AdspClient client={linkState,receive};
         service=this;
@@ -615,6 +791,12 @@ public:
         setProperty("PlaybackTransportReady",kOSBooleanFalse);
         setProperty("CaptureTransportReady",kOSBooleanFalse);
         setProperty("PlaybackGainQ15",uint64_t(baldur_output_volume_q15(int(volume))),32);
+        setProperty("AudioIdleQuiesce",idleGuard.enabled?"enabled (5000 ms)":"disabled (default)");
+        setProperty("AudioIdleQuiesced",kOSBooleanFalse);
+        setProperty("AudioIdleQuiesces",uint64_t(0),32);
+        setProperty("AudioIdleResumes",uint64_t(0),32);
+        publishChannelSwapProperties(swapState.effectiveSwap(),uint32_t(swapState.mode),swapState.rotationDegrees);
+        registerAudioSysctls();
         thread_t th=THREAD_NULL;
         if(kernel_thread_start(worker,nullptr,&th)!=KERN_SUCCESS) {
             service=nullptr; IOLockFree(lock); lock=nullptr;
@@ -632,6 +814,34 @@ public:
         sleepNotifier=registerSleepWakeInterest(&BaldurAudio::sleepWakeEntry,this);
         setProperty("AudioSleepGuard",sleepNotifier?"armed":"unavailable");
         return true;
+    }
+    IOReturn setProperties(OSObject *properties) override {
+        OSDictionary *dict=OSDynamicCast(OSDictionary,properties);
+        if(!dict) return kIOReturnBadArgument;
+        bool handled=false;
+        if(OSNumber *n=OSDynamicCast(OSNumber,dict->getObject("baldur-audio-channel-swap"))) {
+            if(!applyChannelSwapMode(n->unsigned32BitValue(),"setProperties")) return kIOReturnBadArgument;
+            handled=true;
+        }
+        if(OSNumber *n=OSDynamicCast(OSNumber,dict->getObject("baldur-display-rotation"))) {
+            if(!applyDisplayRotation(n->unsigned32BitValue(),"setProperties")) return kIOReturnBadArgument;
+            handled=true;
+        }
+        if(OSNumber *n=OSDynamicCast(OSNumber,dict->getObject("baldur-touch-rotation"))) {
+            if(!applyDisplayRotation(n->unsigned32BitValue(),"setProperties")) return kIOReturnBadArgument;
+            handled=true;
+        }
+        return handled?kIOReturnSuccess:IOService::setProperties(properties);
+    }
+    IOReturn callPlatformFunction(const OSSymbol *functionName,bool waitForFunction,
+                                  void *param1,void *param2,void *param3,void *param4) override {
+        if(functionName && (functionName->isEqualTo("BaldurAudioRotation") ||
+                            functionName->isEqualTo("BaldurTouchRotation"))) {
+            const uint32_t deg=uint32_t(reinterpret_cast<uintptr_t>(param1));
+            const char *caller=static_cast<const char *>(param2);
+            return applyDisplayRotation(deg,caller?caller:"platformFunction")?kIOReturnSuccess:kIOReturnBadArgument;
+        }
+        return IOService::callPlatformFunction(functionName,waitForFunction,param1,param2,param3,param4);
     }
 };
 OSDefineMetaClassAndStructors(BaldurAudio,IOService)
