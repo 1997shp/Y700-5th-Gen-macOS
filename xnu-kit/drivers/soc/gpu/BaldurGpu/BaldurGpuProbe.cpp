@@ -646,15 +646,18 @@ uint32_t gGpuMhz[kGxMax], gGpuLevel[kGxMax], gGpuKbps[kGxMax], gGpuAcd[kGxMax];
 uint32_t gGxVotes[kGxMax], gDepVotes[kGxMax], gCxVotes[kCxMax], gBwKbps[kBwMax];
 unsigned gNumGpu = 0, gNumGmu = 0, gNumBw = 0;
 uint32_t gSpeedBin = 0, gBinIdx = 0;
-uint32_t gUiFloorOpp = 10u; // resolved dynamically to ~578 MHz after buildHfiTables()
+uint32_t gUiFloorOpp = 6u; // resolved dynamically to ~382 MHz after buildHfiTables()
 volatile uint32_t gCurGpuOpp = 0, gCurGpuMhz = 0, gCurGpuBwKbps = 0;
 volatile bool gApiUp = false;
 baldur_gpu_recovery::RecoveryGuard gRecovery = {};
 int gWaiterDrainEvent = 0;
 volatile uint32_t gLastFence = 0;
-uint32_t gFixedGpuOpp = 10u; // resolved dynamically to ~578 MHz unless pinned by gpu-opp=N
+uint32_t gFixedGpuOpp = 6u; // resolved dynamically to ~382 MHz unless pinned by gpu-opp=N
 IOLock *gHfiLock = nullptr;
 bool gHfiQuiet = false;
+IOLock *gCeilingLock = nullptr;
+opd2515_power::GpuCeilingSlots gGpuCeilingSlots = {};
+volatile uint32_t gGpuExternalCapKhz = 0u;
 volatile uint32_t gGpuDcvsWant = 0u;
 volatile uint32_t gGpuDcvsOn   = 0u;
 int gGpuDcvsEvt = 0;
@@ -735,8 +738,8 @@ bool buildHfiTables() {
         IOLog("BaldurGpu: no GPU OPPs matched gfx.lvl!\n");
         return false;
     }
-    // Resolve SM8850 UI floor (~578 MHz) and BW-DCVS GX floor (~826 MHz) dynamically from active OPPs
-    gUiFloorOpp = opd2515_power::gpuOppForMhz(gGpuMhz, gNumGpu - 1u, 578u);
+    // Resolve SM8850 UI floor (~382 MHz) and BW-DCVS GX floor (~826 MHz) dynamically from active OPPs
+    gUiFloorOpp = opd2515_power::gpuOppForMhz(gGpuMhz, gNumGpu - 1u, opd2515_power::kBaldurGpuUiFloorMhz);
     __atomic_store_n(&gGpuBwGxFloorOpp,
                      opd2515_power::gpuOppForMhz(gGpuMhz, gNumGpu - 1u, 826u), __ATOMIC_RELEASE);
     IOLog("BaldurGpu: QFPROM speed_bin=0x%x override=%d -> bin=%u (%u OPPs, %u..%u MHz, ui_floor=%u/%uMHz bw_floor=%u/%uMHz)\n",
@@ -1848,6 +1851,8 @@ void gpuDcvsEnable() {
     uint32_t cur = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
     if (cur < 1u || cur >= gNumGpu) cur = gFixedGpuOpp;
     gDcvs.init(cur, gNumGpu - 1u, gUiFloorOpp);
+    gDcvs.externalCapOpp = opd2515_power::gpuCapOppForKhz(
+        gGpuMhz, gDcvs.maxOpp, __atomic_load_n(&gGpuExternalCapKhz, __ATOMIC_ACQUIRE));
     gBwDcvs.init();
     gpuGbifReadCounters(gGbifLast);
     gDcvsLastBusyTicks = gpuReadBusyTicks();
@@ -1952,17 +1957,27 @@ void gpuDcvsTick() {
         preBusyPct, bwMbps, waitPct, curAb, uiActive, false, bwDcvsOn, bwFloor,
         bwGxCapOpp, bwIdx, bwAbMbps);
 
-    const uint32_t utilPct = uiActive ? 50u : __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE);
+    gDcvs.externalCapOpp = opd2515_power::gpuCapOppForKhz(
+        gGpuMhz, gDcvs.maxOpp, __atomic_load_n(&gGpuExternalCapKhz, __ATOMIC_ACQUIRE));
+
+    const uint32_t utilPct = uiActive ? opd2515_power::kBaldurGpuUiUtilPct
+                                      : __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE);
     const uint32_t nextOpp = opd2515_power::gpuDcvsStep(
         gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm, press,
         nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, bwGxCapOpp);
     __atomic_store_n(&gGpuBusyPct, gDcvs.lastBusyPct, __ATOMIC_RELEASE);
 
-    const bool wantMinBw = (nextOpp == prevOpp) &&
-        (__atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u) &&
-        gDcvs.idleMs >= 80ULL && !fenceMoved && !uiActive;
-    const bool leaveMinBw = prevMinBw && (nextOpp != prevOpp || fenceMoved || uiActive || !wantMinBw);
-    const bool effMinBw = wantMinBw ? true : (prevMinBw && !leaveMinBw);
+    const baldur_gpu_idle::MinBwTransitionInput minBwIn = {
+        prevMinBw,
+        __atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u,
+        __atomic_load_n(&gGpuIfpcOn, __ATOMIC_ACQUIRE) != 0u,
+        __atomic_load_n(&gGpuIfpcFast, __ATOMIC_ACQUIRE) != 0u,
+        nextOpp == prevOpp,
+        fenceMoved,
+        uiActive,
+        gDcvs.idleMs,
+    };
+    const bool effMinBw = baldur_gpu_idle::computeEffectiveMinBw(minBwIn);
 
     const uint32_t nextBaseBw = gpuDefaultBwIdxForOpp(nextOpp);
     const bool abqOn = (__atomic_load_n(&gGpuAbqOn, __ATOMIC_ACQUIRE) != 0u);
@@ -2815,6 +2830,18 @@ bool coreOobGet() {
     return true;
 }
 
+static uint32_t gpuRestoredOppForIfpcExit() {
+    uint32_t opp = __atomic_load_n(&gIfpcSavedOpp, __ATOMIC_ACQUIRE);
+    if (opp < 1u) opp = 1u;
+    if (opp >= gNumGpu) opp = gFixedGpuOpp;
+    const uint32_t extCapKhz = __atomic_load_n(&gGpuExternalCapKhz, __ATOMIC_ACQUIRE);
+    if (extCapKhz != 0u && gNumGpu > 1u) {
+        const uint32_t capOpp = opd2515_power::gpuCapOppForKhz(gGpuMhz, gNumGpu - 1u, extCapKhz);
+        if (capOpp >= 1u && opp > capOpp) opp = capOpp;
+    }
+    return opp;
+}
+
 __attribute__((noinline))
 bool coreEnsureOobLocked() {
     if (gCoreOob) return true;
@@ -2825,9 +2852,7 @@ bool coreEnsureOobLocked() {
     if (ok) {
         __atomic_fetch_add(&gIfpcWakeups, 1u, __ATOMIC_RELAXED);
         if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u) {
-            uint32_t opp = __atomic_load_n(&gIfpcSavedOpp, __ATOMIC_ACQUIRE);
-            if (opp < 1u) opp = 1u;
-            if (opp >= gNumGpu) opp = gFixedGpuOpp;
+            const uint32_t opp = gpuRestoredOppForIfpcExit();
             if (gpuVoteOpp(opp, true, false)) {
                 gDcvs.curOpp = opp;
                 gDcvs.idleMs = 0ULL;
@@ -2991,7 +3016,10 @@ void gpuIfpcTick() {
                     uint32_t cur = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
                     if (cur < 1u || cur >= gNumGpu) cur = 1u;
                     __atomic_store_n(&gIfpcSavedOpp, cur, __ATOMIC_RELEASE);
-                    (void)gpuVoteOpp(1u, true, true); // 195 MHz + bus level 0 (MINBW)
+                    if (gpuVoteOpp(1u, true, true)) { // 160 MHz + bus level 0 (MINBW)
+                        gDcvs.curOpp = 1u;
+                        gDcvs.downStreak = 0u;
+                    }
                 }
                 IOLockUnlock(gSubmitLock);
             }
@@ -3013,7 +3041,10 @@ void gpuIfpcTick() {
                     uint32_t cur = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
                     if (cur < 1u || cur >= gNumGpu) cur = 1u;
                     __atomic_store_n(&gIfpcSavedOpp, cur, __ATOMIC_RELEASE);
-                    (void)gpuVoteOpp(1u, true, true); // 195 MHz + bus level 0 (MINBW)
+                    if (gpuVoteOpp(1u, true, true)) { // 160 MHz + bus level 0 (MINBW)
+                        gDcvs.curOpp = 1u;
+                        gDcvs.downStreak = 0u;
+                    }
                     const bool prevQ = gWlogQuiet;
                     gWlogQuiet = true;
                     W_G(GMU_HOST2GMU_INTR_SET, kOobGpuClear);
@@ -4634,9 +4665,7 @@ void opd2515_gpu_space_destroy(uint32_t space) {
         if (ready && !fastIfpc) {
             ready = coreEnsureOobLocked();
         } else if (ready && __atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u) {
-            uint32_t opp = __atomic_load_n(&gIfpcSavedOpp, __ATOMIC_ACQUIRE);
-            if (opp < 1u) opp = 1u;
-            if (opp >= gNumGpu) opp = gFixedGpuOpp;
+            const uint32_t opp = gpuRestoredOppForIfpcExit();
             if (gpuVoteOpp(opp, true, false)) {
                 gDcvs.curOpp = opp;
             }
@@ -4850,9 +4879,7 @@ int opd2515_gpu_agx_submit(uint32_t id, const uint64_t *ib, const uint32_t *dwor
             return -1;
         }
     } else if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u) {
-        uint32_t opp = __atomic_load_n(&gIfpcSavedOpp, __ATOMIC_ACQUIRE);
-        if (opp < 1u) opp = 1u;
-        if (opp >= gNumGpu) opp = gFixedGpuOpp;
+        const uint32_t opp = gpuRestoredOppForIfpcExit();
         if (gpuVoteOpp(opp, true, false)) {
             gDcvs.curOpp = opp;
             gDcvs.idleMs = 0ULL;
@@ -5099,6 +5126,34 @@ void adreno830_dcvs_park_if_above(uint32_t requiredKhz) {
     if (curMhz * 1000u > requiredKhz) {
         adreno830_dcvs_park();
     }
+}
+
+IOReturn baldur_gpu_set_ceiling(uintptr_t client, uintptr_t khz) {
+    IOLock *lk = __atomic_load_n(&gCeilingLock, __ATOMIC_ACQUIRE);
+    if (!lk) {
+        IOLock *fresh = IOLockAlloc();
+        if (fresh && !OSCompareAndSwapPtr(nullptr, fresh, reinterpret_cast<void * volatile *>(&gCeilingLock))) {
+            IOLockFree(fresh);
+        }
+        lk = __atomic_load_n(&gCeilingLock, __ATOMIC_ACQUIRE);
+    }
+    if (lk) IOLockLock(lk);
+    bool changed = false;
+    const bool ok = gGpuCeilingSlots.set(client, khz, &changed);
+    const uint32_t effectiveKhz = gGpuCeilingSlots.effectiveKhz;
+    if (ok) {
+        __atomic_store_n(&gGpuExternalCapKhz, effectiveKhz, __ATOMIC_RELEASE);
+    }
+    if (lk) IOLockUnlock(lk);
+    if (!ok) return kIOReturnBadArgument;
+    if (changed) {
+        IOLog("BaldurGpu: ceiling client=%lu req=%lu kHz -> effective=%u kHz\n",
+              static_cast<unsigned long>(client), static_cast<unsigned long>(khz), effectiveKhz);
+        if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u) {
+            thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
+        }
+    }
+    return kIOReturnSuccess;
 }
 
 void opd2515_gpu_set_dcvs(int on) {

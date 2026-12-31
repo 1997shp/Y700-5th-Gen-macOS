@@ -49,7 +49,7 @@ constexpr bool shouldPollXo(uint64_t tickNum) { return (tickNum % kXoPollTicks) 
 constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) == 0; }
 static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
               "periodic log ticks must coincide with XO ADC poll ticks");
-int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 1, thermalProfile = 0;
+int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0, thermalProfile = 0;
 uint32_t gPolledDemandReady = 0;
 int config SYSCTL_HANDLER_ARGS;
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, baldur_cpu, CTLFLAG_RW, 0, "CPU frequency policy");

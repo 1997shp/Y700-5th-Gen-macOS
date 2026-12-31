@@ -309,8 +309,13 @@ void opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassiveDec
     if (outCapTable)     *outCapTable     = kBaldurGpuPressureCapsMhz;
 }
 
-uint32_t opd2515_thermal_get_profile_gen(void) { return 0; }
-int opd2515_buttons_is_screen_off(void) { return 0; }
+int baldur_displays_all_off(void);
+uint32_t opd2515_thermal_get_profile_gen(void) {
+    // Sm8750Gpu cannot link Sm8750Thermal symbols directly; skin/LPM GPU ceilings
+    // arrive via callPlatformFunction("sm8750-gpu-ceiling") and GpuDcvsState::externalCapOpp.
+    return 0;
+}
+int opd2515_buttons_is_screen_off(void) { return baldur_displays_all_off(); }
 int opd2515_dump_ws_crash(int force) { (void)force; return 0; }
 void sm8750_gpu_input_boost(void);
 
