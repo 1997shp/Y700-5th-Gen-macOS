@@ -83,12 +83,21 @@ void ensureMapLock() {
 }
 
 void ensureGicd() {
-    if (gGicd) return;
-    IODeviceMemory *m = IODeviceMemory::withRange(kGicdPhys, kGicdSize);
-    if (!m) return;
-    gGicdMap = m->map(kIOMapAnywhere | kIOMapInhibitCache);
-    m->release();
-    if (gGicdMap) gGicd = reinterpret_cast<volatile uint32_t *>(gGicdMap->getVirtualAddress());
+    if (__atomic_load_n(&gGicd, __ATOMIC_ACQUIRE)) return;
+    ensureMapLock();
+    if (gMapLock) IOLockLock(gMapLock);
+    if (!__atomic_load_n(&gGicd, __ATOMIC_ACQUIRE)) {
+        IODeviceMemory *m = IODeviceMemory::withRange(kGicdPhys, kGicdSize);
+        if (m) {
+            IOMemoryMap *map = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+            m->release();
+            if (map) {
+                gGicdMap = map;
+                __atomic_store_n(&gGicd, reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()), __ATOMIC_RELEASE);
+            }
+        }
+    }
+    if (gMapLock) IOLockUnlock(gMapLock);
 }
 
 bool qmpWaitWord(uint32_t off, uint32_t want) {
@@ -206,13 +215,18 @@ void baldur_io_unmap(vm_offset_t addr, vm_size_t sz) {
     if (found) found->release();
 }
 
+void baldur_gicd_prepare(void) {
+    ensureGicd();
+}
+
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked) {
     if (intid < 32u || intid >= 1020u) return kIOReturnBadArgument;
-    ensureGicd();
-    if (!gGicd) return kIOReturnNoResources;
+    // Must stay strictly IRQ-safe: never allocate IODeviceMemory or acquire VM map locks here.
+    volatile uint32_t *gicd = __atomic_load_n(&gGicd, __ATOMIC_ACQUIRE);
+    if (!gicd) return kIOReturnNotReady;
     const uint32_t regOff = (masked ? 0x180u : 0x100u) + 4u * (intid / 32u);
     const uint32_t bit = 1u << (intid % 32u);
-    gGicd[regOff / 4u] = bit;
+    gicd[regOff / 4u] = bit;
     __asm__ volatile("dsb sy" ::: "memory");
     return kIOReturnSuccess;
 }

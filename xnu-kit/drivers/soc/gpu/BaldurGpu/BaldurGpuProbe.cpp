@@ -32,6 +32,7 @@ using namespace opd2515_gen8;
 extern "C" {
 vm_offset_t baldur_io_map(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 void baldur_io_unmap(vm_offset_t addr, vm_size_t sz);
+void baldur_gicd_prepare(void);
 boolean_t ml_set_interrupts_enabled(boolean_t enable);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
@@ -57,6 +58,7 @@ extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
 
 bool     opd2515_gpu_agx_up(void);
+bool     opd2515_gpu_wait_if_recovering(uint32_t maxMs);
 int      opd2515_gpu_space_create(uint32_t *space);
 void     opd2515_gpu_space_destroy(uint32_t space);
 int      opd2515_gpu_agx_map(uint32_t id, uint64_t va, const uint64_t *pa, uint32_t pages, bool read_only);
@@ -2479,12 +2481,17 @@ volatile uint32_t gStallCount = 0;
 volatile SharedStatLine *gStatLine = nullptr;
 volatile BaldurFencePage *gFencePage = nullptr;
 volatile uint32_t gStatSeq = 0;
+IOSimpleLock *gStatLock = nullptr;
 
 volatile uint32_t gIrqActive = 0, gIrqCount = 0, gIrqStatus = 0, gIrqMasked = 0, gSpuriousIrqStreak = 0;
 bool gIrqAttached = false;
 int gFenceEvent = 0;
 
 void statPublish() {
+    IOSimpleLock *sl = __atomic_load_n(&gStatLock, __ATOMIC_ACQUIRE);
+    IOInterruptState ints = 0;
+    if (sl) ints = IOSimpleLockLockDisableInterrupt(sl);
+
     const bool up = __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE);
     const bool effectivelyUp = gRecovery.statusEffectivelyUp(up);
     const volatile uint32_t *fv = gFenceView;
@@ -2495,7 +2502,8 @@ void statPublish() {
 
     volatile SharedStatLine *p = __atomic_load_n(&gStatLine, __ATOMIC_ACQUIRE);
     if (p) {
-        const uint32_t s = __atomic_add_fetch(&gStatSeq, 2u, __ATOMIC_ACQ_REL) - 1u;  // odd while updating
+        const uint32_t s = gStatSeq + 1u;  // odd while updating (serialized by gStatLock)
+        gStatSeq = s + 1u;
         p->seq = s;
         __asm__ volatile("dmb ishst" ::: "memory");
         p->flags = effectivelyUp ? 1u : 2u;  // bit 0 = IRQ retire active, bit 1 = poisoned/down
@@ -2523,6 +2531,8 @@ void statPublish() {
         __atomic_store_n(&fp->flags, flags, __ATOMIC_RELEASE);
         __atomic_store_n(&fp->epoch, epoch, __ATOMIC_RELEASE);
     }
+
+    if (sl) IOSimpleLockUnlockEnableInterrupt(sl, ints);
 }
 
 // Lock-free display fence-watch hook (mirrors Adreno740 M4.8 Component C):
@@ -2626,6 +2636,17 @@ void coreIrqOn() {
     gIrqCount = 0;
     gIrqStatus = 0;
     gIrqMasked = 0;
+    // Prepare GICD mapping and IRQ-safe stat lock in thread context before attaching hard IRQ.
+    baldur_gicd_prepare();
+    if (!__atomic_load_n(&gStatLock, __ATOMIC_ACQUIRE)) {
+        IOSimpleLock *fresh = IOSimpleLockAlloc();
+        if (fresh) {
+            IOSimpleLock *expected = nullptr;
+            if (!__atomic_compare_exchange_n(&gStatLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                IOSimpleLockFree(fresh);
+            }
+        }
+    }
     W_G(RBBM_INT_CLEAR_CMD, 0xffffffffu);
     if (!gIrqAttached) {
         uint32_t rb = 0;
@@ -4017,6 +4038,34 @@ bool gpuRecoverHang() {
         settle();
         gSubmitTrace.clear();
         __atomic_store_n(&gLastFence, savedLastFence, __ATOMIC_RELEASE);
+        // Re-arm GMU/GBIF DCVS counters and resync baselines after GMU/core reset so DCVS
+        // neither underflows GBIF deltas nor stays pinned at a stale pre-hang OPP.
+        if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u && gGpu && gmuReadable() && gNumGpu > 1u) {
+            const bool prevQ = gWlogQuiet;
+            gWlogQuiet = true;
+            W_G(GPU_GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
+            W_G(GMU_CX_GMU_POWER_COUNTER_SELECT_XOCLK_0, (gDcvsSaved[1] & ~0xffu) | 0x20u);
+            W_G(GMU_CX_GMU_POWER_COUNTER_ENABLE, 1u);
+            const uint32_t gbifClr = rdG(GBIF_PERF_PWR_CNT_CLR);
+            W_G(GBIF_PERF_PWR_CNT_CLR, gbifClr | 0x0003000fu);
+            W_G(GBIF_PERF_PWR_CNT_CLR, gbifClr & ~0x0003000fu);
+            W_G(GBIF_PERF_CNT_SEL, 0x2f2e2322u);
+            W_G(GBIF_PWR_CNT_SEL, (gGbifSaved[2] & ~0x0000ffffu) | 0x00000100u);
+            W_G(GBIF_PERF_PWR_CNT_EN, gGbifSaved[0] | 0x0003000fu);
+            gWlogQuiet = prevQ;
+            uint32_t cur = __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE);
+            if (cur < 1u || cur >= gNumGpu) cur = gFixedGpuOpp;
+            gDcvs.init(cur, gNumGpu - 1u, gUiFloorOpp);
+            gDcvs.externalCapOpp = opd2515_power::gpuCapOppForKhz(
+                gGpuMhz, gDcvs.maxOpp, __atomic_load_n(&gGpuExternalCapKhz, __ATOMIC_ACQUIRE));
+            gBwDcvs.init();
+            gpuGbifReadCounters(gGbifLast);
+            gDcvsLastBusyTicks = gpuReadBusyTicks();
+            gDcvsLastAbs       = mach_absolute_time();
+            gDcvsLastFence     = savedLastFence;
+            gDcvsThermCnt      = 0u;
+            gDcvsProfileGen    = opd2515_thermal_get_profile_gen();
+        }
         const uint32_t done = __atomic_add_fetch(&gRestartDone, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&gApiUp, true, __ATOMIC_RELEASE);
         gRecovery.endRecovery(/*reopenGate=*/true);
@@ -4422,7 +4471,19 @@ void runGpuProbe(void *arg, wait_result_t) {
                         assert_wait_timeout(reinterpret_cast<event_t>(&gGpuDcvsEvt), THREAD_UNINT, waitMs, NSEC_PER_MSEC);
                         (void)thread_block(THREAD_CONTINUE_NULL);
                         __atomic_store_n(&gGpuWorkerSlow, 0u, __ATOMIC_RELEASE);
-                        if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) break;
+                        if (!__atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE)) {
+                            // Never fall through to Stage 4.2/4.3 cleanup_maps (which unmaps MMIO/views
+                            // and frees gScmLock while AGXAccelerator/userclients may still exist).
+                            if (!gRecovery.isRecovering()) {
+                                static bool agxWithdrawn = false;
+                                if (!agxWithdrawn) {
+                                    agxWithdrawn = true;
+                                    opd2515_agx_withdraw("gpu unrecoverable");
+                                }
+                                IOSleep(1000);
+                            }
+                            continue;
+                        }
 
                         if (__atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE) != 0u) {
                             gpuDcvsTick();
@@ -4611,6 +4672,10 @@ bool waitIfRecovering(uint32_t maxMs = 3000u) {
         (void)thread_block(THREAD_CONTINUE_NULL);
     }
     return __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE);
+}
+
+bool opd2515_gpu_wait_if_recovering(uint32_t maxMs) {
+    return waitIfRecovering(maxMs);
 }
 
 int opd2515_gpu_space_create(uint32_t *space) {
@@ -5210,9 +5275,16 @@ void opd2515_gpu_set_ifpc(int on) {
 void opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    const bool up = __atomic_load_n(&gApiUp, __ATOMIC_ACQUIRE);
-    out->up = up ? 1u : 0u;
-    if (!up) return;
+    const auto wakeDrain = []() {
+        thread_wakeup(reinterpret_cast<event_t>(&gWaiterDrainEvent));
+    };
+    // Enter RecoveryGuard waiter scope so gpuRecoverHang() cannot collapse GX/SMMU MMIO under us.
+    baldur_gpu_recovery::WaiterScope waiter(&gRecovery, &gApiUp, wakeDrain);
+    if (!waiter.entered) {
+        out->up = 0u;
+        return;
+    }
+    out->up = 1u;
     const uint32_t issued  = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
     const uint32_t retired = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
     out->pending = issued - retired;
