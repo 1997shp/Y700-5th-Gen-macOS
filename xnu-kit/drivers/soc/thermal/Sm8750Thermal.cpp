@@ -27,6 +27,7 @@
 #include "Governor.h"
 #include "ThermalEnvelope.h"
 #include "ThermalPollPolicy.h"
+#include "ThermalReadings.h"
 #include "Sm8750ThermalHid.h"
 using namespace sm8750thermal;
 
@@ -553,7 +554,7 @@ void Sm8750Thermal::publishThermalPressure(envelope::Stage stage, uint32_t speed
     setProperty("thermal-state", uint64_t(uint32_t(stateVal)), 32);
     setProperty("thermal-warning-level", warnLevel, 32);
     setProperty("cpu-speed-limit", speedLimitPct, 32);
-    if (peakCpuDeciC > -2049)
+    if (!sm8850Mode && peakCpuDeciC > -2049)
         setProperty("hottest-cpu-deci-c", uint64_t(uint32_t(peakCpuDeciC)), 32);
 
     IOPMrootDomain *root = getPMRootDomain();
@@ -690,7 +691,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d); setProperty(name, dom.levels[ceiling].khz, 32);
     snprintf(name, sizeof(name), "cpu%u-ceiling-mhz", d); setProperty(name, (dom.levels[ceiling].khz + 500u) / 1000u, 32);
     snprintf(name, sizeof(name), "cpu%u-cooling-state", d); setProperty(name, coolingState, 32);
-    if (hottestDeciC[d] > -2049) {
+    if (!sm8850Mode && hottestDeciC[d] > -2049) {
         snprintf(name, sizeof(name), "cpu%u-temp-deci-c", d);
         setProperty(name, uint64_t(uint32_t(hottestDeciC[d])), 32);
     }
@@ -763,6 +764,7 @@ void Sm8750Thermal::pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t
         }
     }
 
+    publishTsens(*this, cdevMax);
     lastValidTsens = totalValid;
     lastValidCpuTsens = cpuValid;
     lastSocPeakDeciC = socPeak;
@@ -830,11 +832,11 @@ void Sm8750Thermal::pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t
         }
         if (adcReady) {
             err = adc.convert(adc::sm8850::kSkin, reading);
-            if (err == adc::Err::none) setProperty("skin-mC", uint64_t(uint32_t(reading.milliC)), 32);
-            else removeProperty("skin-mC");
             if (adc.stopped != adc::Err::none) adcReady = false;
         }
         readConnectors();
+        // A shared ADC failure may skip skin entirely or stop the ADC at a connector.
+        publishSkin(*this, adcReady && err == adc::Err::none, reading.milliC);
     }
 
     const uint64_t now = mach_absolute_time();
@@ -947,7 +949,6 @@ void Sm8750Thermal::pollSm8850(uint64_t tickNum, bool doXo, bool doLog, uint64_t
         char hotName[24];
         snprintf(hotName, sizeof(hotName), "tsens%u[%u]", hotCtrl, hotSensor);
         setProperty("hottest-soc-sensor", hotName);
-        if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
         if (ddrTemp > envelope::kTsensInvalidDeciC) setProperty("ddr-temp-deci-c", uint64_t(uint32_t(ddrTemp)), 32);
         setProperty("cpu-mode", uint32_t(curMode), 32);
         setProperty("cpu-thermal-profile", curMode == 0 ? "read-only" : (prof == 1u ? "performance" : prof == 2u ? "quiet" : "balanced"));

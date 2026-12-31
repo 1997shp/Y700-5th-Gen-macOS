@@ -14,6 +14,7 @@
 #include "PenLink.h"
 #include "UsbcWake.h"
 #include "BaldurPowerHid.h"
+#include "PackTemperature.h"
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
@@ -319,7 +320,6 @@ static const struct { const char *name; int id; bool signedValue; } measurements
     {"PackVoltageUV", PbmVoltage, false},
     {"PackDischargeCurrentUA", PbmCurrent, true},
     {"PackChargeCounterUAH", PbmChargeCounter, false},
-    {"PackTemperatureCentiC", PbmTemperature, true},
     {"BatteryStatus", PbmStatus, false},
     {"BatteryHealth", PbmHealth, false},
     {"ChargeType", PbmChargeType, false},
@@ -337,6 +337,7 @@ static const struct { const char *name; int id; bool signedValue; } measurements
     {"PPSGrantMA", PbmUsbPpsMax, false},
 };
 static void clearMeasurements() {
+    runtime.service->removeProperty("PackTemperatureCentiC");
     for (const auto &f : measurements) runtime.service->removeProperty(f.name);
     runtime.service->removeProperty("NetChargeCurrentUA");
     runtime.service->removeProperty("PPSSourceMV"); runtime.service->removeProperty("PPSSourceMA");
@@ -437,6 +438,7 @@ static void sample(uint64_t now) {
         view.mv = m.supply.raisedMv(m.fixedMv); view.ma = m.supply.lockedUA / 1000;
     }
     bool valid = publish(runtime.service, b, session.contract, view, now);
+    publishPackTemperature(*runtime.service, valid && b.value[PbmPresent] != 0, b.value[PbmTemperature]);
     flag("TelemetryValid", valid);
     number("LastRefreshUptimeMS", now, 64);
     if (valid) {
