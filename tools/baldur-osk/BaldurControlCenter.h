@@ -6,7 +6,7 @@
 //   - Lazily created ONLY when the user taps the menu bar icon.
 //   - Immediately torn down (all NSVisualEffectViews deactivated, momentum timer stopped,
 //     panel set to nil, all global/local monitors removed) when closed -> 0.0% idle CPU.
-//   - Compact 624pt vertical layout fits standard portrait & landscape scales without clipping,
+//   - Compact 686pt vertical layout fits standard portrait & landscape scales without clipping,
 //     AND embeds a dedicated dual-input scroll container supporting BOTH mouse scroll wheel /
 //     trackpad scroll AND 1:1 direct single-finger touch drag (plus momentum coast & Up/Down/PgUp/PgDn).
 #pragma once
@@ -182,6 +182,7 @@ typedef struct {
 @property (nonatomic, readonly) double maxScrollY;
 @property (nonatomic, readonly) BOOL isScrollable;
 - (instancetype)initWithViewportFrame:(NSRect)frame contentHeight:(CGFloat)contentH;
+- (void)updateViewport;
 - (void)setScrollY:(double)y active:(BOOL)active;
 - (void)handleScrollWheel:(NSEvent *)event;
 - (void)scrollByPoints:(double)deltaY;
@@ -236,10 +237,7 @@ typedef struct {
         self.wantsLayer = YES;
         self.layer.backgroundColor = [NSColor clearColor].CGColor;
         self.layer.masksToBounds = YES;
-        if (contentH > frame.size.height + 0.5) {
-            self.layer.cornerRadius = 20.0;
-            self.layer.cornerCurve = kCACornerCurveContinuous;
-        }
+        self.layer.cornerCurve = kCACornerCurveContinuous;
         self.allowedTouchTypes = NSTouchTypeMaskDirect;
 
         _docHost = [[BaldurFlippedHostView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, contentH)];
@@ -249,10 +247,8 @@ typedef struct {
 
         _indicator = [[BaldurCCScrollIndicatorView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
         _indicator.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        _indicator.contentHeight = contentH;
-        _indicator.viewportHeight = frame.size.height;
-        _indicator.scrollY = 0.0;
         [self addSubview:_indicator positioned:NSWindowAbove relativeTo:_docHost];
+        [self updateViewport];
 
         [self addGestureRecognizer:[[BaldurCCTouchGR alloc] initWithContainer:self]];
     }
@@ -265,6 +261,13 @@ typedef struct {
 - (double)scrollY { return _scrollY; }
 - (double)maxScrollY { return MAX(0.0, _contentHeight - self.bounds.size.height); }
 - (BOOL)isScrollable { return self.maxScrollY > 0.5; }
+
+- (void)updateViewport {
+    [self stopMomentum];
+    _indicator.scrollingActive = NO;
+    self.layer.cornerRadius = self.isScrollable ? 20.0 : 0.0;
+    [self setScrollY:_scrollY active:NO];
+}
 
 - (void)scheduleIndicatorIdle {
     [_indicatorFadeTimer invalidate];
@@ -1160,12 +1163,14 @@ typedef struct {
 @interface BaldurControlCenterController : NSObject
 @property (nonatomic, weak) id<BaldurControlCenterDelegate> delegate;
 @property (nonatomic, readonly) BOOL visible;
-- (void)toggleFromStatusButton:(NSStatusBarButton *)button withState:(BaldurControlCenterState *)state;
+- (void)toggleFromStatusItem:(NSStatusItem *)item withState:(BaldurControlCenterState *)state;
+- (void)reposition;
 - (void)refreshState:(BaldurControlCenterState *)state;
 - (void)hide;
 @end
 
 @implementation BaldurControlCenterController {
+    __weak NSStatusItem *_statusItem;
     BaldurKeyableGlassPanel *_panel;
     BaldurCCScrollContainerView *_scrollContainer;
     BaldurCCInteractiveView *_ccView;
@@ -1183,7 +1188,45 @@ typedef struct {
     [_ccView setNeedsDisplay:YES];
 }
 
-- (void)toggleFromStatusButton:(NSStatusBarButton *)button withState:(BaldurControlCenterState *)state {
+- (NSRect)panelFrame {
+    NSStatusBarButton *button = _statusItem.button;
+    NSWindow *window = button.window;
+    NSScreen *screen = window.screen ?: [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
+    NSRect vf = screen.visibleFrame;
+    if (NSIsEmptyRect(vf)) return NSZeroRect;
+
+    CGFloat midX = NSMaxX(vf);
+    if (window) {
+        NSRect rect = [button convertRect:button.bounds toView:nil];
+        midX = NSMidX([window convertRectToScreen:rect]);
+    }
+    BaldurCCFrame visible = { vf.origin.x, vf.origin.y, vf.size.width, vf.size.height };
+    BaldurCCFrame frame = baldur_cc_panel_frame(visible, midX, [BaldurCCInteractiveView preferredWidth],
+                                               [BaldurCCInteractiveView preferredHeight]);
+    return NSMakeRect(frame.x, frame.y, frame.width, frame.height);
+}
+
+- (void)reposition {
+    if (!self.visible) return;
+    NSRect frame = [self panelFrame];
+    if (NSIsEmptyRect(frame) || NSEqualRects(frame, _panel.frame)) return;
+    [_panel setFrame:frame display:NO];
+    [_scrollContainer updateViewport];
+    if (_ccView.frame.size.width != frame.size.width) {
+        NSSize size = NSMakeSize(frame.size.width, [BaldurCCInteractiveView preferredHeight]);
+        [_scrollContainer.docHost setFrameSize:size];
+        [_ccView setFrameSize:size];
+        [_ccView rebuildCardBackdrops:_cardBackdrops inHost:_scrollContainer.docHost];
+    }
+    [_ccView setNeedsDisplay:YES];
+}
+
+// AppKit can move the status item after delivering the screen change notification.
+- (void)statusWindowMoved:(NSNotification *)note {
+    if (note.object == _statusItem.button.window) [self reposition];
+}
+
+- (void)toggleFromStatusItem:(NSStatusItem *)item withState:(BaldurControlCenterState *)state {
     if (self.visible) {
         [self hide];
         return;
@@ -1191,21 +1234,13 @@ typedef struct {
     // Debounce click-outside immediately re-opening on the same status button tap
     if (([NSDate timeIntervalSinceReferenceDate] - _lastHideTime) < 0.15) return;
 
-    NSScreen *scr = button.window.screen ?: [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
-    NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 952, 1520);
-    CGFloat w = [BaldurCCInteractiveView preferredWidth];
+    _statusItem = item;
+    NSRect frame = [self panelFrame];
+    if (NSIsEmptyRect(frame)) return;
+    CGFloat w = frame.size.width, panelH = frame.size.height;
     CGFloat contentH = [BaldurCCInteractiveView preferredHeight];
-    CGFloat panelH = MIN(contentH, MAX(240.0, vf.size.height - 12.0));
 
-    CGFloat x = round(NSMaxX(vf) - w - 10.0);
-    if (button.window) {
-        NSRect br = [button.window convertRectToScreen:button.frame];
-        CGFloat cand = round(NSMidX(br) - w * 0.5);
-        x = MAX(vf.origin.x + 8.0, MIN(NSMaxX(vf) - w - 8.0, cand));
-    }
-    CGFloat y = round(NSMaxY(vf) - panelH - 6.0);
-
-    _panel = [[BaldurKeyableGlassPanel alloc] initWithContentRect:NSMakeRect(x, y, w, panelH)
+    _panel = [[BaldurKeyableGlassPanel alloc] initWithContentRect:frame
                                                         styleMask:NSWindowStyleMaskBorderless
                                                           backing:NSBackingStoreBuffered
                                                             defer:NO];
@@ -1232,6 +1267,8 @@ typedef struct {
     [_scrollContainer.docHost addSubview:_ccView];
     [_ccView rebuildCardBackdrops:_cardBackdrops inHost:_scrollContainer.docHost];
     _panel.contentView = _scrollContainer;
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(statusWindowMoved:)
+                                                name:NSWindowDidMoveNotification object:nil];
 
     _panel.alphaValue = 0.0;
     [NSApp activateIgnoringOtherApps:YES];
@@ -1277,6 +1314,8 @@ typedef struct {
 
 - (void)hide {
     if (!_panel) return;
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidMoveNotification object:nil];
+    _statusItem = nil;
     _lastHideTime = [NSDate timeIntervalSinceReferenceDate];
     if (_globalClickMonitor) { [NSEvent removeMonitor:_globalClickMonitor]; _globalClickMonitor = nil; }
     if (_localEventMonitor)  { [NSEvent removeMonitor:_localEventMonitor];  _localEventMonitor = nil; }
