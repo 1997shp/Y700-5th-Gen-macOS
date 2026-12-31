@@ -127,7 +127,7 @@
 
 详见完整步骤：[docs/FLASHING_AND_DUALBOOT.md](docs/FLASHING_AND_DUALBOOT.md)；仅使用 Windows 电脑的用户可直接复制 [docs/AI_WINDOWS_INSTALL_PROMPT.md](docs/AI_WINDOWS_INSTALL_PROMPT.md) 中的提示词交给 AI 助手按安全门控分步执行。核心步骤：
 
-1. **前往 QQ 群下载文件**：加入下方 [QQ 交流群](#交流群) 获取对应内存版本（**12GB 刷 12GB 版，16GB 刷 16GB 版**）的 `boot-baldur-uefi-v4-{12gb|16gb}.zip`、`baldur-macos-esp-{12gb|16gb}.img.gz`、通用 `baldur-macos-disk.img.gz`、`baldur-set-tries1`、`baldur-partition.sh` 与 `boot-repack-kernel.py`。
+1. **前往 QQ 群下载文件**：加入下方 [QQ 交流群](#交流群) 获取对应内存版本（**12GB 刷 12GB 版，16GB 刷 16GB 版**）的 `boot-baldur-uefi-v4-{12gb|16gb}.zip`、`baldur-macos-esp-{12gb|16gb}.img.gz`、通用 `baldur-macos-disk.img.gz`、`baldur-set-tries1`、`baldur-arm-once.sh`、`baldur-partition.sh` 与 `boot-repack-kernel.py`。
 2. **确认免解 `efisp` 与 Root**：确认平板已使用免解 BL 的 `efisp`，且 Android 已获取 Root；随后关闭系统 OTA 自动更新。
 3. **备份**：备份个人 Android 数据（分区后需格式化一次 `userdata`），并在 Android Root 下备份原厂 `boot_a`（重打包 `boot_b` 要用）：
    ```bat
@@ -148,13 +148,16 @@ adb shell "su -c 'gzip -dc /data/local/tmp/baldur-macos-disk.img.gz | dd of=/dev
 
 在已 Root 的 Android 系统中连接 USB（无需解锁 BL；**16GB 机型用 `baldur-macos-esp-16gb.img.gz`，12GB 机型请替换为 `baldur-macos-esp-12gb.img.gz`**）：
 
+> 先按[刷机指南第 6 步](docs/FLASHING_AND_DUALBOOT.md)部署同一版本的 `baldur-set-tries1` 和 `baldur-arm-once.sh`。若已安装旧版 KernelSU 菜单，请先更新或停用。更新时保持供电和 USB 连接。脚本在写入前会核实当前和下一次启动均为 A，若已预置 B 则先切回 A 并验证。
+
 ```bat
 :: 16GB 机型示例（12GB 机型请将文件名替换为 baldur-macos-esp-12gb.img.gz）
-adb push baldur-macos-esp-16gb.img.gz /data/local/tmp/baldur-macos-esp.img.gz && adb shell "su -c 'set -e; gzip -dc /data/local/tmp/baldur-macos-esp.img.gz | dd of=/dev/block/by-name/macos_esp bs=4M; sync; rm -f /data/local/tmp/baldur-macos-esp.img.gz; service call android.hardware.boot.IBootControl/default 9 i32 1; blockdev --flushbufs /dev/block/sde; /data/local/tmp/baldur-set-tries1 /dev/block/sde && reboot'"
+adb shell -T "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp-stdin'" < baldur-macos-esp-16gb.img.gz
 ```
 
-- 设备会自动重启进入 **槽位 B → UniXNU → macOS 27.3**；
-- 在 macOS 中菜单栏点击 **「重启到安卓」** 或长按电源键重启，即可因 `tries=1` 消耗完毕而**自动无损回退至槽位 A（Android）**。
+只有命令退出码为 0 且最后看到 `ARMED_OK`，才单独执行 `adb reboot` 进入 macOS。报错、断连或没有成功标记时**不要重启**，请按[回退说明](docs/FLASHING_AND_DUALBOOT.md#切槽失败时的处理)核对下一次启动槽位。
+
+进入 macOS 后，可从菜单栏选择 **「重启到安卓」**，回到槽位 A（Android）。
 
 ### 3. 提取 macOS 诊断日志（回退 Android 后执行）
 

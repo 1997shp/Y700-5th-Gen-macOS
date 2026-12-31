@@ -22,7 +22,7 @@
 
 菜单在绘图前读取一次输入设备，覆盖固件首次连接 `ConIn` 时可能输出的警告。图片按需分块读取，256 KiB 缓存在交权前释放。图片缺失、读取出错或缓存分配失败时交回 UniXNU。
 
-KernelSU 模块仅在 Android A 槽运行，等待 IBootControl 服务最多 30 秒。它从 `boot_a` 和 `boot_b` 解析同一个启动 LUN（`sdd` 或 `sde`），切换到 B 槽后先运行 `baldur-set-tries1 --dry`，再将 `boot_b` 设为 `tries=1, successful=0`。预置失败时请求切回 A 槽。一次机会耗尽且尚未重新预置时，固件会回退到 Android。
+KernelSU 模块仅在 Android A 槽运行，等待 IBootControl 服务最多 30 秒。安装时和每次自动切槽前都会运行[只读预检](FLASHING_AND_DUALBOOT.md)，确认启动盘及 B 槽固件样本。工具版本过旧、检测到 `baldur-esp-incomplete` 标记或无法查询下一次启动槽位时停止。写入菜单文件前必须确认下次启动为 A，若已预置 B 则先恢复并验证 A。切换到 B 槽后先干跑，再设置 `tries=1, successful=0`。切槽后预置失败会请求切回 A 槽，并在日志中区分[回退已确认、失败和无法验证](FLASHING_AND_DUALBOOT.md#切槽失败时的处理)。
 
 ---
 
@@ -39,6 +39,7 @@ tools/baldur-boot-gui/
 ├── ksu_module/
 │   └── dualboot_bootmenu/
 │       ├── module.prop                # KernelSU 模块元数据
+│       ├── baldur-arm-once.sh         # 与手动安装共用的单次启动与失败回退脚本
 │       └── service.sh                 # 安卓开机自动预置 Slot B (tries=1) 守护脚本
 └── src/
     ├── baldur_boot_gui.c              # UEFI 菜单、偏好存储、USB30 修复与主机预览
@@ -53,7 +54,7 @@ tools/baldur-boot-gui/
 ## 三、一键安装与卸载
 
 ### 前置条件
-- 平板已按 `MiaM1ku/Y700-5th-Gen-macOS` 刷好双系统（存在 `macos_esp` 分区且安卓端存在 `/data/adb/baldur-set-tries1`）；
+- 已按[双系统指南](FLASHING_AND_DUALBOOT.md)完成安装，将新版 `baldur-set-tries1` 部署到 `/data/adb/baldur-set-tries1` 并赋予可执行权限。先用 `adb shell "su -c '/data/adb/baldur-set-tries1 --check-b-slot --require-sync'"` 验证，更新模块时也需要更新此文件。
 - 平板当前处于**已 Root 的安卓系统（Slot A）**，已开启 USB 调试，并通过**长边 USB-C 口**连接电脑。
 - 电脑上装有 Bash、ADB、Python 3 和 `shasum`，从仓库根目录执行命令。请保留完整的 `tools/baldur-boot-gui` 目录。
 
@@ -62,7 +63,9 @@ tools/baldur-boot-gui/
 chmod +x tools/baldur-boot-gui/deploy_dualboot_gui.sh
 ./tools/baldur-boot-gui/deploy_dualboot_gui.sh install
 ```
-安装器将 `BaldurBootGui.efi` 和 `src/menu_assets.rgb` 一起写入 `macos_esp` 的 `EFI/UniXNU/Drivers/`，校验两个文件和 `unixnu.toml` 的 SHA-256。它注册图形菜单，将 UniXNU 的 `timeout` 设为 `0`，移除打包器生成的重复 Android 和关机选项。看到 `ARMED_OK` 后重启平板。
+安装器将 `BaldurBootGui.efi` 和 `src/menu_assets.rgb` 一起写入 `macos_esp` 的 `EFI/UniXNU/Drivers/`，校验两个文件和 `unixnu.toml` 的 SHA-256。它注册图形菜单，将 UniXNU 的 `timeout` 设为 `0`，移除打包器生成的重复 Android 和关机选项。仅当安装器成功退出且看到 `ARMED_OK` 后才重启平板。
+
+安装器先上传并校验模块，再持锁替换 ESP 文件和 KernelSU 模块。若 KernelSU 已禁用模块或标记为待删除，请先在 KernelSU 中处理该状态。替换失败时尝试恢复原文件。两者已同步但预置失败时，保留配套的新文件，尝试回到 A，并保持自动预置停用。请保留安装器输出和下方日志，核对下一次启动槽位，排查后重新执行完整安装。不要直接删除停用文件或强行重启。
 
 ### 可选：跨重启记住方向和上次确认的系统
 
@@ -92,7 +95,9 @@ chmod +x tools/baldur-boot-gui/deploy_dualboot_gui.sh
 ```bash
 adb shell "su -c 'cat /data/adb/dualboot_bootmenu.log'"
 ```
-正常输出末尾为：`ARMED_OK: Next reboot/power-on will launch BaldurBootGui.efi (Android / macOS).`
+若安装器提示 `Cleanup incomplete`，请保留锁目录和 ESP 上的 `.baldur-update` 备份，暂时不要重启或再次安装。
+
+若看到 `Cannot acquire`，请按[刷机指南](FLASHING_AND_DUALBOOT.md)检查是否已有 ESP 更新或菜单预置正在执行，切勿强行删除锁。正常输出末尾为 `ARMED_OK: Next reboot/power-on will launch BaldurBootGui.efi (Android / macOS).`
 
 ### 3. 临时停用 Android 端自动预置（不卸载）
 在安卓端执行：
@@ -105,7 +110,7 @@ adb shell "su -c 'touch /data/adb/dualboot_bootmenu_disable'"
 ```bash
 ./tools/baldur-boot-gui/deploy_dualboot_gui.sh uninstall
 ```
-卸载时使用首次安装保存的 `.pre_gui.bak` 恢复配置及已有菜单文件，移除本次新增的菜单文件和记忆标记，删除 KernelSU 模块并请求切回 A 槽。通过 OTG 入口安装的菜单请用同一入口卸载。
+卸载时使用首次安装保存的 `.pre_gui.bak` 恢复配置及已有菜单文件，移除本次新增的菜单文件和记忆标记，卸载 ESP 并再次确认下次启动为 A 后才删除 KernelSU 模块。通过 OTG 入口安装的菜单请用同一入口卸载。
 
 ---
 
