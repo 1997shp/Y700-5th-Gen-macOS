@@ -2869,7 +2869,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 
 			noteWait(mach_absolute_time() - began);
 			if (k != 0) {
-				return gpu_->up() ? kIOReturnTimeout : kIOReturnNotReady;
+				return (k == -2 || gpu_->up()) ? kIOReturnTimeout : kIOReturnNotReady;
 			}
 		}
 		if (impinval_) {
@@ -2887,7 +2887,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		return kIOReturnSuccess;
 	}
 	case mGetTimestamp: {
-		uint64_t t = gpu_->up() ? gpu_->ticks() : 0;
+		uint64_t t = gpu_->ticks();
 
 		if (t == 0) {
 			return kIOReturnNotReady;
@@ -3306,7 +3306,7 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 					break;
 				}
 				if (k != 0) {
-					r = gpu_->up() ? kIOReturnTimeout : kIOReturnNotReady;
+					r = (k == -2 || gpu_->up()) ? kIOReturnTimeout : kIOReturnNotReady;
 					break;
 				}
 			}

@@ -351,12 +351,17 @@ static void testHangRecoveryGuard() {
     const uint32_t genBefore = g.snapshotHfiGen();
     const uint32_t genDuring = g.beginRecovery(&apiUp);
     assert(!apiUp);
+    assert(g.isRecovering());
+    assert(g.statusEffectivelyUp(apiUp));
     assert(genDuring == genBefore + 1u);
     assert(!g.effectiveIfpcWant(&ifpcWant));
     assert(ifpcWant == 1u); // user/policy desire preserved, only suppressed
     // Policy disables IFPC mid-recovery; endRecovery() must honor that disable.
     __atomic_store_n(&ifpcWant, 0u, __ATOMIC_RELEASE);
     g.endRecovery(true);
+    assert(!g.isRecovering());
+    assert(!g.statusEffectivelyUp(false));
+    assert(g.statusEffectivelyUp(true));
     assert(!g.gateClosed());
     assert(!g.effectiveIfpcWant(&ifpcWant));
     assert(ifpcWant == 0u);
