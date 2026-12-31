@@ -3635,6 +3635,25 @@ int sysctlNativeBoot(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 struct sysctl_oid gOidNativeBoot;
 
+uint32_t gBgScanWanted = 0;
+
+int sysctlBgScan(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gBgScanWanted, __ATOMIC_ACQUIRE));
+  int err = SYSCTL_OUT(req, &value, sizeof value);
+  if (err || !req->newptr) return err;
+  int incoming = 0;
+  if (req->newlen != sizeof incoming) return EINVAL;
+  err = SYSCTL_IN(req, &incoming, sizeof incoming);
+  if (err) return err;
+  if (incoming != 0 && (incoming < 30 || incoming > 3600)) return EINVAL;
+  __atomic_store_n(&gBgScanWanted, uint32_t(incoming), __ATOMIC_RELEASE);
+  IOLog("Sm8750Wifi: machdep.sm8750_wifi_bgscan=%d (%s)\n", incoming,
+        incoming ? "periodic associated bgscan interval (s)" : "associated bgscan disabled");
+  return 0;
+}
+struct sysctl_oid gOidBgScan;
+
 }  // namespace
 
 // The Apple80211 front end lives in Sm8750WifiEthernet.cpp.  SET 20 is parsed there
@@ -3807,6 +3826,19 @@ void registerPsSysctl()
   gOidLinkRest.oid_version = SYSCTL_OID_VERSION;
   gOidLinkRest.oid_refcnt = 0;
   sysctl_register_oid(&gOidLinkRest);
+  __atomic_store_n(&gBgScanWanted, gArgs.bgScanS, __ATOMIC_RELEASE);
+  gOidBgScan.oid_parent = &sysctl__machdep_children;
+  gOidBgScan.oid_number = OID_AUTO;
+  gOidBgScan.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidBgScan.oid_arg1 = nullptr;
+  gOidBgScan.oid_arg2 = 0;
+  gOidBgScan.oid_name = "sm8750_wifi_bgscan";
+  gOidBgScan.oid_handler = sysctlBgScan;
+  gOidBgScan.oid_fmt = "I";
+  gOidBgScan.oid_descr = "Sm8750Wifi associated bgscan interval in seconds: 0 disabled, 30..3600 periodic";
+  gOidBgScan.oid_version = SYSCTL_OID_VERSION;
+  gOidBgScan.oid_refcnt = 0;
+  sysctl_register_oid(&gOidBgScan);
 }
 
 void registerJoinSysctl()
@@ -4014,7 +4046,8 @@ bool level8Event(uint32_t id, const uint8_t *payload, uint32_t length);
 enum : uint32_t { kBgScanNone = 0, kBgScanArmed, kBgScanSent, kBgScanOver };
 uint32_t gBgScan, gBgScanIdNow, gBgScanSeed, gBgScanCount;
 bool gBgScanDone, gBgScanRefused;
-uint64_t gBgScanAt, gBgScanNext;
+uint64_t gBgScanAt, gBgScanNext, gBgScanDueSince, gLastTrafficUs;
+uint32_t gBgScanLastS;
 // 2026-11-23 (20261123-wifi-rejoin/ANALYSIS.md, Sm8750WifiScanExpireV1): an idle background scan (no station) ends its round
 // with scanExpire; the access point of an association that ended by itself is its suspect, and until gBgScanQuickUntil the
 // idle scans come every kBgScanQuickS s, so that a network back on the air is in the list (and airportd's next scan) soon.
@@ -5684,7 +5717,8 @@ __attribute__((noinline)) void psTurn()
     gPs.applied = 0;
     gPs.step = 0;
   }
-  const uint32_t want = __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE) ? 1u : 0u;
+  const bool awdlActive = awdlInUse();
+  const uint32_t want = (!awdlActive && __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE)) ? 1u : 0u;
   if (want == gPs.applied && gPs.step == 0) return;
   WmiWriter w;
   uint32_t n = 0;
@@ -5707,8 +5741,9 @@ __attribute__((noinline)) void psTurn()
   gPs.step = 0;
   gPs.applied = want;
   ++gPs.changes;
-  note("level 8: power save %s (the station's mode %u%s), association generation %u, change %u (machdep.sm8750_wifi_ps)",
-       want ? "on" : "off", want, want ? ", dozing after the inactivity time" : "", gPs.generation, gPs.changes);
+  note("level 8: power save %s (the station's mode %u%s), association generation %u, change %u (%s)",
+       want ? "on" : "off", want, want ? ", dozing after the inactivity time" : "", gPs.generation, gPs.changes,
+       awdlActive ? "AWDL active" : "machdep.sm8750_wifi_ps");
 }
 
 // The PCIe link's rest (WifiLinkRest.h), once the port is open: the firmware's loader does not stand a sleeping link, and a restart
@@ -5895,8 +5930,12 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint32_
     ++gL8.en0Dropped;
     return;
   }
-  if (batch.deliver(frame, length, csumValid)) ++gL8.toEn0;
-  else ++gL8.en0Dropped;
+  if (batch.deliver(frame, length, csumValid)) {
+    ++gL8.toEn0;
+    if (kind != kDpRxEapol) gLastTrafficUs = nowUs();
+  } else {
+    ++gL8.en0Dropped;
+  }
 }
 
 // The association's state, as the join machine has it, into the data path, en0 and the port.
@@ -6225,7 +6264,7 @@ void level8Requests(uint64_t now)
 bool level8Transmit()
 {
   // Reap completed TX cookies before taking gTxLock so PCIe MMIO never runs under gTxLock.
-  if (gDp.freeTx == kDpTxBuffers) dpReapTx(gDp, gChipIo);
+  if (gDp.freeTx == kDpTxBuffers && dpReapTx(gDp, gChipIo) > 0) gLastTrafficUs = nowUs();
   // Stage frames into the TCL ring in memory under one gTxLock hold, then ring the doorbell once outside gTxLock.
   // One slice can fill up to kDpTxBuffers; re-enter the worker loop between slices so RX and WMI control get a turn.
   bool staged = false;
@@ -6329,6 +6368,7 @@ bool level8Turn(uint64_t now)
     const bool awdlRx = gAwdlBridge && gAwdlBridge->rxActive();
     const bool strictEn0 = awdlRx || (gAwdlBridge && gAwdlBridge->rxFilterDirty());
     dpAwdlRx(gDp, strictEn0);
+    const uint32_t txCompBefore = gDp.st.txCompletions;
     if (strictEn0) {
       const AwdlBridgeIo aio = awdlBridgeIo();
       dpPollEx(
@@ -6344,6 +6384,7 @@ bool level8Turn(uint64_t now)
         level8Deliver(kind, frame, length, csumValid, now, batch);
       });
     }
+    if (gDp.st.txCompletions != txCompBefore) gLastTrafficUs = nowUs();
   }
   level8Follow(now);
   level8Requests(now);
@@ -6521,12 +6562,33 @@ void liveBgEnded(bool ran)
 __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64_t openedAt, bool stopping, bool idle = false)
 {
   if (gUserControl.radioStop() || (!idle && !gUserControl.allowed(gUserControl.read()))) return;
+  const uint32_t bgScanS = __atomic_load_n(&gBgScanWanted, __ATOMIC_ACQUIRE);
+  bgScanCheckIntervalRestart(gBgScan, gBgScanNext, gBgScanLastS, bgScanS, now, stopping, kBgScanNone, kBgScanOver);
   // (review of ee9980a, #3) with the menu binding on (sm8750-wifi-apple80211), a scan again every sm8750-wifi-bgscan s while
   // associated, so that the menu's snapshot follows the networks around; without it only the fast pass's one
-  if (gBgScan == kBgScanOver && gArgs.bgScanS && gBgScanNext && now >= gBgScanNext && !stopping) gBgScan = kBgScanArmed;
+  if (gBgScan == kBgScanOver && bgScanS && gBgScanNext && now >= gBgScanNext && !stopping) {
+    gBgScan = kBgScanArmed;
+    if (!gBgScanDueSince) gBgScanDueSince = now;
+  }
   // (one scan at a time: the menu's scan for a name first)
   if (gBgScan == kBgScanArmed && !stopping && !nameScanActive(gNameScan) &&
       (idle || (gSta.step == kStaAssociated && now >= openedAt + kBgScanAfterOpenMs))) {
+    const bool explicitScan = gLive.bgRide != 0;
+    if (!idle && !explicitScan && !gBgScanDueSince) gBgScanDueSince = now;
+    const bool trafficBusy = bgScanTrafficBusy(nowUs(), gLastTrafficUs);
+    const BgScanGate gate = bgScanAssociatedGate(idle, explicitScan, bgScanS, trafficBusy, now, gBgScanDueSince);
+    if (gate == kBgGateCancel) {
+      gBgScan = kBgScanOver;
+      gBgScanNext = 0;
+      gBgScanDueSince = 0;
+      return;
+    }
+    if (gate == kBgGateDefer) {
+      gBgScan = kBgScanOver;
+      gBgScanNext = now + kBgScanTrafficDeferMs;
+      return;
+    }
+    gBgScanDueSince = 0;
     static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
     request = gLink.request;         // level 6's channels (the regulatory list's), its dwell times
     gBgScanIdNow = kBgScanId + (gBgScanCount & 1u);   // the two ids in turn: a late event of the last one ends nothing
@@ -6554,7 +6616,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
     gLink.scan.keepSet = gSta.vdevUp && !gSta.disconnect;
     for (unsigned k = 0; k < 6; ++k) gLink.scan.keepBssid[k] = gLink.scan.keepSet ? gSta.bssid[k] : 0;
     if (gBgScanIdle) scanRoundBegin(gLink.scan);
-    const uint32_t every = idle && now < gBgScanQuickUntil && gArgs.bgScanS > kBgScanQuickS ? kBgScanQuickS : gArgs.bgScanS;
+    const uint32_t every = idle && now < gBgScanQuickUntil && bgScanS > kBgScanQuickS ? kBgScanQuickS : bgScanS;
     gBgScanNext = every ? now + uint64_t(every) * 1000 : 0;
     note("level 7: background scan: %u channel(s), %s",
          request.channelCount, rc == 1 ? "asked for" : "NOT sent (the command could not be built or was refused)");
@@ -6624,6 +6686,13 @@ __attribute__((noinline)) void liveScanTurn(IOService *owner, uint64_t now, bool
          step == kLiveRideBg ? "background scan" : "scan for names");
     break;
   case kLiveArmBg:
+    if (liveScanCanUseCache(gSta.step == kStaAssociated, bgScanTrafficBusy(nowUs(), gLastTrafficUs),
+                            gLink.scan.count, now, gBgScanAt)) {
+      liveBgEnded(true);
+      note("level 7: Sm8750WifiLiveScanV1 ask %u: every network: served from fresh scan cache (%u network(s), active traffic)",
+           asked, gLink.scan.count);
+      break;
+    }
     gBgScan = kBgScanArmed;   // bgScanTurn sends it (its channels, its list) and its end ends the ask
     note("level 7: Sm8750WifiLiveScanV1 ask %u: every network: a background scan now, %s", asked, where);
     break;
@@ -6893,6 +6962,7 @@ __attribute__((noinline)) void ladderReset()
   renew(gCe);
   renew(gHtt);
   gHttPlanned = false;
+  gLastTrafficUs = 0;
   renew(gDp);
   gDpPlanned = false;
   linkReset(gLink);
@@ -7010,6 +7080,7 @@ __attribute__((noinline)) void userStopScans()
   // began during an idle scan without background scans until level 8's link-up armed them again.
   if (gBgScan != kBgScanNone) gBgScan = kBgScanArmed;
   gBgScanNext = 0;
+  gBgScanDueSince = 0;
 }
 
 // Each turn of level 7 after the link's (its hand-off turn sends a country asked and a new domain's channel list): a
@@ -7153,8 +7224,11 @@ int level7(IOService *owner)
   const char *why = nullptr;
   uint32_t sendWaits = 0;
   // a fast pass scans beside its association (bgScanTurn); with the menu binding on, every pass does, and again periodically
-  gBgScan = gPass.fast || gArgs.bgScanS ? kBgScanArmed : kBgScanNone;
+  const uint32_t initBgScanS = __atomic_load_n(&gBgScanWanted, __ATOMIC_ACQUIRE);
+  gBgScan = gPass.fast || initBgScanS ? kBgScanArmed : kBgScanNone;
   gBgScanNext = 0;
+  gBgScanDueSince = 0;
+  gBgScanLastS = initBgScanS;
   gBgScanIdle = gBgSuspectSet = false;
   gBgScanQuickUntil = 0;
   if (!gPass.level7At) gPass.level7At = nowMs();
@@ -7193,7 +7267,8 @@ int level7(IOService *owner)
     linkRun(gLink, now);
     countryTurn(owner, now, false);
     if (gArgs.level >= 8) level8Turn(now);
-    if ((request.nativeOwner && gArgs.bgScanS) || gLive.bgRide) bgScanTurn(owner, now, 0, false, true);
+    if ((request.nativeOwner && __atomic_load_n(&gBgScanWanted, __ATOMIC_ACQUIRE)) || gLive.bgRide)
+      bgScanTurn(owner, now, 0, false, true);
     liveScanTurn(owner, now, true);
     if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) { why = "the idle firmware stopped"; break; }
     // Preserve the 20 ms between-join idle cadence from Wi-Fi pin 3365412e Sm8750Wifi.cpp.
@@ -7407,10 +7482,12 @@ int level7(IOService *owner)
     const uint64_t at = nowMs();
     gBgScanQuickUntil = at + kBgScanQuickMs;
     gBgScanNext = at;   // a background scan still running ends first; the idle one follows at once
+    gBgScanDueSince = 0;
     if (gBgScan == kBgScanOver || gBgScan == kBgScanNone) gBgScan = kBgScanArmed;
+    const uint32_t bgScanS = __atomic_load_n(&gBgScanWanted, __ATOMIC_ACQUIRE);
     note("level 7: Sm8750WifiScanExpireV1 join %u ended by %s: the next idle scan looks for its access point (idle scans every "
          "%u s for %u min)", joins, gSta.disconnect ? staDisconnectName(gSta.disconnect) : "no answer from the access point",
-         gArgs.bgScanS > kBgScanQuickS ? kBgScanQuickS : gArgs.bgScanS, kBgScanQuickMs / 60000);
+         bgScanS > kBgScanQuickS ? kBgScanQuickS : bgScanS, kBgScanQuickMs / 60000);
   }
   if (gArgs.level >= 8) level8Follow(nowMs());
   if (userStopped) {
