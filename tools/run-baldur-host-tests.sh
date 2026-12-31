@@ -347,5 +347,23 @@ run_test "wifi-sae" bash -c '
     userland/wifi-services/sm8750-wifi-supplicant/tests/sae_host.c -o "$OUT/t_wifi_sae"
   "$OUT/t_wifi_sae"
 '
+run_test "ramblock-persist-tail-grow" bash -c '
+  "$CXX" -std=c++17 -O1 -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/common/ramblock \
+    drivers/common/ramblock/tests/persist_tail_grow.cpp -o "$OUT/t_ramblock_grow"
+  "$OUT/t_ramblock_grow"
+'
+run_test "ramblock-persist-writeback" bash -c '
+  "$CXX" -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/common/ramblock \
+    drivers/common/ramblock/tests/persist_writeback.cpp -o "$OUT/t_ramblock_wb"
+  "$OUT/t_ramblock_wb"
+'
+run_test "ramblock-data-unmap" bash -c '
+  "$CXX" -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/common/ramblock \
+    drivers/common/ramblock/tests/data-unmap.cpp -o "$OUT/t_ramblock_unmap"
+  "$OUT/t_ramblock_unmap"
+'
 
 echo "ALL $PASS BALDUR HOST UNIT TESTS PASSED."

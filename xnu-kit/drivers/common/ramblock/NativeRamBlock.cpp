@@ -29,6 +29,7 @@
 #include <libkern/libkern.h>
 #include "SparseDisk.h"
 #include "PersistOverlay.h"
+#include "InnerGptGrow.h"
 #include "DirectDisk.h"
 #include "DirectConcurrent.h"
 #include "DirectUnmap.h"
@@ -434,6 +435,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
     const bool write = buffer->getDirection() == kIODirectionOut;
     if (write && __atomic_load_n(&directFailed, __ATOMIC_ACQUIRE)) return kDirectTryFallback;
     if (!overlay.active || (write && overlay.readOnly)) return kDirectTryFallback;
+    if (overlay.crossesSplit(firstPage, totalPages)) return kDirectTryFallback;
     if (!write && !overlay.hasRange(firstPage, totalPages)) return kDirectTryFallback;
 
     const uint64_t subStart = mach_absolute_time();
@@ -479,7 +481,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
     buffer->retain();
 
     const int rc = native_ufs_store_submit_pages_batch_async(
-      write ? 1 : 0, 0, persist::pageBlock(overlay.pages, firstPage), totalPages,
+      write ? 1 : 0, 0, overlay.pageBlock(firstPage), totalPages,
       buffer, 0, onDirectAsyncSubDone, req);
     if (rc <= 0) {
       buffer->complete(dir);
@@ -607,33 +609,68 @@ public:
     baldur_log::logf("NativeRamBlock: ", "the storage controller failed (%s): the macos partition cannot be opened; Data runs in RAM "
                     "this boot and everything written to it is lost at the next boot", why);
   }
+  struct PendingGrow {
+    bool active = false;
+    uint64_t oldPages = 0, targetPages = 0, generation = 0, flattened = 0, partitionBlocks = 0;
+    uint32_t flags = 0;
+    uint8_t targetSeed[32] = {};
+  };
+
+  static void computeEmptySeedHash(uint64_t pages, uint8_t out[32]) {
+    SeedDisk empty;
+    empty.bytes = pages * 4096ULL;
+    SHA256_CTX context;
+    seedIdentity(empty, context, [](SHA256_CTX &c) { SHA256_Init(&c); },
+                 [](SHA256_CTX &c, const void *p, size_t n) { SHA256_Update(&c, p, n); },
+                 [](SHA256_CTX &c, uint8_t *dst) { SHA256_Final(dst, &c); }, out);
+  }
+
+  void applyDiskSize(uint64_t pages, const uint8_t hash[32]) {
+    const uint64_t logical = pages * 4096ULL;
+    big.bytes = sparse.bytes = logical;
+    capacity = logical / 512ULL;
+    memcpy(seedHash, hash, 32);
+    memcpy(native_ram_block_seed_sha256, hash, 32);
+    native_ram_block_bytes = logical;
+  }
+
   // An empty seed of another size than the installed system disk (one ESP image, macos partitions of different sizes): the disk takes
   // the store's size, once the header proves to be a system store made for the empty seed of that size. Before the disk is published.
-  void adoptStoreSize() {
+  // When running read-write (mode == 2) on a v1 system store whose macos partition has >= 2 GiB of trailing free space, also plans
+  // a zero-copy v1 -> v2 tail expansion (gated by baldur-auto-grow, default 1).
+  void adoptStoreSize(unsigned mode, PendingGrow *pendingGrow) {
+    if (pendingGrow) *pendingGrow = {};
     if (!&native_ufs_store_header) return;
     uint8_t *block = static_cast<uint8_t *>(IOMallocZero(persist::kBlock));
     if (!block) return;
     uint64_t room = 0;
     persist::HeaderInfo info;
-    if (native_ufs_store_header(block, &room) && !persist::parseHeader(block, &info) && info.pages != big.bytes / 4096) {
+    if (native_ufs_store_header(block, &room) && !persist::parseHeader(block, &info)) {
       const uint64_t pages = persist::systemStorePages(block, room);
-      SeedDisk empty;
-      empty.bytes = pages * 4096;
       uint8_t hash[32] = {};
-      SHA256_CTX context;
-      if (pages)
-        seedIdentity(empty, context, [](SHA256_CTX &c) { SHA256_Init(&c); },
-                     [](SHA256_CTX &c, const void *p, size_t n) { SHA256_Update(&c, p, n); },
-                     [](SHA256_CTX &c, uint8_t *out) { SHA256_Final(out, &c); }, hash);
+      if (pages) computeEmptySeedHash(pages, hash);
       if (pages && !memcmp(hash, info.seed, 32)) {
-        IOLog("NativeRamBlock: the installed system disk has %llu MiB, the boot bundle says %llu MiB: the installed disk's size is used\n",
-              pages / 256, big.bytes >> 20);
-        big.bytes = sparse.bytes = empty.bytes;
-        capacity = empty.bytes / 512;
-        memcpy(seedHash, hash, 32);
-        memcpy(native_ram_block_seed_sha256, hash, 32);
-        native_ram_block_bytes = empty.bytes;
-      } else {
+        if (pages != big.bytes / 4096ULL) {
+          IOLog("NativeRamBlock: the installed system disk has %llu MiB (v%u), the boot bundle says %llu MiB: the installed disk's size is used\n",
+                pages / 256, info.version, big.bytes >> 20);
+          applyDiskSize(pages, hash);
+        }
+        int autoGrow = 1;
+        PE_parse_boot_argn("baldur-auto-grow", &autoGrow, sizeof(autoGrow));
+        if (pendingGrow && mode == 2 && autoGrow != 0 && info.version == persist::kVersion1) {
+          const uint64_t targetPages = persist::tailExpandTargetPages(pages, room);
+          if (targetPages > pages) {
+            pendingGrow->active = true;
+            pendingGrow->oldPages = pages;
+            pendingGrow->targetPages = targetPages;
+            pendingGrow->flags = info.flags;
+            pendingGrow->generation = info.generation;
+            pendingGrow->flattened = info.flattened;
+            pendingGrow->partitionBlocks = room;
+            computeEmptySeedHash(targetPages, pendingGrow->targetSeed);
+          }
+        }
+      } else if (info.pages != big.bytes / 4096ULL) {
         IOLog("NativeRamBlock: the installed system disk's header says %llu MiB (boot bundle %llu MiB, macos partition %llu MiB) and is not "
               "usable: not a system disk, or larger than the partition\n", info.pages / 256, big.bytes >> 20, room / 256);
       }
@@ -651,7 +688,8 @@ public:
     // An empty seed is a system disk's: the disk is all in the store the installer wrote (PersistOverlay.h kSystem). The macos
     // partition holds only that store, so any other seed leaves it closed: no other store is ever made or replaced there.
     const bool systemSeed = isBig && !big.capacity;
-    if (mode && systemSeed) adoptStoreSize();
+    PendingGrow pendingGrow;
+    if (mode && systemSeed) adoptStoreSize(mode, &pendingGrow);
     seedText(seedHash, ours);
     if (mode && (sparse.pages || isBig) && !systemSeed) {
       native_data_persist_state = 4;
@@ -660,21 +698,68 @@ public:
         &native_ufs_store_sync && &native_ufs_store_gpt_check) {
       uint64_t pages = (isBig ? big.bytes : sparse.bytes) / 4096, first = 0;
       const char *why = "";
+      const uint64_t openBlocks = pendingGrow.active ? persist::windowBlocks(pendingGrow.targetPages)
+                                                     : persist::windowBlocks(pages);
       native_data_persist_pages = pages;
       native_data_persist_gpt = native_ufs_store_gpt_check();
-      if (!native_ufs_store_open(persist::windowBlocks(pages), &first, &why)) {
+      if (!native_ufs_store_open(openBlocks, &first, &why)) {
         native_data_persist_state = 4;
         IOLog("NativeRamBlock: persistent store refused: %s\n", why);
       } else {
         native_data_persist_first_lba = first;
+        stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
+        StoreOps ops;
+        bool grewNow = false;
+        if (pendingGrow.active && stage) {
+          persist::GrowScratch *scratch = static_cast<persist::GrowScratch *>(IOMallocZero(sizeof(persist::GrowScratch)));
+          if (scratch) {
+            const persist::GrowResult gr = persist::upgradeV1ToV2(
+              ops, pendingGrow.oldPages, pendingGrow.targetPages, pendingGrow.targetSeed,
+              pendingGrow.flags, pendingGrow.generation, pendingGrow.flattened, stage, kStagePages, scratch);
+            IOFree(scratch, sizeof(persist::GrowScratch));
+            if (gr != persist::GrowResult::FailedBeforeCommit) {
+              grewNow = true;
+              pages = pendingGrow.targetPages;
+              applyDiskSize(pages, pendingGrow.targetSeed);
+              native_data_persist_pages = pages;
+              seedText(seedHash, ours);
+              baldur_log::logf("NativeRamBlock: ",
+                "auto-grow v1->v2: expanded system disk %llu MiB -> %llu MiB (partition %llu MiB, gpt=%s)",
+                pendingGrow.oldPages / 256, pages / 256, pendingGrow.partitionBlocks / 256,
+                gr == persist::GrowResult::GrewWithGpt ? "relocated"
+                  : (gr == persist::GrowResult::FailedAfterCommit ? "deferred" : "skipped"));
+            } else {
+              baldur_log::logf("NativeRamBlock: ",
+                "auto-grow v1->v2 failed before commit; keeping original %llu MiB v1 store untouched",
+                pendingGrow.oldPages / 256);
+            }
+          }
+        }
         uint64_t bb = persist::bitmapBlocks(pages);
         overlayBits = static_cast<uint8_t *>(IOMallocZero(bb * persist::kBlock));
         overlayDirty = static_cast<uint8_t *>(IOMallocZero(persist::dirtyBitmapBytes(pages)));
-        stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
         overlay.setDirtyBitmap(overlayDirty);
-        StoreOps ops;
         persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, systemSeed)
                                                     : persist::Open::Failed;
+        if (result == persist::Open::Resumed && mode == 2 && !grewNow && overlay.isSplit()) {
+          if (persist::GrowScratch *scratch = static_cast<persist::GrowScratch *>(IOMallocZero(sizeof(persist::GrowScratch)))) {
+            const int rec = persist::finishInnerGptRelocation(ops, overlay, scratch);
+            IOFree(scratch, sizeof(persist::GrowScratch));
+            if (rec > 0) {
+              baldur_log::logf("NativeRamBlock: ",
+                "auto-grow v2 recovery: completed deferred inner GPT tail relocation to %llu MiB",
+                overlay.pages / 256);
+            } else if (rec < 0) {
+              baldur_log::logf("NativeRamBlock: ",
+                "auto-grow v2 recovery: inner GPT check/relocation hit I/O error");
+            }
+          }
+        }
+        if (result == persist::Open::Resumed) {
+          setProperty("StoreVersion", static_cast<uint64_t>(overlay.version), 32);
+          setProperty("StoreBasePages", overlay.basePages, 64);
+          setProperty("StoreTotalPages", overlay.pages, 64);
+        }
         native_data_persist_header = static_cast<uint32_t>(overlay.header);
         native_data_persist_flags = overlay.flags;
         native_data_persist_store_tag = persist::seedTag(overlay.storeSeed);
@@ -1396,7 +1481,7 @@ void NativeRamBlock::storeUnmapOpen()
 {
   uint32_t perCommand = 0;
   const char *why = "";
-  const uint64_t floor = persist::pageBlock(overlay.pages, 0);
+  const uint64_t floor = overlay.pageBlock(0);
   if (!native_ufs_store_unmap_open(floor, &perCommand, &why)) {
     IOLog("NativeRamBlock: Data unmap off: %s; the disk does not advertise unmap\n", why);
     return;
@@ -1487,13 +1572,20 @@ IOReturn NativeRamBlock::unmap(IOBlockStorageDeviceExtent *extents, UInt32 exten
     const bool usable = !directFailed && overlay.active && !overlay.readOnly;
     const uint64_t t0 = mach_absolute_time();
     for (UInt32 k = 0; k < extentsCount; ++k) {
-      DirectRun run;
-      if (!usable || !directUnmapRun(capacity, overlay.pages, extents[k].blockStart, extents[k].blockCount, &run)) {
+      DirectRun runs[2];
+      const unsigned nruns = usable ? directUnmapRuns(overlay, capacity, extents[k].blockStart, extents[k].blockCount, runs) : 0;
+      if (!nruns) {
         __atomic_fetch_add(&native_data_persist_unmap_skipped, 1, __ATOMIC_RELAXED);
         continue;
       }
-      if (native_ufs_store_unmap(run.block, run.count)) __atomic_fetch_add(&native_data_persist_unmap_pages, run.count, __ATOMIC_RELAXED);
-      else __atomic_fetch_add(&native_data_persist_unmap_failures, 1, __ATOMIC_RELAXED);
+      for (unsigned r = 0; r < nruns; ++r) {
+        if (overlay.overlapsMetadata(runs[r].block, runs[r].count)) {
+          __atomic_fetch_add(&native_data_persist_unmap_skipped, 1, __ATOMIC_RELAXED);
+          continue;
+        }
+        if (native_ufs_store_unmap(runs[r].block, runs[r].count)) __atomic_fetch_add(&native_data_persist_unmap_pages, runs[r].count, __ATOMIC_RELAXED);
+        else __atomic_fetch_add(&native_data_persist_unmap_failures, 1, __ATOMIC_RELAXED);
+      }
     }
     __atomic_fetch_add(&unmapTicks, mach_absolute_time() - t0, __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_data_persist_unmap_calls, 1, __ATOMIC_RELAXED);

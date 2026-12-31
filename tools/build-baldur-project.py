@@ -431,8 +431,14 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             /bin/ls -la /System/Library/Video/Plug-Ins/BaldurVideoService.bundle 2>&1 || true
             /usr/sbin/ioreg -l -r -c Sm8750Video -d 1 2>&1 | /usr/bin/head -n 60
             /usr/sbin/ioreg -l -r -c AppleVideoToolboxParavirtualizationDriver -d 1 2>&1 | /usr/bin/head -n 45
-            echo "--- IOReg NativeUfs & Slot-A Probe (read-only) ---"
+            echo "--- IOReg NativeUfs, NativeRamBlock & Disk Auto-Expand ---"
             /usr/sbin/ioreg -rn NativeUfs -l 2>&1 | /usr/bin/head -n 60
+            /usr/sbin/ioreg -rn NativeRamBlock -l 2>&1 | /usr/bin/grep -E "StoreVersion|StoreBasePages|StoreTotalPages|DataStoreUnavailable|Size|Preferred Block Size" | /usr/bin/head -n 25
+            /usr/sbin/diskutil list 2>&1 | /usr/bin/head -n 45
+            if [ -f /private/var/log/baldur-auto-expand.log ]; then
+                echo ">>> /private/var/log/baldur-auto-expand.log"
+                /usr/bin/tail -n 60 /private/var/log/baldur-auto-expand.log 2>&1
+            fi
             /opt/baldur/libexec/baldur-osk --probe-slot-a 2>&1 || true
             echo "--- BaldurAudio / CoreAudio ---"
             /usr/sbin/ioreg -l -r -c BaldurAudio -d 1 2>&1 | /usr/bin/head -n 55
@@ -471,7 +477,7 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             echo "--- dmesg (Sm8750UsbHost early init & SMMU) ---"
             /sbin/dmesg 2>&1 | /usr/bin/grep -E "Sm8750UsbHost: (baldur|host switch|nub:|smmu:|Apple xHCI)" | /usr/bin/head -n 45
             echo "--- dmesg (USBHost / Battery / Buttons / Touch / Vkbd / Sensors / ADSP / GPU / Thermal / RTC / LPM / DP / Video / RAM; Wi-Fi scan spam omitted) ---"
-            /sbin/dmesg 2>&1 | /usr/bin/grep -E "Sm8750Wifi|Sm8750AirLink|Sm8750Bluetooth|Sm8750Sensors|Sm8750Rotate|Sm8750Adsp|BaldurAdsp|BaldurPower|soccp-glink|AppleSmartBattery|Sm8750UsbHost|Sm8750XhciHost|AppleUSBXHCI|IOUSBHost|BaldurTouch|BaldurButtons|BaldurVkbd|BaldurGpu|OPD2515-GPU|agx:|Sm8750Thermal|Sm8750Dp|Sm8750Video|sm8750-rtc|sm8750-pm|sm8750-cpuidle|sm8750-sleep|baldur-cpuidle|wcn7860|project image|memory outside|per-tablet address|beam|baldur" | /usr/bin/grep -vE "Sm8750Wifi80211:|Sm8750Wifi: level 7:" | /usr/bin/tail -n 320
+            /sbin/dmesg 2>&1 | /usr/bin/grep -E "NativeRamBlock|Sm8750Wifi|Sm8750AirLink|Sm8750Bluetooth|Sm8750Sensors|Sm8750Rotate|Sm8750Adsp|BaldurAdsp|BaldurPower|soccp-glink|AppleSmartBattery|Sm8750UsbHost|Sm8750XhciHost|AppleUSBXHCI|IOUSBHost|BaldurTouch|BaldurButtons|BaldurVkbd|BaldurGpu|OPD2515-GPU|agx:|Sm8750Thermal|Sm8750Dp|Sm8750Video|sm8750-rtc|sm8750-pm|sm8750-cpuidle|sm8750-sleep|baldur-cpuidle|wcn7860|project image|memory outside|per-tablet address|beam|baldur" | /usr/bin/grep -vE "Sm8750Wifi80211:|Sm8750Wifi: level 7:" | /usr/bin/tail -n 320
         }} > "$OUT.tmp" 2>&1
         /bin/mv -f "$OUT.tmp" "$OUT" 2>/dev/null || :
         /bin/cp -f "$OUT" /private/var/log/baldur-diag.txt 2>/dev/null || :
@@ -599,6 +605,116 @@ fi
     p_ph_ld.write_text(power_helper_plist, encoding="utf-8")
     os.chmod(p_ph_ld, 0o644)
     add(p_ph_ld, "System/Library/LaunchDaemons/com.baldur.power-helper.plist", 0o644)
+
+    # 10c. One-shot APFS container auto-expander: when NativeRamBlock auto-grew the underlying
+    # SHNGDATA system disk (v1 -> v2) to fill a larger UFS `macos` partition (e.g. 200G/512G/700G),
+    # detect trailing free GPT space (>= 512 MiB) after the root APFS physical store and grow the
+    # container online with `diskutil apfs resizeContainer <diskXsY> 0`.
+    auto_expand_sh = """#!/bin/sh
+LOG="/private/var/log/baldur-auto-expand.log"
+say() {
+    printf '[%s] %s\\n' "$(/bin/date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>&1 || :
+}
+
+BOOTARGS="$(/usr/sbin/sysctl -n kern.bootargs 2>/dev/null) $(/usr/sbin/sysctl -n kern.baldur_bootargs 2>/dev/null)"
+case " $BOOTARGS " in
+    *" baldur-auto-grow=0 "*)
+        say "disabled by baldur-auto-grow=0"
+        exit 0
+        ;;
+esac
+
+# Wait for diskmanagementd / diskutil to become responsive after boot.
+DATA_CONT=""
+PHYS_STORE=""
+_try=0
+while [ "$_try" -lt 20 ]; do
+    _try=$((_try + 1))
+    DATA_CONT=$(/usr/sbin/diskutil info -plist /System/Volumes/Data 2>/dev/null | /usr/bin/plutil -extract ParentWholeDisk raw - 2>/dev/null || true)
+    if [ -n "$DATA_CONT" ]; then
+        PHYS_STORE=$(/usr/sbin/diskutil info -plist "$DATA_CONT" 2>/dev/null | /usr/bin/plutil -extract APFSPhysicalStores.0.APFSPhysicalStore raw - 2>/dev/null || true)
+        if [ -z "$PHYS_STORE" ]; then
+            PHYS_STORE=$(/usr/sbin/diskutil info -plist "$DATA_CONT" 2>/dev/null | /usr/bin/plutil -extract APFSPhysicalStores.0.DeviceIdentifier raw - 2>/dev/null || true)
+        fi
+        if [ -z "$PHYS_STORE" ]; then
+            PHYS_STORE=$(/usr/sbin/diskutil apfs list "$DATA_CONT" 2>/dev/null | /usr/bin/awk '/APFS Physical Store/{print $NF; exit}')
+        fi
+        [ -n "$PHYS_STORE" ] && break
+    fi
+    /bin/sleep 2
+done
+
+if [ -z "$PHYS_STORE" ]; then
+    say "could not resolve root APFS physical store (DATA_CONT=$DATA_CONT); skipping"
+    exit 0
+fi
+
+WHOLE_DISK=$(/usr/sbin/diskutil info -plist "$PHYS_STORE" 2>/dev/null | /usr/bin/plutil -extract ParentWholeDisk raw - 2>/dev/null || true)
+PART_SIZE=$(/usr/sbin/diskutil info -plist "$PHYS_STORE" 2>/dev/null | /usr/bin/plutil -extract TotalSize raw - 2>/dev/null || true)
+PART_OFF=$(/usr/sbin/diskutil info -plist "$PHYS_STORE" 2>/dev/null | /usr/bin/plutil -extract PartitionMapPartitionOffset raw - 2>/dev/null || true)
+WHOLE_SIZE=$(/usr/sbin/diskutil info -plist "$WHOLE_DISK" 2>/dev/null | /usr/bin/plutil -extract TotalSize raw - 2>/dev/null || true)
+
+case "$WHOLE_SIZE:$PART_SIZE:$PART_OFF" in
+    ''|*[^0-9:]*)
+        say "non-numeric geometry for $PHYS_STORE on $WHOLE_DISK (whole=$WHOLE_SIZE part=$PART_SIZE off=$PART_OFF); skipping"
+        exit 0
+        ;;
+esac
+
+if [ -z "$WHOLE_DISK" ] || [ "$WHOLE_SIZE" -le 0 ] || [ "$PART_SIZE" -le 0 ] || [ "$PART_OFF" -le 0 ]; then
+    say "invalid geometry for $PHYS_STORE on $WHOLE_DISK (whole=$WHOLE_SIZE part=$PART_SIZE off=$PART_OFF); skipping"
+    exit 0
+fi
+
+PART_END=$((PART_OFF + PART_SIZE))
+if [ "$PART_END" -ge "$WHOLE_SIZE" ]; then
+    say "already full: $PHYS_STORE on $WHOLE_DISK (whole=$((WHOLE_SIZE / 1048576)) MiB, part=$((PART_SIZE / 1048576)) MiB)"
+    exit 0
+fi
+
+TRAILING=$((WHOLE_SIZE - PART_END))
+# Require >= 512 MiB of trailing free space (GPT tail + alignment headroom is ~1 MiB).
+if [ "$TRAILING" -lt 536870912 ]; then
+    say "already expanded: $PHYS_STORE on $WHOLE_DISK (whole=$((WHOLE_SIZE / 1048576)) MiB, part=$((PART_SIZE / 1048576)) MiB, trailing=$((TRAILING / 1048576)) MiB)"
+    exit 0
+fi
+
+say "detected $((TRAILING / 1048576)) MiB trailing free space after $PHYS_STORE on $WHOLE_DISK (whole=$((WHOLE_SIZE / 1048576)) MiB, part=$((PART_SIZE / 1048576)) MiB); resizing APFS container..."
+if /usr/sbin/diskutil apfs resizeContainer "$PHYS_STORE" 0 >> "$LOG" 2>&1; then
+    say "resizeContainer $PHYS_STORE succeeded"
+    /usr/sbin/diskutil list "$WHOLE_DISK" >> "$LOG" 2>&1 || :
+    /bin/df -h /System/Volumes/Data >> "$LOG" 2>&1 || :
+else
+    RC=$?
+    say "resizeContainer $PHYS_STORE failed (rc=$RC); leaving existing container untouched"
+fi
+exit 0
+"""
+    p_ae = SEED_DIR / "auto-expand.sh"
+    p_ae.write_text(auto_expand_sh, encoding="utf-8")
+    os.chmod(p_ae, 0o755)
+    add(p_ae, "opt/baldur/auto-expand.sh", 0o755)
+
+    auto_expand_plist = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.baldur.auto-expand</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>/opt/baldur/auto-expand.sh</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>StandardOutPath</key><string>/private/var/log/baldur-auto-expand.log</string>
+    <key>StandardErrorPath</key><string>/private/var/log/baldur-auto-expand.log</string>
+</dict>
+</plist>
+"""
+    p_ae_ld = SEED_DIR / "com.baldur.auto-expand.plist"
+    p_ae_ld.write_text(auto_expand_plist, encoding="utf-8")
+    os.chmod(p_ae_ld, 0o644)
+    add(p_ae_ld, "System/Library/LaunchDaemons/com.baldur.auto-expand.plist", 0o644)
 
     # 11. LaunchDaemon plist (union-mounted into /System/Library/LaunchDaemons/)
     plist_xml = """<?xml version="1.0" encoding="UTF-8"?>
