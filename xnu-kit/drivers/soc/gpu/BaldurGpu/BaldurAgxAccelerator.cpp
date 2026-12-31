@@ -213,34 +213,44 @@ int opd2515_gpu_wait(uint32_t fence, uint32_t ms);
 IOReturn baldur_gpu_set_ceiling(uintptr_t client, uintptr_t khz);
 }
 
-IOReturn
-AGXAccelerator::callPlatformFunction(const OSSymbol * functionName, bool waitForFunction,
-    void * param1, void * param2, void * param3, void * param4)
+static bool
+baldur_gpu_platform_function(const OSSymbol * functionName,
+    void * param1, void * param2, void * param3, void * param4, IOReturn * result)
 {
-	if (functionName && functionName->isEqualTo("sm8750-gpu-ceiling")) {
-		return baldur_gpu_set_ceiling(reinterpret_cast<uintptr_t>(param2),
-		    reinterpret_cast<uintptr_t>(param1));
+	(void)param4;
+	if (!functionName) {
+		return false;
 	}
-	if (functionName && functionName->isEqualTo("native-adreno-fences")) {
+	if (functionName->isEqualTo("sm8750-gpu-ceiling")) {
+		*result = baldur_gpu_set_ceiling(reinterpret_cast<uintptr_t>(param2),
+		    reinterpret_cast<uintptr_t>(param1));
+		return true;
+	}
+	if (functionName->isEqualTo("native-adreno-fences")) {
 		if (!param1 || !param2) {
-			return kIOReturnBadArgument;
+			*result = kIOReturnBadArgument;
+			return true;
 		}
 		if (!opd2515_gpu_agx_up()) {
-			return kIOReturnNotReady;
+			*result = kIOReturnNotReady;
+			return true;
 		}
 		uint32_t issued = 0, retired = 0;
 		opd2515_gpu_agx_status(nullptr, nullptr, &issued, &retired);
 		*static_cast<uint32_t *>(param1) = issued;
 		*static_cast<uint32_t *>(param2) = retired;
-		return kIOReturnSuccess;
+		*result = kIOReturnSuccess;
+		return true;
 	}
-	if (functionName && functionName->isEqualTo("sm8750-gpu-fence-wait")) {
+	if (functionName->isEqualTo("sm8750-gpu-fence-wait")) {
 		if (!param3) {
-			return kIOReturnBadArgument;
+			*result = kIOReturnBadArgument;
+			return true;
 		}
 		if (!opd2515_gpu_agx_up()) {
 			*static_cast<IOReturn *>(param3) = kIOReturnNotReady;
-			return kIOReturnSuccess;
+			*result = kIOReturnSuccess;
+			return true;
 		}
 		const uint32_t fence = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param1));
 		const uint64_t deadlineAbs = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param2));
@@ -261,7 +271,19 @@ AGXAccelerator::callPlatformFunction(const OSSymbol * functionName, bool waitFor
 		} else {
 			*static_cast<IOReturn *>(param3) = opd2515_gpu_agx_up() ? kIOReturnTimeout : kIOReturnNotResponding;
 		}
-		return kIOReturnSuccess;
+		*result = kIOReturnSuccess;
+		return true;
+	}
+	return false;
+}
+
+IOReturn
+AGXAccelerator::callPlatformFunction(const OSSymbol * functionName, bool waitForFunction,
+    void * param1, void * param2, void * param3, void * param4)
+{
+	IOReturn handled = kIOReturnSuccess;
+	if (baldur_gpu_platform_function(functionName, param1, param2, param3, param4, &handled)) {
+		return handled;
 	}
 	return IOAccelerator::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
@@ -6103,9 +6125,9 @@ bool Sm8750Gpu::start(IOService *provider)
 IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
     void *param1, void *param2, void *param3, void *param4)
 {
-	if (functionName && functionName->isEqualTo("sm8750-gpu-ceiling")) {
-		return baldur_gpu_set_ceiling(reinterpret_cast<uintptr_t>(param2),
-		    reinterpret_cast<uintptr_t>(param1));
+	IOReturn handled = kIOReturnSuccess;
+	if (baldur_gpu_platform_function(functionName, param1, param2, param3, param4, &handled)) {
+		return handled;
 	}
 	return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }

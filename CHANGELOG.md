@@ -1,6 +1,23 @@
 # 更新日志 (Changelog)
 
-## [v0.2.28] - 2026-12-31
+## [v0.2.29] - 2026-12-31
+
+> **紧急热修复（取代 `v0.2.28`）**：修复 `v0.2.28` 进 macOS 后全黑屏、`NativeGopBeam` 缺失、刷新率跌回 60 Hz 与 `WindowServer` `mSubmitManifestFlex` `kIOReturnBusy` 回归。保留 `v0.2.28` 全部 PR #53–#61 及 Issue #27 修复；无需重刷 `boot_b` UEFI，启动异常重启即自动回退 Android。
+
+### 关键修复
+- **修复 `Sm8750Gpu` 注册后抢占 `NativeGopDisplay` 围栏查询导致的黑屏回归（`BaldurAgxAccelerator.cpp` / `NativeGopDisplay.cpp`）**：
+  - `v0.2.28`（PR #56）为暴露 `sm8750-gpu-ceiling` 在 `Sm8750Gpu::start()` 新增了 `registerService()`，但 `Sm8750Gpu::callPlatformFunction()` 漏掉了 `native-adreno-fences` 与 `sm8750-gpu-fence-wait`；
+  - `NativeGopDisplay::ensureGpu()` 优先匹配 `Sm8750Gpu`，导致每次 swap 查围栏均返回 `kIOReturnUnsupported`，每帧都被判为 `Verdict::Unfinished` 而从未执行 `compose()` / `planPace()`，引发全黑屏与 `NativeGopBeam` 缺失；
+  - 现抽取共享分发 `baldur_gpu_platform_function()` 让 `Sm8750Gpu` 与 `AGXAccelerator` 统一支持 `sm8750-gpu-ceiling`、`native-adreno-fences` 与 `sm8750-gpu-fence-wait`；
+  - 在 `NativeGopDisplay::ensureGpu()` 增加纵深防御：锁定候选 GPU 服务前先探测其是否支持围栏接口，否则自动回退至 `AGXAccelerator`；
+  - 在 `tools/check-board-contract.py` 增加静态契约校验，并在 `baldur-diag-flush.sh` 补充 `frames-selected/shown/copied/flipped/unfinished` 诊断输出。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 仅需通过 Android Root 更新 `macos_esp`（`boot_b` UEFI 无需重刷）：
+  - 16 GB 机型：`baldur-macos-esp-16gb.img.gz`（SHA-256 `ca111cc9b9f20a91f0cec82ff55ea07bd172a79aa03833dd29d5a4699b00c61c`）
+  - 12 GB 机型：`baldur-macos-esp-12gb.img.gz`（SHA-256 `9e38a077e48a4fcd30bde9db77f254e90e9ddf0d3c2db509de286111d01f9c19`）
+
+## [v0.2.28] - 2026-12-31 (已由 v0.2.29 取代)
 
 > 合入社区 PR #53–#61，并针对实机反馈集中修复 **Issue #27 GPU 挂起恢复 `-6` 毒化导致 `WindowServer` 卡死/崩溃**、**QQ/抖音/Chromium 渲染异常（`NM_A840_D24S8=0`）**、**外接 DP/USB-C 休眠唤醒后 250 Hz 死循环过热** 与 **Codex Computer Use 无弹窗 TCC 授权工具**。无需重刷 `boot_b` UEFI；启动异常时重启即自动回退 Android。
 

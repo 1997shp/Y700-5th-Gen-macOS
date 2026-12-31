@@ -3311,15 +3311,38 @@ bool NativeGopDisplay::ensureGpu()
         uint64_t second = 0;
         nanoseconds_to_absolutetime(1000000000ull, &second);
         fGpuLookupNext = now + second;
+        auto supportsFenceApi = [&](IOService *candidate) -> bool {
+            if (!candidate)
+                return false;
+            if (fGpuHoldSymbol) {
+                DisplayHoldSnapshot snap{};
+                if (candidate->callPlatformFunction(fGpuHoldSymbol, false, nullptr, &snap, nullptr, nullptr) != kIOReturnUnsupported)
+                    return true;
+            }
+            if (fGpuFenceSymbol) {
+                uint32_t issued = 0, retired = 0;
+                if (candidate->callPlatformFunction(fGpuFenceSymbol, false, &issued, &retired, nullptr, nullptr) != kIOReturnUnsupported)
+                    return true;
+            }
+            return false;
+        };
         OSDictionary *match = IOService::serviceMatching("Sm8750Gpu");
         IOService *gpu = match ? IOService::copyMatchingService(match) : nullptr;
         if (match)
             match->release();
+        if (gpu && !supportsFenceApi(gpu)) {
+            gpu->release();
+            gpu = nullptr;
+        }
         if (!gpu) {
             match = IOService::serviceMatching("AGXAccelerator");
             gpu = match ? IOService::copyMatchingService(match) : nullptr;
             if (match)
                 match->release();
+            if (gpu && !supportsFenceApi(gpu)) {
+                gpu->release();
+                gpu = nullptr;
+            }
         }
         if (!gpu)
             return false;

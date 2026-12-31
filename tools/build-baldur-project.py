@@ -408,7 +408,7 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             /usr/sbin/ioreg -l -r -c Sm8750Thermal -d 1 2>&1 | /usr/bin/grep -E "baldur-|scmi-|cpu[01]-(name|level-count|boot-mhz|current-mhz|opp-index|min-mhz-seen|max-mhz-seen|ceiling-mhz|fc-set|fc-get|level-changes|max-khz)|tsens-|hottest-|quiet-mC|quiet-max-mC|skin-limited-ms|junction-limited-ms|residency-ms|skin-gear|thermal-throttle-state|adc-" | /usr/bin/head -n 80
             echo "--- GPU (AGXAccelerator) & Display Refresh ---"
             /usr/sbin/ioreg -l -r -c AGXAccelerator -d 1 2>&1 | /usr/bin/grep -E "model|MetalPlugin|IOGLBundleName|IOGLESBundleName|BaldurGpu" | /usr/bin/head -n 55
-            /usr/sbin/ioreg -l -r -c NativeGopDisplay -d 1 2>&1 | /usr/bin/grep -E "NativeGopRefreshHz|NativeGopSupportedHz|NativeGopExtConnected|NativeGopExtMode|NativeGopBeam|IOMFBUUID|DisplayPortCount" | /usr/bin/head -n 35
+            /usr/sbin/ioreg -l -r -c NativeGopDisplay -d 1 2>&1 | /usr/bin/grep -E "NativeGopRefreshHz|NativeGopSupportedHz|NativeGopExtConnected|NativeGopExtMode|NativeGopBeam|IOMFBUUID|DisplayPortCount|frames-(selected|shown|copied|flipped|unfinished)" | /usr/bin/head -n 45
             echo "--- DisplayPort (Sm8750Dp) & Video (Sm8750Video / VideoToolbox) ---"
             /usr/sbin/ioreg -l -r -c Sm8750Dp -d 1 2>&1 | /usr/bin/grep -E "BaldurDp|HPD|AltMode|LaneCount|Orientation|PinAssignment|PortEvents|SBUPlanValid" | /usr/bin/head -n 80
             /usr/sbin/sysctl kern.sm8750_video_vt 2>&1 || true

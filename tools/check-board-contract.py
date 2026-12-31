@@ -48,7 +48,22 @@ def main() -> None:
         fail("missing firmware/baldur/vendor/SecParti.cfg")
     sec_sha = hashlib.sha256(secparti.read_bytes()).hexdigest()
 
-    # 4. Run UEFI MemoryMap validator
+    # 4. Sm8750Gpu platform-function contract: once Sm8750Gpu registers itself, NativeGopDisplay
+    # matches it before AGXAccelerator; both services must delegate to baldur_gpu_platform_function
+    # with fence + ceiling support or NativeGopDisplay will treat every swap as Unfinished (black screen).
+    agx_src = (ROOT / "xnu-kit/drivers/soc/gpu/BaldurGpu/BaldurAgxAccelerator.cpp").read_text(encoding="utf-8")
+    for required in (
+        "baldur_gpu_platform_function(",
+        '"sm8750-gpu-ceiling"',
+        '"native-adreno-fences"',
+        '"sm8750-gpu-fence-wait"',
+    ):
+        if required not in agx_src:
+            fail(f"BaldurAgxAccelerator.cpp missing required platform function contract: {required}")
+    if agx_src.count("baldur_gpu_platform_function(") < 3:
+        fail("Both AGXAccelerator and Sm8750Gpu must call baldur_gpu_platform_function()")
+
+    # 5. Run UEFI MemoryMap validator
     res = subprocess.run(
         [sys.executable, str(ROOT / "firmware/baldur/validate_memory_map.py")],
         capture_output=True,
