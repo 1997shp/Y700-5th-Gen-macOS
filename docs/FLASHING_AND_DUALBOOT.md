@@ -128,34 +128,44 @@ adb push baldur-macos-disk.img.gz /data/local/tmp/
 adb shell "su -c 'set -e; gzip -dc /data/local/tmp/baldur-macos-disk.img.gz | dd of=/dev/block/by-name/macos bs=4M; sync; rm -f /data/local/tmp/baldur-macos-disk.img.gz'"
 ```
 
-6. 推送新版 `baldur-set-tries1` 并运行只读预检。已有旧版也需要更新。
+6. 从同一版本的发布包取出 `baldur-set-tries1` 和 [baldur-arm-once.sh](../tools/baldur-boot-gui/ksu_module/dualboot_bootmenu/baldur-arm-once.sh)，保持脚本的 LF 换行。首次使用和升级时都要推送这两个文件，并运行只读预检。
 
 ```bat
-adb push baldur-set-tries1 /data/local/tmp/
-adb shell "su -c 'chmod 755 /data/local/tmp/baldur-set-tries1 && /data/local/tmp/baldur-set-tries1 --check-b-slot'"
+adb push baldur-set-tries1 baldur-arm-once.sh /data/local/tmp/ && adb shell "su -c 'chmod 755 /data/local/tmp/baldur-set-tries1 && /data/local/tmp/baldur-set-tries1 --check-b-slot --require-sync'"
 ```
 
-预检成功只输出当前启动盘路径。工具先确认 `boot_a`、`boot_b` 是同一启动盘上的不同块设备，再读取 `xbl_b`、`xbl_config_b`、`uefi_b`、`abl_b`、`tz_b`、`init_boot_b` 各自开头最多 1 MiB。缺失、无法完整读取、小于 4 KiB、样本全零或全为 `0xff` 都会中止。**抽样无法证明固件版本匹配或一定能启动。** 失败时请留在 Android 排查，切勿跳过检查。
+`--require-sync` 用于拒绝不会检查 GPT 同步和关闭错误的旧工具。若出现用法提示，请更新工具，切勿删除参数重试。预检成功只输出当前启动盘路径。工具先确认 `boot_a`、`boot_b` 是同一启动盘上的不同块设备，再读取 `xbl_b`、`xbl_config_b`、`uefi_b`、`abl_b`、`tz_b`、`init_boot_b` 各自开头最多 1 MiB。缺失、无法完整读取、小于 4 KiB、样本全零或全为 `0xff` 都会中止。**抽样无法证明固件版本匹配或一定能启动。** 失败时请留在 Android 排查，切勿跳过检查。
 
-7. 执行下方「二、日常更新 `macos_esp` 与一键切入 macOS」命令即可进入 macOS 27.3。首次启动会自动跳过设置向导并登录默认账户（用户名：`baldur`，密码：`baldur`）。
+7. 按下节更新 `macos_esp`，确认单次启动设置成功后再重启进入 macOS 27.3。首次启动会自动跳过设置向导并登录默认账户（用户名：`baldur`，密码：`baldur`）。
 
 ---
 
-## 二、日常更新 `macos_esp` 与一键切入 macOS
+## 二、日常更新 `macos_esp` 与单次启动 macOS
 
 前往 [QQ 交流群【Y700 5代 MacOS】](../README.md#交流群) 下载对应内存版本的最新 ESP（**16GB 刷 `baldur-macos-esp-16gb.img.gz`，12GB 刷 `baldur-macos-esp-12gb.img.gz`**），确认设备处于 Android 槽位 A（`adb shell getprop ro.boot.slot_suffix` 输出 `_a`），先按上文第 6 步更新工具，然后在 Windows CMD 中执行：
 
 ```bat
 :: 16GB 机型示例（12GB 机型请将文件名替换为 baldur-macos-esp-12gb.img.gz）
-adb push baldur-macos-esp-16gb.img.gz /data/local/tmp/baldur-macos-esp.img.gz && adb shell "su -c 'set -e; lun=$(/data/local/tmp/baldur-set-tries1 --check-b-slot) || exit 1; set -o pipefail; gzip -dc /data/local/tmp/baldur-macos-esp.img.gz | dd of=/dev/block/by-name/macos_esp bs=4M; sync; rm -f /data/local/tmp/baldur-macos-esp.img.gz; service call android.hardware.boot.IBootControl/default 9 i32 1; blockdev --flushbufs $lun; /data/local/tmp/baldur-set-tries1 $lun --dry; /data/local/tmp/baldur-set-tries1 $lun && reboot'"
+adb push baldur-macos-esp-16gb.img.gz /data/local/tmp/baldur-macos-esp.img.gz && adb shell "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp'"
 ```
 
-命令说明：
+脚本先检查当前槽位、B 槽固件和 ESP 容量。写入前会完整解压一次，确认 gzip 校验通过且镜像恰好为 1 GiB，然后再解压写入 `macos_esp` 并同步。写完后重新检查固件并解析本次启动盘。到这一步为止，任何失败都不会请求切槽。
 
-- `lun=$(... --check-b-slot) || exit 1` 在更新并切槽的同一条命令中先做只读检查。启动盘名可能随开机变化。
-- `gzip -dc ... | dd of=/dev/block/by-name/macos_esp`：无损更新 1 GiB `macos_esp` 分区，不改动 `macos` 数据盘与 Android 系统。
-- `service call android.hardware.boot.IBootControl/default 9 i32 1`：通过 Android AIDL BootControl HAL 将活动槽位切换至 **B**。
-- 先运行 `baldur-set-tries1 $lun --dry` 验证 GPT 和活动槽。正式写入前工具会复查启动盘与 B 槽固件，再设置 `tries=1, successful=0`。工具不再默认写入固定盘符。若切槽后报错，请勿重启，先确认活动槽已恢复为 A。
+随后脚本在同一个进程里请求切 B、刷新缓存、干跑检查 GPT 和活动槽，再正式写入 `tries=1, successful=0`。工具写入前还会复查固件和启动盘。只有写入、同步和最后一次刷新全部通过才会输出 `ARMED_OK`。**仅当上一条命令退出码为 0 且看到该标记，才单独执行以下命令。**
+
+```bat
+adb reboot
+```
+
+### 切槽失败时的处理
+
+**报错或连接中断时不要重启，也不要单独重试切 B。** 从请求切 B 开始，脚本遇到错误会尝试请求切回 A 并查询下一次启动槽位。请保留完整日志，按以下结果排查。
+
+- `ROLLBACK_CONFIRMED` 表示 BootControl 已报告下次启动为 A。本次安装仍然失败，请先查明原始报错。
+- `ROLLBACK_FAILED` 表示回退请求或同步失败，或下一次启动仍指向 B。
+- `ROLLBACK_UNVERIFIED` 表示未能读取可靠的活动槽位。不要将请求已发出视为回退成功。
+
+设备支持时可用 `adb shell "su -c 'bootctl get-active-boot-slot'"` 复查，成功返回 `0` 表示 A，`1` 表示 B。`ro.boot.slot_suffix` 只说明当前运行槽位。无法确认时保持供电，留在 Android 排查。突然断电或进程被强制终止时，脚本可能来不及回退。
 
 ---
 

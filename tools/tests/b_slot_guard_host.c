@@ -1,14 +1,21 @@
-/* Model only the Android block devices. Exercise the actual --check-b-slot CLI
- * without root, loop devices or a runtime override of /dev/block/by-name. */
+/* Exercise the real CLI without root or loop devices. Only GPT fixtures
+ * may write, and only to the test directory's regular file. */
 #undef NDEBUG
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <io.h>
+#endif
 
+enum { PART_FD = 42, GPT_FD = 43 };
+static FILE *gpt;
+static int synced;
 static const char *fixture, *part;
 static const char *const names[] = {
     "xbl_b", "xbl_config_b", "uefi_b", "abl_b", "tz_b", "init_boot_b"
@@ -29,6 +36,12 @@ static int device(const char *path, struct stat *st) {
 }
 
 static int open_part(const char *path, int flags) {
+    if (!strcmp(path, "/dev/block/sdf")) {
+        assert(!strncmp(fixture, "gpt-", 4) && flags == O_RDWR && !gpt);
+        gpt = fopen("gpt.img", "r+b");
+        assert(gpt);
+        return GPT_FD;
+    }
     const char *prefix = "/dev/block/by-name/";
     assert(flags == O_RDONLY && !strncmp(path, prefix, strlen(prefix)));
     part = path + strlen(prefix);
@@ -36,7 +49,7 @@ static int open_part(const char *path, int flags) {
     while (i < sizeof(names) / sizeof(names[0]) && strcmp(names[i], part)) i++;
     assert(i < sizeof(names) / sizeof(names[0]));
     if (!strcmp(fixture, "missing")) { errno = ENOENT; return -1; }
-    return 42;
+    return PART_FD;
 }
 
 static off_t part_size(void) {
@@ -45,7 +58,11 @@ static off_t part_size(void) {
 }
 
 static ssize_t sample(int fd, void *buf, size_t n, off_t off) {
-    assert(fd == 42 && n <= 1024 * 1024 && off + (off_t)n <= part_size());
+    if (fd == GPT_FD) {
+        assert(gpt && fseek(gpt, off, SEEK_SET) == 0);
+        return (ssize_t)fread(buf, 1, n, gpt);
+    }
+    assert(fd == PART_FD && n <= 1024 * 1024 && off + (off_t)n <= part_size());
     if (!strcmp(fixture, "read-error")) { errno = EIO; return -1; }
     if (!strcmp(fixture, "short")) {
         if (off) return 0;
@@ -57,9 +74,37 @@ static ssize_t sample(int fd, void *buf, size_t n, off_t off) {
     return (ssize_t)n;
 }
 
-static ssize_t reject_write(int fd, const void *buf, size_t n, off_t off) {
-    (void)fd; (void)buf; (void)n; (void)off;
-    abort();
+static ssize_t write_gpt(int fd, const void *buf, size_t n, off_t off) {
+    assert(fd == GPT_FD && gpt && !synced && fseek(gpt, off, SEEK_SET) == 0);
+    return (ssize_t)fwrite(buf, 1, n, gpt);
+}
+
+static int sync_gpt(int fd) {
+    assert(fd == GPT_FD && gpt && !synced);
+    assert(fflush(gpt) == 0);
+#ifdef _WIN32
+    assert(_commit(_fileno(gpt)) == 0);
+#else
+    assert(fsync(fileno(gpt)) == 0);
+#endif
+    synced = 1;
+    if (!strcmp(fixture, "gpt-fsync") || !strcmp(fixture, "gpt-both")) {
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
+static int close_part(int fd) {
+    if (fd == PART_FD) return 0;
+    assert(fd == GPT_FD && gpt && synced);
+    assert(fclose(gpt) == 0);
+    gpt = NULL;
+    if (!strcmp(fixture, "gpt-close") || !strcmp(fixture, "gpt-both")) {
+        errno = EIO;
+        return -1;
+    }
+    return 0;
 }
 
 #define realpath resolve
@@ -68,15 +113,17 @@ static ssize_t reject_write(int fd, const void *buf, size_t n, off_t off) {
 #define open open_part
 #define lseek(fd, off, whence) part_size()
 #define pread sample
-#define pwrite reject_write
-#define fsync(fd) abort()
-#define close(fd) ((void)(fd))
+#define pwrite write_gpt
+#define fsync sync_gpt
+#define close close_part
 #define main tries_main
 #include "../baldur-set-tries1.c"
 #undef main
 
 int main(int argc, char **argv) {
     fixture = getenv("FIXTURE");
-    assert(fixture && argc == 2);
-    return tries_main(argc, argv);
+    assert(fixture && (argc == 2 || argc == 3));
+    int result = tries_main(argc, argv);
+    assert(!gpt);
+    return result;
 }

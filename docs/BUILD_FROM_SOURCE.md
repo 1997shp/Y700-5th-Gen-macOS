@@ -130,6 +130,7 @@ clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-
 
 ```bash
 mkdir -p build/release
+cp tools/baldur-boot-gui/ksu_module/dualboot_bootmenu/baldur-arm-once.sh build/release/
 aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -o build/release/baldur-set-tries1 tools/baldur-set-tries1.c
 ```
 

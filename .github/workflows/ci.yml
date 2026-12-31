@@ -109,6 +109,7 @@ jobs:
           aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -o /tmp/baldur-set-tries1 tools/baldur-set-tries1.c
           file /tmp/baldur-set-tries1 /tmp/baldur-pack-sensors
           sh tools/tests/test_b_slot_guard.sh
+          sh tools/tests/test_b_slot_gpt.sh
 
       - name: Guard against legacy erhai identifiers in baldur code
         run: |

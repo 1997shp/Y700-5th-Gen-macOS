@@ -22,7 +22,7 @@
 
 菜单在绘图前读取一次输入设备，覆盖固件首次连接 `ConIn` 时可能输出的警告。图片按需分块读取，256 KiB 缓存在交权前释放。图片缺失、读取出错或缓存分配失败时交回 UniXNU。
 
-KernelSU 模块仅在 Android A 槽运行，等待 IBootControl 服务最多 30 秒。安装时和每次自动切槽前都会运行[只读预检](FLASHING_AND_DUALBOOT.md)，确认启动盘及 B 槽固件样本。工具版本过旧或预检失败时不切槽。切换到 B 槽后先干跑，再设置 `tries=1, successful=0`。切槽后预置失败会请求切回 A 槽。
+KernelSU 模块仅在 Android A 槽运行，等待 IBootControl 服务最多 30 秒。安装时和每次自动切槽前都会运行[只读预检](FLASHING_AND_DUALBOOT.md)，确认启动盘及 B 槽固件样本。工具版本过旧或预检失败时不切槽。切换到 B 槽后先干跑，再设置 `tries=1, successful=0`。切槽后预置失败会请求切回 A 槽，并在日志中区分[回退已确认、失败和无法验证](FLASHING_AND_DUALBOOT.md#切槽失败时的处理)。
 
 ---
 
@@ -39,6 +39,7 @@ tools/baldur-boot-gui/
 ├── ksu_module/
 │   └── dualboot_bootmenu/
 │       ├── module.prop                # KernelSU 模块元数据
+│       ├── baldur-arm-once.sh         # 与手动安装共用的单次启动与失败回退脚本
 │       └── service.sh                 # 安卓开机自动预置 Slot B (tries=1) 守护脚本
 └── src/
     ├── baldur_boot_gui.c              # UEFI 菜单、偏好存储、USB30 修复与主机预览
@@ -53,7 +54,7 @@ tools/baldur-boot-gui/
 ## 三、一键安装与卸载
 
 ### 前置条件
-- 已按[双系统指南](FLASHING_AND_DUALBOOT.md)完成安装，将新版 `baldur-set-tries1` 部署到 `/data/adb/baldur-set-tries1` 并赋予可执行权限。先用 `adb shell "su -c '/data/adb/baldur-set-tries1 --check-b-slot'"` 验证，更新模块时也需要更新此文件。
+- 已按[双系统指南](FLASHING_AND_DUALBOOT.md)完成安装，将新版 `baldur-set-tries1` 部署到 `/data/adb/baldur-set-tries1` 并赋予可执行权限。先用 `adb shell "su -c '/data/adb/baldur-set-tries1 --check-b-slot --require-sync'"` 验证，更新模块时也需要更新此文件。
 - 平板当前处于**已 Root 的安卓系统（Slot A）**，已开启 USB 调试，并通过**长边 USB-C 口**连接电脑。
 - 电脑上装有 Bash、ADB、Python 3 和 `shasum`，从仓库根目录执行命令。请保留完整的 `tools/baldur-boot-gui` 目录。
 
@@ -62,7 +63,7 @@ tools/baldur-boot-gui/
 chmod +x tools/baldur-boot-gui/deploy_dualboot_gui.sh
 ./tools/baldur-boot-gui/deploy_dualboot_gui.sh install
 ```
-安装器将 `BaldurBootGui.efi` 和 `src/menu_assets.rgb` 一起写入 `macos_esp` 的 `EFI/UniXNU/Drivers/`，校验两个文件和 `unixnu.toml` 的 SHA-256。它注册图形菜单，将 UniXNU 的 `timeout` 设为 `0`，移除打包器生成的重复 Android 和关机选项。看到 `ARMED_OK` 后重启平板。
+安装器将 `BaldurBootGui.efi` 和 `src/menu_assets.rgb` 一起写入 `macos_esp` 的 `EFI/UniXNU/Drivers/`，校验两个文件和 `unixnu.toml` 的 SHA-256。它注册图形菜单，将 UniXNU 的 `timeout` 设为 `0`，移除打包器生成的重复 Android 和关机选项。仅当安装器成功退出且看到 `ARMED_OK` 后才重启平板。失败或断连时不要重启，先查看下方日志。
 
 ### 可选：跨重启记住方向和上次确认的系统
 

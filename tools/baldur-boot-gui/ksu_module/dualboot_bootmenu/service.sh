@@ -31,35 +31,5 @@ LOG=/data/adb/dualboot_bootmenu.log
     sleep 1
   done
 
-  # Keep preflight outside rollback: no slot change, even to A, on failure.
-  if ! lun=$(/data/adb/baldur-set-tries1 --check-b-slot); then
-    echo "ERROR: Check Slot B firmware and update baldur-set-tries1. Slots unchanged."
-    exit 1
-  fi
-  case "$lun" in
-    /dev/block/sd[a-z]) ;;
-    *) echo "ERROR: Unexpected boot LUN: $lun"; exit 1 ;;
-  esac
-  echo "Boot LUN: $lun"
-
-  run_tries() {
-    expected=$1
-    shift
-    result=$(/data/adb/baldur-set-tries1 "$lun" "$@" 2>&1)
-    status=$?
-    echo "$result"
-    [ "$status" = 0 ] && echo "$result" | grep -q "^$expected"
-  }
-  if ! service call android.hardware.boot.IBootControl/default 9 i32 1 ||
-     ! blockdev --flushbufs "$lun" ||
-     ! run_tries "DRY RUN OK" --dry ||
-     ! run_tries "SET_TRIES1_OK!" ||
-     ! sync || ! blockdev --flushbufs "$lun"; then
-    echo "ERROR: Failed to arm Slot B, requesting rollback to Slot A"
-    service call android.hardware.boot.IBootControl/default 9 i32 0
-    sync
-    exit 1
-  fi
-
-  echo "ARMED_OK: Next reboot/power-on will launch BaldurBootGui.efi (Android / macOS)."
+  sh /data/adb/modules/dualboot_bootmenu/baldur-arm-once.sh --menu
 } >"$LOG" 2>&1

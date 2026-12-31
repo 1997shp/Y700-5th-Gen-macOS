@@ -118,10 +118,14 @@ static int pwrite_all(int fd, const uint8_t *buf, size_t n, off_t off) {
 }
 
 int main(int argc, char **argv) {
-    int check = argc == 2 && strcmp(argv[1], "--check-b-slot") == 0;
+    /* Older guards accept only --check-b-slot and ignore fsync/close errors
+     * on write. Let callers require the checked writer before changing slots.
+     * Write error checks themselves are unconditional. */
+    int check = (argc == 2 || (argc == 3 && strcmp(argv[2], "--require-sync") == 0)) &&
+                strcmp(argv[1], "--check-b-slot") == 0;
     int dry = argc == 3 && strcmp(argv[2], "--dry") == 0;
     if (!check && ((argc != 2 && !dry) || argv[1][0] == '-')) {
-        fprintf(stderr, "Usage: %s --check-b-slot | DEVICE [--dry]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --check-b-slot [--require-sync] | DEVICE [--dry]\n", argv[0]);
         return 1;
     }
 
@@ -247,8 +251,17 @@ int main(int argc, char **argv) {
         perror("write GPT");
         return 1;
     }
-    fsync(fd);
-    close(fd);
+    /* Delayed write errors can surface at either step. Always close once. */
+    int failed = 0;
+    if (fsync(fd) != 0) {
+        perror("fsync GPT");
+        failed = 1;
+    }
+    if (close(fd) != 0) {
+        perror("close GPT");
+        failed = 1;
+    }
+    if (failed) return 1;
     printf("SET_TRIES1_OK! Next boot -> Slot B (once), following reboot -> auto fallback to Slot A!\n");
     return 0;
 }

@@ -13,8 +13,8 @@
    - Android Platform Tools（`adb.exe` 已加入 `PATH` 或与工作目录同级）。
    - Python 3（用于以本机 `boot_a` 重打包 `boot_b`）。
 3. **下载好的预编译文件**（按本机内存版本严格匹配 **12GB / 16GB**，放在同一目录，例如 `D:\y700-macos\`）：
-   - 首次安装需要：`boot-baldur-uefi-v4-{12gb|16gb}.img`（从对应 `.zip` 解压）、`baldur-macos-disk.img.gz`、`baldur-macos-esp-{12gb|16gb}.img.gz`、`baldur-set-tries1`、`baldur-partition.sh`、`boot-repack-kernel.py`。
-   - 仅日常更新 `macos_esp` 需要：`baldur-macos-esp-{12gb|16gb}.img.gz`（以及确保平板 `/data/local/tmp/baldur-set-tries1` 支持 `--check-b-slot`）。
+   - 首次安装需要：`boot-baldur-uefi-v4-{12gb|16gb}.img`（从对应 `.zip` 解压）、`baldur-macos-disk.img.gz`、`baldur-macos-esp-{12gb|16gb}.img.gz`、`baldur-set-tries1`、`baldur-arm-once.sh`、`baldur-partition.sh`、`boot-repack-kernel.py`。
+   - 仅日常更新 `macos_esp` 需要：`baldur-macos-esp-{12gb|16gb}.img.gz`、同一版本的 `baldur-set-tries1` 和 `baldur-arm-once.sh`。
 
 ---
 
@@ -39,7 +39,7 @@
    - 划分 macOS 分区一律在已 Root 的 Android 下使用本仓库的 **`baldur-partition.sh`**（先只读预览确认 `DRY-RUN OK`，经我同意后再带 `--apply` 执行并拉回 `sda-gpt-backup.bin`）。
    - 所有 ADB 镜像写入与读取命令一律使用 `/dev/block/by-name/<分区名>`。
 5. **严禁 12GB / 16GB 混刷，严禁覆盖 `boot_a`**：先向我确认本机内存版本（12GB 刷 `-12gb` 版 `boot_b` 与 `macos_esp`，16GB 刷 `-16gb` 版，严禁混刷）。`boot_a` 保留原厂 Android；UEFI 镜像只能写入 `/dev/block/by-name/boot_b`，且写入 `boot_b` 之前必须先把本机 `boot_a` 完整备份到 Windows 本地目录。
-6. **强制双槽单次启动安全回退**。先运行 `baldur-set-tries1 --check-b-slot`，失败时禁止切槽。通过后使用返回的启动盘路径，切 B 后先干跑，正式写入返回 `SET_TRIES1_OK!` 后才允许重启。
+6. **强制双槽单次启动安全回退**。只用配套的 `baldur-arm-once.sh --update-esp` 完成更新和预置，禁止拆开执行切槽与设置 `tries=1` 的命令。仅在退出码为 0 且最终输出 `ARMED_OK` 时允许重启。
 7. **检查失败即停止**：遇到设备不是 `TB-323FU` / `baldur`、当前不在 `_a` 槽位、分区缺失、分区容量不足或任何命令返回非零退出码时，必须立即停止并向我报告完整错误，禁止跳过检查或自行降级重试。
 
 ---
@@ -74,7 +74,7 @@
    - 机型/代号与 `TB-323FU` / `baldur` 匹配（ColorOS 移植底包可能显示对应机型名，如有差异请先向我口头确认本机确实为拯救者 Y700 5代再继续）。
    - `ro.boot.slot_suffix` 必须为 `_a`（切勿在 `_b` 槽位执行刷写）。
    - `su -c id` 必须包含 `uid=0(root)`，且 `boot_a` 和 `boot_b` 均存在。
-4. 汇报上述全部结果；若为 **场景 B** 且三个 `macos*` 分区及 `/data/local/tmp/baldur-set-tries1` 均存在，跳至 **阶段 4**。
+4. 汇报上述全部结果；若为 **场景 B** 且三个 `macos*` 分区均存在，跳至 **阶段 4**。
 
 #### 阶段 2（仅场景 A — 必须分步暂停确认）：前置确认与已 Root Android 自动分区
 
@@ -109,7 +109,7 @@ adb shell "su -c 'for p in macos_esp macos_nvram macos; do echo -n \"$p: \"; blo
 ```
 确认三项均存在且满足：`macos_esp >= 1073741824`、`macos_nvram >= 4194304`、`macos >= 137443151872`（129 GiB 约为 `138512695296`）。不满足则立即中止。
 
-#### 阶段 3（仅场景 A — 每步写入前先请我确认）：备份 `boot_a`、写入 `boot_b`、写入 `macos` 系统盘与部署 `baldur-set-tries1`
+#### 阶段 3（仅场景 A — 每步写入前先请我确认）：备份 `boot_a`、写入 `boot_b`、写入 `macos` 系统盘
 
 1. **先备份本机 `boot_a` 到电脑**（必须先完成此步）：
    ```bat
@@ -141,27 +141,24 @@ adb shell "su -c 'for p in macos_esp macos_nvram macos; do echo -n \"$p: \"; blo
      adb shell "su -c 'set -e; gzip -dc /data/local/tmp/baldur-macos-disk.img.gz | dd of=/dev/block/by-name/macos bs=4M; sync; rm -f /data/local/tmp/baldur-macos-disk.img.gz'"
      ```
    - 若空间不足，暂停并指导我清理空间或通过外置存储写入，禁止强行执行。
-5. **部署 `baldur-set-tries1`**：
-   ```bat
-   adb push baldur-set-tries1 /data/local/tmp/
-   adb shell "su -c 'chmod 755 /data/local/tmp/baldur-set-tries1 && ls -l /data/local/tmp/baldur-set-tries1'"
-   ```
 
 #### 阶段 4（场景 A & 场景 B 通用）：写入 `macos_esp` 并执行单次安全切槽重启
 
-1. 确认平板处于 `_a`，已部署支持 `--check-b-slot` 的新版工具。以下命令用 Windows CMD 执行，避免 PowerShell 提前展开 Android 端的 `$lun` 和 `$(...)`。
-2. 征得我最后一次确认后，分两步安全写入并验证单次切槽：
-   - **步骤 4.1：写入对应内存版本的 `macos_esp` 并切槽 B + 干跑检查（此时不重启）**：
-     ```bat
-     adb push baldur-macos-esp-<RAM>.img.gz /data/local/tmp/baldur-macos-esp.img.gz
-     adb shell "su -c 'set -e; lun=$(/data/local/tmp/baldur-set-tries1 --check-b-slot) || exit 1; set -o pipefail; gzip -dc /data/local/tmp/baldur-macos-esp.img.gz | dd of=/dev/block/by-name/macos_esp bs=4M; sync; rm -f /data/local/tmp/baldur-macos-esp.img.gz; service call android.hardware.boot.IBootControl/default 9 i32 1; blockdev --flushbufs $lun; /data/local/tmp/baldur-set-tries1 $lun --dry'"
-     ```
-   - 核对输出：必须看到 `AFTER : boot_a ... succ=1`、`boot_b ... act=1 tries=1 succ=0` 与 `DRY RUN OK`。如果出现 `REFUSING: boot_b is NOT active yet!`，立即停止，禁止重启！
-   - **步骤 4.2：正式写入 `tries=1` 并重启进入 macOS**：
-     ```bat
-     adb shell "su -c 'set -e; lun=$(/data/local/tmp/baldur-set-tries1 --check-b-slot) || exit 1; blockdev --flushbufs $lun; /data/local/tmp/baldur-set-tries1 $lun && reboot'"
-     ```
-   - 只有确认输出 `SET_TRIES1_OK!` 后，才允许重启。
+1. **步骤 4.1：部署工具并只读预检**。确认平板仍在 `_a`，用 Windows CMD 推送同一版本的两个文件。预检应只输出一个启动盘路径，如 `/dev/block/sdf`。若失败，停在 Android 排查。
+   ```bat
+   adb push baldur-set-tries1 baldur-arm-once.sh /data/local/tmp/ && adb shell "su -c 'chmod 755 /data/local/tmp/baldur-set-tries1 && /data/local/tmp/baldur-set-tries1 --check-b-slot --require-sync'"
+   ```
+2. **步骤 4.2：更新 ESP 并设置单次启动**。征得我最后一次确认后，将文件名中的 `<RAM>` 替换为 `12gb` 或 `16gb` 执行。保持供电和 USB 连接。
+   ```bat
+   adb push baldur-macos-esp-<RAM>.img.gz /data/local/tmp/baldur-macos-esp.img.gz && adb shell "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp'"
+   ```
+   - 脚本会在写入前检查 ESP 容量、gzip 完整性和 1 GiB 镜像长度，并在写入前后分别预检固件，全部通过才请求切 B。干跑、正式写入和同步在同一次调用内完成。
+   - 核对 `AFTER : boot_a ... succ=1`、`boot_b ... act=1 tries=1 succ=0`、`DRY RUN OK`、`SET_TRIES1_OK!` 和最终的 `ARMED_OK`。
+   - 任何报错、断连或缺少成功标记时都**禁止重启**。切槽后出错会尝试切回 A。保留完整日志并报告回退结果，只有 `ROLLBACK_CONFIRMED` 表示下一次启动已确认为 A。`ROLLBACK_FAILED`、`ROLLBACK_UNVERIFIED` 或中断后没有结果时，留在 Android 排查。不要用当前槽位代替下一次启动槽位。
+3. **步骤 4.3：重启**。仅在步骤 4.2 退出码为 0 且上述成功标记齐全时单独执行。
+   ```bat
+   adb reboot
+   ```
 
 #### 阶段 5：首次开机验收、回退 Android 与日志提取指引
 
@@ -184,7 +181,7 @@ adb shell "su -c 'for p in macos_esp macos_nvram macos; do echo -n \"$p: \"; blo
 
 1. **`baldur-set-tries1` 提示 `REFUSING: boot_b is NOT active yet!`**
    - 原因：`service call android.hardware.boot.IBootControl/default 9 i32 1` 未生效（不同 Android 系统 AIDL 事务号或 HAL 服务状态可能异常）。
-   - 处理：不要重启或单独重试切槽。先确认活动槽已恢复为 A，排查 BootControl 服务与固件，重新执行完整预检。
+   - 处理：不要重启或单独重试切槽。按[刷机指南](FLASHING_AND_DUALBOOT.md#切槽失败时的处理)核实下一次启动槽位，排查 BootControl 服务与固件，重新执行完整预检。
 2. **重启后没有进入 UniXNU，而是停留在 fastboot**
    - 原因：`boot-baldur-uefi-v4.img` 的底包区域或系统版本与本机当前 `vbmeta` 防回滚索引不匹配。
    - 处理：因为已设置 `tries=1` 且未改动 `boot_a`，在 fastboot 中执行一次正常重启（或长按电源键重启）即可自动回退到 Android 槽位 A。随后使用阶段 3 备份的本机 `boot_a_backup.img` 重新打包 UEFI 载荷再写入 `boot_b`（详见 [docs/EFISP-LOCKED-BL.md](EFISP-LOCKED-BL.md)）。
