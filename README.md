@@ -148,7 +148,7 @@ adb shell "su -c 'gzip -dc /data/local/tmp/baldur-macos-disk.img.gz | dd of=/dev
 
 在已 Root 的 Android 系统中连接 USB（无需解锁 BL；**16GB 机型用 `baldur-macos-esp-16gb.img.gz`，12GB 机型请替换为 `baldur-macos-esp-12gb.img.gz`**）：
 
-> 先按[刷机指南第 6 步](docs/FLASHING_AND_DUALBOOT.md)部署同一版本的 `baldur-set-tries1` 和 `baldur-arm-once.sh`。确认当前运行在 Android A 槽，更新过程中请保持供电和 USB 连接。
+> 先按[刷机指南第 6 步](docs/FLASHING_AND_DUALBOOT.md)部署同一版本的 `baldur-set-tries1` 和 `baldur-arm-once.sh`。若已安装旧版 KernelSU 菜单，请先更新或停用。更新时保持供电和 USB 连接。脚本在写入前会核实当前和下一次启动均为 A，若已预置 B 则先切回 A 并验证。
 
 ```bat
 :: 16GB 机型示例（12GB 机型请将文件名替换为 baldur-macos-esp-12gb.img.gz）

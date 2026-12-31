@@ -97,7 +97,16 @@ trap cleanup EXIT
 (umask 077; mkdir "$lock") || fail "Cannot acquire $lock. Check for an update in progress."
 locked=1
 access=rw
-if [ "$action" = read ]; then access=ro; fi
+if [ "$action" = read ]; then
+  access=ro
+else
+  # Share the raw updater's current/next slot checks. Loading in a function
+  # preserves the picker arguments, including the SHA-256 values.
+  load_slot_functions() { . "$stage/baldur-arm-once.sh"; }
+  load_slot_functions --slot-functions
+  [ ! -e "$incomplete" ] || fail "Incomplete ESP update. Repeat the full update first."
+  ensure_next_a || exit 1
+fi
 mount -t vfat -o "$access" /dev/block/by-name/macos_esp "$mnt"
 mounted=1
 cd "$mnt/EFI/UniXNU"
@@ -167,6 +176,16 @@ for file in $files; do
 done
 sync
 changed=
+if [ "$mode" = gui ] && [ "$action" = uninstall ]; then
+  # Keep the lock until the restored ESP is unmounted and Slot A confirmed.
+  rm -rf "$work"
+  work=
+  cd /
+  umount "$mnt"
+  mounted=0
+  ensure_next_a || exit 1
+  rm -rf /data/adb/modules/dualboot_bootmenu /data/adb/dualboot_bootmenu.log /data/adb/dualboot_bootmenu_disable
+fi
 ANDROID
 }
 
@@ -182,6 +201,7 @@ deploy_picker() (
   stage=$(adb shell 'mktemp -d /data/local/tmp/baldur-picker.XXXXXXXX' | tr -d '\r\n')
   [[ $stage =~ ^/data/local/tmp/baldur-picker\.[a-zA-Z0-9]{8}$ ]] || exit 1
   trap 'rm -rf "$tmp"; adb shell "rm -rf $stage"' EXIT
+  adb push "$SCRIPT_DIR/ksu_module/dualboot_bootmenu/baldur-arm-once.sh" "$stage/baldur-arm-once.sh" >/dev/null
   if [[ $ACTION == uninstall ]]; then
     picker_esp uninstall
     exit

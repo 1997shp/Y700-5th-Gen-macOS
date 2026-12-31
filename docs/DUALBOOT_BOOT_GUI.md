@@ -22,7 +22,7 @@
 
 菜单在绘图前读取一次输入设备，覆盖固件首次连接 `ConIn` 时可能输出的警告。图片按需分块读取，256 KiB 缓存在交权前释放。图片缺失、读取出错或缓存分配失败时交回 UniXNU。
 
-KernelSU 模块仅在 Android A 槽运行，等待 IBootControl 服务最多 30 秒。安装时和每次自动切槽前都会运行[只读预检](FLASHING_AND_DUALBOOT.md)，确认启动盘及 B 槽固件样本。工具版本过旧或预检失败时不切槽。切换到 B 槽后先干跑，再设置 `tries=1, successful=0`。切槽后预置失败会请求切回 A 槽，并在日志中区分[回退已确认、失败和无法验证](FLASHING_AND_DUALBOOT.md#切槽失败时的处理)。
+KernelSU 模块仅在 Android A 槽运行，等待 IBootControl 服务最多 30 秒。安装时和每次自动切槽前都会运行[只读预检](FLASHING_AND_DUALBOOT.md)，确认启动盘及 B 槽固件样本。工具版本过旧、检测到 `baldur-esp-incomplete` 标记或无法查询下一次启动槽位时停止。写入菜单文件前必须确认下次启动为 A，若已预置 B 则先恢复并验证 A。切换到 B 槽后先干跑，再设置 `tries=1, successful=0`。切槽后预置失败会请求切回 A 槽，并在日志中区分[回退已确认、失败和无法验证](FLASHING_AND_DUALBOOT.md#切槽失败时的处理)。
 
 ---
 
@@ -106,7 +106,7 @@ adb shell "su -c 'touch /data/adb/dualboot_bootmenu_disable'"
 ```bash
 ./tools/baldur-boot-gui/deploy_dualboot_gui.sh uninstall
 ```
-卸载时使用首次安装保存的 `.pre_gui.bak` 恢复配置及已有菜单文件，移除本次新增的菜单文件和记忆标记，删除 KernelSU 模块并请求切回 A 槽。通过 OTG 入口安装的菜单请用同一入口卸载。
+卸载时使用首次安装保存的 `.pre_gui.bak` 恢复配置及已有菜单文件，移除本次新增的菜单文件和记忆标记，卸载 ESP 并再次确认下次启动为 A 后才删除 KernelSU 模块。通过 OTG 入口安装的菜单请用同一入口卸载。
 
 ---
 

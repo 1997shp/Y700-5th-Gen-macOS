@@ -1,24 +1,63 @@
 #!/system/bin/sh
 # Shared by the manual ESP update and the KernelSU boot menu. Never reboot here.
 hal=android.hardware.boot.IBootControl/default
+incomplete=/data/adb/baldur-esp-incomplete
+
+# ro.boot.slot_suffix only describes the running OS. On builds without
+# bootctl, IBootControl AIDL v1 transaction 1 is getActiveBootSlot (NOT 2,
+# getCurrentSlot). Accept only an OK binder status and one 0/1 int32.
+next_slot() {
+  if command -v bootctl >/dev/null 2>&1; then
+    active=$(bootctl get-active-boot-slot) || return 1
+    case "$active" in 0|1) echo "$active" ;; *) return 1 ;; esac
+  else
+    reply=$(service call "$hal" 1) || return 1
+    case "$(printf '%s' "$reply" | tr -d '[:space:]')" in
+      "Result:Parcel(0000000000000000'........')") echo 0 ;;
+      "Result:Parcel(0000000000000001'........')") echo 1 ;;
+      *) return 1 ;;
+    esac
+  fi
+}
+
+# Called under the update lock, immediately before a destructive operation.
+ensure_next_a() {
+  if ! slot=$(getprop ro.boot.slot_suffix) || [ "$slot" != _a ] ||
+     ! active=$(next_slot); then
+    echo "ERROR: Cannot verify running and next boot slots. Refusing to write." >&2
+    return 1
+  fi
+  if [ "$active" = 1 ]; then
+    echo "Slot B was armed. Restoring Slot A before modifying the ESP."
+    if ! service call "$hal" 9 i32 0 || ! sync || [ "$(next_slot)" != 0 ]; then
+      echo "ERROR: Could not confirm Slot A. Refusing to write. Do not reboot." >&2
+      return 1
+    fi
+  fi
+}
+
+# The picker sources only these functions under its own lock.
+if [ "$1" = --slot-functions ]; then return 0; fi
+
 case "$1" in
+  --next-slot) next_slot; exit $? ;;
   --update-esp-stdin) tool=/data/local/tmp/baldur-set-tries1 ;;
   --menu) tool=/data/adb/baldur-set-tries1 ;;
-  *) echo "Usage: $0 --update-esp-stdin < image.gz | --menu" >&2; exit 1 ;;
+  *) echo "Usage: $0 --next-slot | --update-esp-stdin < image.gz | --menu" >&2; exit 1 ;;
 esac
 
 preflight() {
   if ! slot=$(getprop ro.boot.slot_suffix) || [ "$slot" != _a ]; then
-    echo "ERROR: Expected Android Slot A. Slots unchanged." >&2
+    echo "ERROR: Expected Android Slot A. Cannot arm Slot B." >&2
     return 1
   fi
   if ! lun=$("$tool" --check-b-slot --require-sync); then
-    echo "ERROR: Check Slot B firmware and update baldur-set-tries1. Slots unchanged." >&2
+    echo "ERROR: Check Slot B firmware and update baldur-set-tries1. Cannot arm Slot B." >&2
     return 1
   fi
   case "$lun" in
     /dev/block/sd[a-z]) ;;
-    *) echo "ERROR: Unexpected boot LUN: $lun. Slots unchanged." >&2; return 1 ;;
+    *) echo "ERROR: Unexpected boot LUN: $lun. Cannot arm Slot B." >&2; return 1 ;;
   esac
 }
 
@@ -41,7 +80,7 @@ rollback() {
   sync || failed=1
   # A successful service command alone does not prove the HAL changed slots.
   # ro.boot.slot_suffix describes this boot, not the next one.
-  active=$(bootctl get-active-boot-slot 2>/dev/null) || active=unknown
+  active=$(next_slot) || active=unknown
   if [ "$failed" = 1 ] || [ "$active" = 1 ]; then
     echo "ROLLBACK_FAILED: Check BootControl and verify the next slot before reboot." >&2
   elif [ "$active" = 0 ]; then
@@ -79,13 +118,12 @@ trap 'exit 1' HUP INT TERM PIPE
 if [ "$1" = --update-esp-stdin ]; then
   set -o pipefail || exit 1
   preflight || exit 1
-  # adb shell -T streams this invocation's upload. Open two independent read
-  # offsets on the private copy, then unlink it before either gzip pass.
+  # Independent offsets for length, write and readback verification.
   if [ -t 0 ] || ! cat > "$image"; then
     echo "ERROR: Expected a gzip image on stdin. Slots unchanged." >&2
     exit 1
   fi
-  exec 3<"$image" 4<"$image" || exit 1
+  exec 3<"$image" 4<"$image" 5<"$image" || exit 1
   rm -f "$image" || exit 1
   esp=/dev/block/by-name/macos_esp
   # Check the complete gzip stream before opening the ESP for writing.
@@ -96,14 +134,25 @@ if [ "$1" = --update-esp-stdin ]; then
     echo "ERROR: Expected a complete 1 GiB ESP image and sufficient space. Slots unchanged." >&2
     exit 1
   fi
-  if ! gzip -dc <&4 | dd of="$esp" bs=4M conv=fsync || ! sync; then
-    echo "ERROR: ESP update failed. Slots unchanged." >&2
+  ensure_next_a || exit 1
+  # A later KernelSU invocation must not arm a partially overwritten ESP.
+  if ! touch "$incomplete" || ! sync ||
+     ! gzip -dc <&4 | dd of="$esp" bs=4M conv=fsync || ! sync ||
+     ! gzip -dc <&5 | cmp -n "$esp_bytes" "$esp" ||
+     ! rm -f "$incomplete" || ! sync; then
+    echo "ERROR: ESP update or readback failed. Do not reboot. Repeat the full ESP update." >&2
     exit 1
   fi
-  exec 3<&- 4<&-
+  exec 3<&- 4<&- 5<&-
+elif [ -e "$incomplete" ]; then
+  echo "ERROR: Incomplete ESP update. Repeat the full ESP update before arming." >&2
+  exit 1
+elif ! next_slot >/dev/null; then
+  echo "ERROR: Cannot verify next boot slot. Cannot arm Slot B." >&2
+  exit 1
 fi
 
-# Finish all read-only checks before the first attempt to change slots.
+# Recheck the boot LUN and firmware after any ESP write.
 preflight || exit 1
 echo "Boot LUN: $lun"
 needs_rollback=1
@@ -111,7 +160,7 @@ if service call "$hal" 9 i32 1 &&
    blockdev --flushbufs "$lun" &&
    run_tries "DRY RUN OK" --dry &&
    run_tries "SET_TRIES1_OK!" &&
-   sync && blockdev --flushbufs "$lun"; then
+   sync && blockdev --flushbufs "$lun" && [ "$(next_slot)" = 1 ]; then
   needs_rollback=0
   finish
   if [ "$1" = --menu ]; then

@@ -152,9 +152,9 @@ adb shell "su -c 'for p in macos_esp macos_nvram macos; do echo -n \"$p: \"; blo
    ```bat
    adb shell -T "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp-stdin'" < baldur-macos-esp-16gb.img.gz
    ```
-   - 脚本会在写入前检查 ESP 容量、gzip 完整性和 1 GiB 镜像长度，并在写入前后分别预检固件，全部通过才请求切 B。干跑、正式写入和同步在同一次调用内完成。遇到 `Cannot acquire` 时停止并报告，禁止删除更新锁或并发重试。
+   - 若装有旧版 KernelSU 菜单，先停用或更新。脚本先检查 ESP 容量、gzip 完整性和 1 GiB 镜像长度。覆盖 ESP 前必须确认下次启动为 A，若已预置 B 则先恢复并验证 A。完成写入、同步、逐字节回读和固件复查后才请求切 B。遇到 `Cannot acquire` 时停止并报告，禁止删除更新锁或并发重试。
    - 核对 `AFTER : boot_a ... succ=1`、`boot_b ... act=1 tries=1 succ=0`、`DRY RUN OK`、`SET_TRIES1_OK!` 和最终的 `ARMED_OK`。
-   - 任何报错、断连或缺少成功标记时都**禁止重启**。切槽后出错会尝试切回 A。保留完整日志并报告回退结果，只有 `ROLLBACK_CONFIRMED` 表示下一次启动已确认为 A。`ROLLBACK_FAILED`、`ROLLBACK_UNVERIFIED` 或中断后没有结果时，留在 Android 排查。不要用当前槽位代替下一次启动槽位。
+   - 任何报错、断连或缺少成功标记时都**禁止重启**。切槽后出错会尝试切回 A。保留完整日志并报告回退结果，只有 `ROLLBACK_CONFIRMED` 表示下一次启动已确认为 A。`ROLLBACK_FAILED`、`ROLLBACK_UNVERIFIED` 或中断后没有结果时，留在 Android 排查。用 `adb shell "su -c 'sh /data/local/tmp/baldur-arm-once.sh --next-slot'"` 只读查询，成功返回 `0` 才表示下一次启动为 A。不要自行删除 `baldur-esp-incomplete` 标记。
 3. **步骤 4.3：重启**。仅在步骤 4.2 退出码为 0 且上述成功标记齐全时单独执行。
    ```bat
    adb reboot

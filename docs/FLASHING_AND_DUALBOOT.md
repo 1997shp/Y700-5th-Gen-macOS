@@ -149,13 +149,17 @@ adb push baldur-set-tries1 baldur-arm-once.sh /data/local/tmp/ && adb shell "su 
 adb shell -T "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp-stdin'" < baldur-macos-esp-16gb.img.gz
 ```
 
-保留 `-T` 和 `<`，用 Windows CMD 直接传入压缩包。新版脚本不再读取公共上传路径。请确保 `/data` 有足够空间暂存一份压缩包。
+保留 `-T` 和 `<`，用 Windows CMD 直接传入压缩包。请确保 `/data` 有足够空间暂存一份压缩包。装有旧版 KernelSU 菜单模块时，先[更新或停用自动预置](DUALBOOT_BOOT_GUI.md)，防止它在更新中断后重新选择 B。
 
-手动更新、KernelSU 自动预置和菜单部署时的 ESP 挂载共用 `/data/adb/baldur-arm-once.lock` 目录锁。脚本取得锁后先检查当前槽位和 B 槽固件，再将本次输入存入私有目录。校验与写入使用同一份已打开的镜像，另一份上传不会替换它。脚本确认 ESP 容量、gzip 完整性和 1 GiB 镜像长度后才写入 `macos_esp` 并同步。写完后重新检查固件并解析本次启动盘。到这一步为止，任何失败都不会请求切槽。
+手动更新、KernelSU 自动预置和菜单部署时的 ESP 挂载共用 `/data/adb/baldur-arm-once.lock` 目录锁。
+
+1. 脚本检查当前系统运行在 A，预检 B 槽固件，确认 ESP 容量、gzip 完整性和 1 GiB 镜像长度。校验、写入和回读使用同一份私有压缩包。
+2. **覆盖 ESP 前必须确认下一次启动为 A。** 如果菜单已经预置 B，脚本先请求切回 A，同步并重新查询。查询失败、结果不明确或未切回 A 时不会写入 ESP。
+3. 写入前创建 `/data/adb/baldur-esp-incomplete`，同步并逐字节比对写入的 1 GiB 内容后才清除。出现写入或回读错误时，留在 Android，排查后重做完整更新。新版菜单模块发现标记会拒绝预置 B，请勿手动删除标记。
 
 若出现 `Cannot acquire`，请停止操作，检查是否有其他更新或菜单预置正在运行。正常退出和可处理的错误都会释放锁。若断电或进程被强制终止后锁仍存在，请先核实所有更新进程均已结束、下一次启动槽位安全，再检查残留目录，切勿在运行中强行解锁。
 
-预检通过后，脚本在同一个进程里请求切 B、刷新缓存、干跑检查 GPT 和活动槽，再正式写入 `tries=1, successful=0`。工具写入前还会复查固件和启动盘。只有写入、同步和最后一次刷新全部通过才会输出 `ARMED_OK`。**仅当上一条命令退出码为 0 且看到该标记，才单独执行以下命令。**
+ESP 验证完成并再次通过固件预检后，脚本请求切 B、刷新缓存、干跑检查 GPT 和活动槽，再正式写入 `tries=1, successful=0`。工具写入前还会复查固件和启动盘。只有写入、同步和最后一次刷新全部通过才会输出 `ARMED_OK`。**仅当上一条命令退出码为 0 且看到该标记，才单独执行以下命令。**
 
 ```bat
 adb reboot
@@ -169,7 +173,13 @@ adb reboot
 - `ROLLBACK_FAILED` 表示回退请求或同步失败，或下一次启动仍指向 B。
 - `ROLLBACK_UNVERIFIED` 表示未能读取可靠的活动槽位。不要将请求已发出视为回退成功。
 
-设备支持时可用 `adb shell "su -c 'bootctl get-active-boot-slot'"` 复查，成功返回 `0` 表示 A，`1` 表示 B。`ro.boot.slot_suffix` 只说明当前运行槽位。无法确认时保持供电，留在 Android 排查。突然断电或进程被强制终止时，脚本可能来不及回退。
+在 Android 端可以单独查询下一次启动槽位。只有命令成功且输出 `0` 才能确认 A，`1` 表示 B。
+
+```bat
+adb shell "su -c 'sh /data/local/tmp/baldur-arm-once.sh --next-slot'"
+```
+
+脚本优先使用 `bootctl get-active-boot-slot`，仅在系统没有该命令时查询 AIDL BootControl 的 `getActiveBootSlot`。查询失败请保持供电，留在 Android 排查。`ro.boot.slot_suffix` 只说明当前运行槽位。突然断电或进程被强制终止时，脚本可能来不及回退。
 
 ---
 

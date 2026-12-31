@@ -10,6 +10,7 @@ for script in service.sh baldur-arm-once.sh; do
   sed -e 's|/data/adb/modules/dualboot_bootmenu/|./|g' \
       -e 's|/data/adb/|./|g' -e 's|/data/local/tmp/|./|g' \
       -e 's|/dev/block/by-name/macos_esp|./esp|g' \
+      -e 's/bootctl/mock-bootctl/g' \
       -e 's/^  esp_bytes=1073741824$/  esp_bytes=4/' "$module/$script" > "$out/$script"
 done
 cd "$out"
@@ -41,9 +42,19 @@ case "${0##*/}" in
   service)
     if [ "$1" = check ]; then echo "IBootControl: found"; exit 0; fi
     [ -d baldur-arm-once.lock ] || exit 1
+    if [ "$3" = 1 ]; then
+      case "$FAULT" in
+        exception) echo "Result: Parcel(ffffffff 00000000   '........')" ;;
+        malformed) echo "Result: Parcel(00000000 00000000 00000001)" ;;
+        *) printf "Result: Parcel(\t00000000 0000000%s   '........')\n" "$(cat next)" ;;
+      esac
+      exit 0
+    fi
     echo "$*" >> calls
     [ "$5" != 1 ] || [ "$FAULT" != hal ] || exit 1
-    [ "$5" != 0 ] || [ "$VERIFY" != reject ] || exit 1 ;;
+    [ "$5" != 0 ] || [ "$VERIFY" != reject ] || exit 1
+    [ "$FAULT:$5" != ignore-b:1 ] && [ "$FAULT:$5" != ignore-a:0 ] || exit 0
+    echo "$5" > next ;;
   blockdev)
     if [ "$1" = --getsize64 ]; then
       if [ "$FAULT" = concurrent ]; then
@@ -64,27 +75,34 @@ case "${0##*/}" in
     else touch flushed; [ "$FAULT" != flush ] || exit 1; fi ;;
   sync)
     echo sync >> calls
-    if [ "$FAULT" = esp-sync ] && [ ! -e flushed ]; then exit 1; fi
+    if [ "$FAULT" = esp-sync ] && [ -e esp ] && [ ! -e flushed ]; then exit 1; fi
     if [ "$FAULT" = sync ] && [ -e flushed ] && ! grep -q 'i32 0' calls; then exit 1; fi
     if [ "$VERIFY" = sync ] && grep -q 'i32 0' calls; then exit 1; fi ;;
-  bootctl)
-    [ -d baldur-arm-once.lock ] || exit 1
+  mock-bootctl)
     [ "$1" = get-active-boot-slot ] || exit 1
+    if [ "$FAULT" = dry ] && ! grep -q 'i32 0' calls; then cat next; exit 0; fi
     case "$VERIFY" in
       unsupported) echo 0; exit 1 ;;
       unknown) echo unknown ;;
       stuck) echo 1 ;;
-      *) echo 0 ;;
+      *) cat next ;;
     esac ;;
   dd)
-    [ "$1" = of=./esp ] && [ "$FAULT" != dd ] || exit 1
-    cat > esp ;;
+    [ "$1" = of=./esp ] || exit 1
+    echo "dd next=$(cat next)" >> calls
+    [ -e baldur-esp-incomplete ] && [ "$(cat next)" = 0 ] || exit 1
+    case "$FAULT" in
+      dd) head -c 2 > esp; exit 1 ;;
+      corrupt) cat > esp; printf oops > esp ;;
+      *) cat > esp ;;
+    esac ;;
   reboot) echo reboot >> calls; exit 1 ;;
 esac
 EOF
 chmod +x baldur-set-tries1 mock
-for cmd in getprop service blockdev sync bootctl dd reboot; do cp mock "$cmd"; done
+for cmd in getprop service blockdev sync mock-bootctl dd reboot; do cp mock "$cmd"; done
 export PATH="$PWD:$PATH" FIXTURE FAULT=none VERIFY=ok
+echo 0 > next
 for device in /dev/block/sdf /dev/block/sdg; do
   status=0
   MSYS2_ARG_CONV_EXCL=/dev/block/ FIXTURE=xbl_b ./check "$device" 2>error || status=$?
@@ -96,7 +114,7 @@ for device in /dev/block/sdf /dev/block/sdg; do
 done
 echo "PASS: direct write refused for blank firmware or wrong LUN"
 for FIXTURE in missing tiny read-error short erased split alias xbl_b xbl_config_b uefi_b abl_b tz_b init_boot_b; do
-  if sh ./service.sh || [ -e calls ] || ! grep -q 'Slots unchanged' dualboot_bootmenu.log; then
+  if sh ./service.sh || [ -e calls ] || ! grep -q 'Cannot arm Slot B' dualboot_bootmenu.log; then
     echo "FAIL: $FIXTURE should stop before any slot change" >&2
     exit 1
   fi
@@ -119,6 +137,7 @@ echo "PASS: populated B, resolved boot LUN and dry-run before write"
 manual() {
   rm -f esp flushed
   : > calls
+  if [ "${1:-0}" != keep ]; then echo "${1:-0}" > next; fi
   image=upload.gz
   printf test | gzip > "$image"
   case "$FAULT" in
@@ -151,7 +170,7 @@ manual() {
     bash ./baldur-arm-once.sh --update-esp-stdin < "$image" > log 2>&1
   fi
 }
-for FAULT in slot blank old-tool bad-lun capacity gzip empty truncated oversized dd esp-sync recheck; do
+for FAULT in slot blank old-tool bad-lun capacity gzip empty truncated oversized dd corrupt esp-sync recheck; do
   if manual || grep -Eq 'i32|reboot' calls || grep -Eq 'ARMED_OK|ROLLBACK_' log; then
     echo "FAIL: $FAULT should stop before any slot change" >&2
     exit 1
@@ -162,7 +181,7 @@ for FAULT in slot blank old-tool bad-lun capacity gzip empty truncated oversized
   esac
   echo "PASS: $FAULT stopped before switching"
 done
-for FAULT in hal interrupt flush dry dry-marker write write-marker sync final-flush; do
+for FAULT in hal ignore-b interrupt flush dry dry-marker write write-marker sync final-flush; do
   if manual || grep -q ARMED_OK log; then
     echo "FAIL: $FAULT reported success" >&2
     exit 1
@@ -214,3 +233,52 @@ grep -q '^blocked --menu$' calls
 grep -q '^ARMED_OK:' log
 [ ! -e baldur-arm-once.lock ]
 echo "PASS: concurrent ESP and menu requests blocked without disturbing the owner"
+
+# Carry the actual result of a successful KernelSU run into the manual update.
+FAULT=none
+echo 0 > next
+sh ./service.sh
+[ "$(cat next)" = 1 ]
+for FAULT in dd corrupt esp-sync recheck; do
+  if [ "$FAULT" != dd ]; then echo 1 > next; fi
+  if manual keep || grep -q ARMED_OK log; then exit 1; fi
+  [ "$(cat next)" = 0 ]
+  grep -E 'i32|^dd ' calls > events
+  diff -u - events <<'EOF'
+call android.hardware.boot.IBootControl/default 9 i32 0
+dd next=0
+EOF
+  if [ "$FAULT" = dd ]; then [ "$(cat esp)" = te ]; fi
+  if [ "$FAULT" != recheck ]; then
+    if sh ./service.sh || ! grep -q 'Incomplete ESP' dualboot_bootmenu.log; then exit 1; fi
+    [ "$(cat next)" = 0 ]
+  fi
+  echo "PASS: pre-armed B restored to A before $FAULT"
+done
+for scenario in reject ignore-a stuck unknown unsupported sync; do
+  FAULT=none VERIFY=$scenario
+  if [ "$scenario" = ignore-a ]; then FAULT=ignore-a VERIFY=ok; fi
+  if manual 1 || [ -e esp ] || grep -Eq '^dd |i32 1|reboot' calls; then exit 1; fi
+  grep -q 'Refusing to write' log
+  if [ "$scenario" = unsupported ] || [ "$scenario" = unknown ]; then
+    if grep -q i32 calls || sh ./service.sh || grep -q i32 calls; then exit 1; fi
+  fi
+  echo "PASS: $scenario prevented any ESP write"
+done
+VERIFY=ok FAULT=none
+manual 1
+[ "$(cat next)" = 1 ] && grep -q '^ARMED_OK:' log
+[ ! -e baldur-esp-incomplete ]
+echo "PASS: verified ESP update can arm B again"
+
+# Stock ZUXOS exposes the AIDL HAL without a bootctl binary.
+mv mock-bootctl bootctl.off
+for FAULT in exception malformed; do
+  if manual 1 || [ -e esp ] || grep -Eq 'i32|^dd ' calls; then exit 1; fi
+  echo "PASS: AIDL $FAULT refused before writing"
+done
+FAULT=none
+manual 1
+grep -q '^dd next=0' calls
+grep -q '^ARMED_OK:' log
+echo "PASS: strict AIDL next-slot query without bootctl"
