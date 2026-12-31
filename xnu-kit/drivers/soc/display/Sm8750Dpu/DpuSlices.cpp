@@ -1482,7 +1482,7 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     *result = f.ok ? kIOReturnSuccess : kIOReturnUnsupported;
     return true;
   }
-  if (gA.panel && name->isEqualTo("Sm8750DpuPanel")) {
+  if ((gA.panel || gA.nightShift) && name->isEqualTo("Sm8750DpuPanel")) {
     IOLockLock(gLock);
     if (!gA.panel && gA.nightShift) {   // M4 without M5a: the display power for the PCC replay, a notify (the worker does the rest)
       ++gS.panelCalls;

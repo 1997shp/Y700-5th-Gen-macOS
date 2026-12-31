@@ -849,7 +849,7 @@ void worker(void *,wait_result_t) {
                 powered=false;senseKnown=false;sense.reset();
             }
             __atomic_store_n(&sleepDone,1u,__ATOMIC_RELEASE);
-            balduruart::wait(seen,200);continue;
+            balduruart::waitForever(seen);continue;
         }
         syncAttachSim();
         drainInject();

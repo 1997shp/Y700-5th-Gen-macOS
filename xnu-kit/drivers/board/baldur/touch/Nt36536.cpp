@@ -300,13 +300,32 @@ OSDefineMetaClassAndStructors(BaldurVirtualKbdHID, IOHIDDevice)
 
 class BaldurVkbdCtrlHID : public IOHIDDevice {
     OSDeclareDefaultStructors(BaldurVkbdCtrlHID)
+    IOLock *targetLock = nullptr;
     BaldurVirtualKbdHID *targetKbd = nullptr;
     uint32_t rxCount = 0;
 public:
     using IOHIDDevice::getReport;
     using IOHIDDevice::setReport;
 
-    void setTargetKeyboard(BaldurVirtualKbdHID *kbd) { targetKbd = kbd; }
+    bool init(OSDictionary *dict = nullptr) override {
+        if (!IOHIDDevice::init(dict)) return false;
+        targetLock = IOLockAlloc();
+        return targetLock != nullptr;
+    }
+    void free() override {
+        setTargetKeyboard(nullptr);
+        if (targetLock) { IOLockFree(targetLock); targetLock = nullptr; }
+        IOHIDDevice::free();
+    }
+    void setTargetKeyboard(BaldurVirtualKbdHID *kbd) {
+        if (kbd) kbd->retain();
+        BaldurVirtualKbdHID *old = nullptr;
+        if (targetLock) IOLockLock(targetLock);
+        old = targetKbd;
+        targetKbd = kbd;
+        if (targetLock) IOLockUnlock(targetLock);
+        if (old) old->release();
+    }
     bool start(IOService *provider) override {
         setProperty("HIDDefaultBehavior", kOSBooleanTrue);
         return IOHIDDevice::start(provider);
@@ -316,7 +335,14 @@ public:
         return *d ? kIOReturnSuccess : kIOReturnNoMemory;
     }
     IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override {
-        if (reportType == kIOHIDReportTypeFeature && (options & 0xffu) == 7u && report && targetKbd) {
+        BaldurVirtualKbdHID *kbd = nullptr;
+        if (targetLock) {
+            IOLockLock(targetLock);
+            kbd = targetKbd;
+            if (kbd) kbd->retain();
+            IOLockUnlock(targetLock);
+        }
+        if (reportType == kIOHIDReportTypeFeature && (options & 0xffu) == 7u && report && kbd) {
             uint8_t raw[8]{};
             IOByteCount len = report->getLength();
             if (len > sizeof(raw)) len = sizeof(raw);
@@ -330,8 +356,11 @@ public:
             if (n <= 12) {
                 IOLog("BaldurVkbdCtrl: setReport #%u len=%u mods=0x%02x k0=0x%02x\n", n, unsigned(len), mods, keys[0]);
             }
-            return targetKbd->emitKeyState(mods, keys);
+            const IOReturn rc = kbd->emitKeyState(mods, keys);
+            kbd->release();
+            return rc;
         }
+        if (kbd) kbd->release();
         IOLog("BaldurVkbdCtrl: ignored setReport type=%u opt=0x%x\n", unsigned(reportType), unsigned(options));
         return kIOReturnUnsupported;
     }
@@ -355,7 +384,7 @@ class BaldurTouchHID : public IOService {
     IONotifier *sleepNotifier = nullptr;
     void *pendingSleepRef = nullptr;
     volatile uint32_t stopping = 0, running = 0;
-    volatile uint32_t displayDark = 0, systemAsleep = 0, baldurMuted = 0;
+    volatile uint32_t displayDark = 0, systemAsleep = 0, baldurMuted = 0, muteCancelPending = 0;
     volatile uint32_t panelAsleep = 0;   // NativeGopDisplay's request: the glass is about to sleep
     bool parked = false;                 // screenLock: the worker has answered it
     bool configured = false, wide = false, recoveryPending = false;
@@ -984,7 +1013,11 @@ IOReturn BaldurTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, v
     if (name && name->isEqualTo("BaldurTouchMute")) {
         const uint32_t m = reinterpret_cast<uintptr_t>(p1) != 0 ? 1u : 0u;
         __atomic_store_n(&baldurMuted, m, __ATOMIC_RELEASE);
-        if (m) cancelAllTouches();
+        if (m) {
+            // Defer cancelAllTouches() onto the single worker thread to avoid racing nativeRouter/screenReportBuf.
+            __atomic_store_n(&muteCancelPending, 1u, __ATOMIC_RELEASE);
+            kickWorker();
+        }
         setProperty("baldur-touch-muted", m != 0);
         return kIOReturnSuccess;
     }
@@ -1176,6 +1209,7 @@ IOReturn BaldurTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOSer
     case kIOMessageSystemWillNotSleep:
     case kIOMessageSystemHasPoweredOn:
         __atomic_store_n(&self->systemAsleep, 0u, __ATOMIC_RELEASE);
+        self->ackPendingSleep();
         self->kickWorker();
         break;
     default:
@@ -1294,6 +1328,9 @@ uint32_t BaldurTouchHID::serviceStep() {
         }
     } ops{this};
 
+    if (__atomic_exchange_n(&muteCancelPending, 0u, __ATOMIC_ACQ_REL)) {
+        cancelAllTouches();
+    }
     if (recoveryPending) wakeState.requestRecovery();
     const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live(), nativeDeferredStartMs != 0);
     recoveryPending = wakeState.forceReload;
@@ -1404,10 +1441,23 @@ void BaldurTouchHID::releaseBus() {
     }
     OSSafeReleaseNULL(screenReportBuf);
     OSSafeReleaseNULL(penReportBuf);
-    if (screenLock) { IOLockFree(screenLock); screenLock = nullptr; }
+    if (screenLock) {
+        IOLockLock(screenLock);
+        parked = true;
+        IOLockWakeup(screenLock, &parked, false);
+        IOLockUnlock(screenLock);
+        IOLockFree(screenLock);
+        screenLock = nullptr;
+    }
     if (injectLock) { IOLockFree(injectLock); injectLock = nullptr; }
     if (injectNext) { IOFreeData(injectNext, sizeof(InjectScript)); injectNext = nullptr; }
     if (injectPlay) { IOFreeData(injectPlay, sizeof(InjectScript)); injectPlay = nullptr; }
+    if (vkbdCtrl) {
+        vkbdCtrl->setTargetKeyboard(nullptr);
+        vkbdCtrl->terminate(kIOServiceSynchronous);
+        vkbdCtrl->release();
+        vkbdCtrl = nullptr;
+    }
     if(vkbd){vkbd->terminate(kIOServiceSynchronous);vkbd->release();vkbd=nullptr;}
     if(pen){releasePen();pen->terminate(kIOServiceSynchronous);pen->release();pen=nullptr;}
     if (configured) {
@@ -1432,7 +1482,12 @@ bool BaldurTouchHID::start(IOService *provider) {
     if (penReportBuf) penReportBuf->setLength(sizeof(penReport));
 
     firmware = loadImage();
-    if (!firmware) { IOLog("BaldurTouch: missing or invalid %s\n",firmwarePath); return false; }
+    if (!firmware) {
+        OSSafeReleaseNULL(screenReportBuf);
+        OSSafeReleaseNULL(penReportBuf);
+        IOLog("BaldurTouch: missing or invalid %s\n",firmwarePath);
+        return false;
+    }
     bool ready=interrupt.open(irq);
     for (unsigned i=0; ready && i<4; ++i) ready=bus[i].open(miso+i);
     if (ready) {

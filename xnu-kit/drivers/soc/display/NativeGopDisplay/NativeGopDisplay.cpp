@@ -1570,6 +1570,8 @@ void NativeGopDisplay::stop(IOService *provider)
     OSSafeReleaseNULL(fVsyncEvent);
     OSSafeReleaseNULL(fJobDone);
     OSSafeReleaseNULL(fDpuSlices);
+    OSSafeReleaseNULL(fBacklight);
+    OSSafeReleaseNULL(fBaldurPanel);
     OSSafeReleaseNULL(fBeam);
     OSSafeReleaseNULL(fBeamSymbol);
     OSSafeReleaseNULL(fVBL);
@@ -2554,17 +2556,28 @@ IOService *NativeGopDisplay::dpuService(bool now)
     return dpu;
 }
 
-// Who puts the panel to sleep: Sm8750Dpu where it runs, else baldur's own service, which answers the same call.
+// Who puts the panel to sleep: prefer baldur's own BaldurPanel service when present (Sm8750Dpu hardcodes gA.panel=false on baldur),
+// falling back to Sm8750Dpu otherwise.
 IOService *NativeGopDisplay::panelService()
 {
-    if (IOService *dpu = dpuService(true))
-        return dpu;
-    if (!fBaldurPanel) {
+    IOService *bp = __atomic_load_n(&fBaldurPanel, __ATOMIC_ACQUIRE);
+    if (!bp) {
         OSDictionary *match = IOService::serviceMatching("BaldurPanel");
-        fBaldurPanel = match ? IOService::copyMatchingService(match) : nullptr;
+        IOService *found = match ? IOService::copyMatchingService(match) : nullptr;
         OSSafeReleaseNULL(match);
+        if (found) {
+            IOService *expected = nullptr;
+            if (!__atomic_compare_exchange_n(&fBaldurPanel, &expected, found, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                found->release();
+                bp = expected;
+            } else {
+                bp = found;
+            }
+        }
     }
-    return fBaldurPanel;
+    if (bp)
+        return bp;
+    return dpuService(true);
 }
 
 // Every call: "sm8750-display-power" (Sm8750Policy, BaldurBacklight, BaldurKeyboard read it), and on a change of it a property-change
@@ -2608,17 +2621,24 @@ void NativeGopDisplay::swapBrightness(const uint8_t *rec)
     const int32_t fixed = !zero && !decoded ? 1 : decoded;
     if (fixed == fSwapNitsLast)
         return;
-    if (!fBacklight) {
+    IOService *bl = __atomic_load_n(&fBacklight, __ATOMIC_ACQUIRE);
+    if (!bl) {
         OSDictionary *match = IOService::serviceMatching("BaldurBacklight");
         IOService *backlight = match ? IOService::copyMatchingService(match) : nullptr;
         if (match)
             match->release();
         if (!backlight)
             return;
-        fBacklight = backlight;
+        IOService *expected = nullptr;
+        if (!__atomic_compare_exchange_n(&fBacklight, &expected, backlight, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            backlight->release();
+            bl = expected;
+        } else {
+            bl = backlight;
+        }
     }
-    const IOReturn r = fBacklight->callPlatformFunction("BaldurBacklightNits", false, reinterpret_cast<void *>(uintptr_t(uint32_t(fixed))),
-                                                        nullptr, nullptr, nullptr);
+    const IOReturn r = bl->callPlatformFunction("BaldurBacklightNits", false, reinterpret_cast<void *>(uintptr_t(uint32_t(fixed))),
+                                                nullptr, nullptr, nullptr);
     if (r == kIOReturnSuccess) {
         fSwapNitsLast = fixed;
         setProperty("baldur-swap-brightness-nits-16.16", uint64_t(uint32_t(fixed)), 32);
@@ -2632,7 +2652,8 @@ void NativeGopDisplay::swapBrightness(const uint8_t *rec)
 // WindowServer might use for dimming shows up), only records a request there: nothing waits for the backlight's I2C.
 void NativeGopDisplay::backlightCallout(bool on)
 {
-    if (!fBacklight) {
+    IOService *bl = __atomic_load_n(&fBacklight, __ATOMIC_ACQUIRE);
+    if (!bl) {
         OSDictionary *match = IOService::serviceMatching("BaldurBacklight");
         IOService *backlight = match ? IOService::copyMatchingService(match) : nullptr;
         if (match)
@@ -2642,11 +2663,17 @@ void NativeGopDisplay::backlightCallout(bool on)
                   on ? "on" : "off");
             return;
         }
-        fBacklight = backlight;
+        IOService *expected = nullptr;
+        if (!__atomic_compare_exchange_n(&fBacklight, &expected, backlight, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            backlight->release();
+            bl = expected;
+        } else {
+            bl = backlight;
+        }
     }
     const uintptr_t system = at<uint32_t>(this, kSystemPowerState), api = at<uint32_t>(this, kAPIPowerState);
-    fBacklight->callPlatformFunction("BaldurBacklightDisplay", false, reinterpret_cast<void *>(uintptr_t(on)),
-                                     reinterpret_cast<void *>(system), reinterpret_cast<void *>(api), nullptr);
+    bl->callPlatformFunction("BaldurBacklightDisplay", false, reinterpret_cast<void *>(uintptr_t(on)),
+                             reinterpret_cast<void *>(system), reinterpret_cast<void *>(api), nullptr);
 }
 
 // The copy worker drains the in-flight job before it gets here. On wake the
