@@ -468,47 +468,24 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
         fi
     }}
     /bin/rm -f /tmp/baldur-power-req /tmp/baldur-reboot-now
-    # Root power-action helper for baldur-osk Control Center / Power Menu (instant reboot / shutdown;
-    # never blocked by dump_diag so clicking "Restart to Android" triggers /sbin/reboot within 0.5s).
-    (
-        while true; do
-            if [ -f /tmp/baldur-reboot-now ]; then
-                /bin/rm -f /tmp/baldur-reboot-now /tmp/baldur-power-req
-                /bin/sync
-                /sbin/reboot
-            fi
-            if [ -f /tmp/baldur-power-req ]; then
-                act=$(/bin/cat /tmp/baldur-power-req 2>/dev/null | /usr/bin/tr -d ' \r\n')
-                /bin/rm -f /tmp/baldur-power-req
-                case "$act" in
-                    reboot-android|reboot|reboot-now)
-                        /bin/sync
-                        /sbin/reboot
-                        ;;
-                    force-slot-a-reboot)
-                        /opt/baldur/libexec/baldur-osk --reboot-android >>/tmp/baldur-osk-0.log 2>&1 || :
-                        ;;
-                    shutdown)
-                        /bin/sync
-                        /sbin/shutdown -h now
-                        ;;
-                esac
-            fi
-            /bin/sleep 0.5
-        done
-    ) </dev/null >/dev/null 2>&1 &
     /bin/sleep 20
     dump_diag "t+20s"
     /bin/sleep 25
     dump_diag "t+45s"
     /bin/sleep 45
     dump_diag "t+90s"
-    # Post-boot DP hotplug diag watcher: if HDMI/DP connects or changes state after t+90s,
-    # flush baldur-diag.txt + macos_nvram once more so BaldurDpLastActive & dmesg are always captured.
+    # Post-boot DP hotplug diag watcher (bounded to 10 min post-boot and paused during dark screen
+    # so we do not spawn 4 forks every 5 s indefinitely when no external DP monitor is attached).
     _dp_prev=$(/usr/sbin/ioreg -l -r -c Sm8750Dp -d 1 2>/dev/null | /usr/bin/grep -E '"BaldurDpState"|"BaldurDpLastActive"|"BaldurDpMode"' | /usr/bin/tr '\n' ';')
     _dp_flushes=0
-    while [ "$_dp_flushes" -lt 6 ]; do
+    _dp_ticks=0
+    while [ "$_dp_flushes" -lt 6 ] && [ "$_dp_ticks" -lt 120 ]; do
         /bin/sleep 5
+        _dp_ticks=$((_dp_ticks + 1))
+        if /usr/sbin/ioreg -l -r -c NativeGopDisplay -d 1 2>/dev/null | /usr/bin/grep -q '"sm8750-display-power" = 0'; then
+            /bin/sleep 10
+            continue
+        fi
         _dp_cur=$(/usr/sbin/ioreg -l -r -c Sm8750Dp -d 1 2>/dev/null | /usr/bin/grep -E '"BaldurDpState"|"BaldurDpLastActive"|"BaldurDpMode"' | /usr/bin/tr '\n' ';')
         if [ -n "$_dp_cur" ] && [ "$_dp_cur" != "$_dp_prev" ]; then
             case "$_dp_cur" in
@@ -542,6 +519,68 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
     p_sh.write_text(firstboot_sh, encoding="utf-8")
     os.chmod(p_sh, 0o755)
     add(p_sh, "opt/baldur/firstboot.sh", 0o755)
+
+    # 10b. Event-driven root power-action helper triggered by launchd WatchPaths (0 Hz idle wakeups,
+    # replacing the former 0.5 s /tmp polling loop in firstboot.sh) with symlink safety checks.
+    power_helper_sh = """#!/bin/sh
+if [ -f /tmp/baldur-reboot-now ] && [ ! -L /tmp/baldur-reboot-now ]; then
+    /bin/rm -f /tmp/baldur-reboot-now /tmp/baldur-power-req
+    /bin/sync
+    /sbin/reboot
+    exit 0
+fi
+if [ -f /tmp/baldur-power-req ] && [ ! -L /tmp/baldur-power-req ]; then
+    act=$(/bin/cat /tmp/baldur-power-req 2>/dev/null | /usr/bin/tr -d ' \r\n')
+    /bin/rm -f /tmp/baldur-power-req
+    case "$act" in
+        reboot-android|reboot|reboot-now)
+            /bin/sync
+            /sbin/reboot
+            ;;
+        force-slot-a-reboot)
+            if [ ! -L /tmp/baldur-osk-0.log ]; then
+                /opt/baldur/libexec/baldur-osk --reboot-android >>/tmp/baldur-osk-0.log 2>&1 || :
+            else
+                /opt/baldur/libexec/baldur-osk --reboot-android >/dev/null 2>&1 || :
+            fi
+            ;;
+        shutdown)
+            /bin/sync
+            /sbin/shutdown -h now
+            ;;
+    esac
+fi
+"""
+    p_ph = SEED_DIR / "power-helper.sh"
+    p_ph.write_text(power_helper_sh, encoding="utf-8")
+    os.chmod(p_ph, 0o755)
+    add(p_ph, "opt/baldur/power-helper.sh", 0o755)
+
+    power_helper_plist = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.baldur.power-helper</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>/opt/baldur/power-helper.sh</string>
+    </array>
+    <key>WatchPaths</key>
+    <array>
+        <string>/tmp/baldur-reboot-now</string>
+        <string>/tmp/baldur-power-req</string>
+    </array>
+    <key>ThrottleInterval</key><integer>1</integer>
+    <key>StandardOutPath</key><string>/dev/null</string>
+    <key>StandardErrorPath</key><string>/dev/null</string>
+</dict>
+</plist>
+"""
+    p_ph_ld = SEED_DIR / "com.baldur.power-helper.plist"
+    p_ph_ld.write_text(power_helper_plist, encoding="utf-8")
+    os.chmod(p_ph_ld, 0o644)
+    add(p_ph_ld, "System/Library/LaunchDaemons/com.baldur.power-helper.plist", 0o644)
 
     # 11. LaunchDaemon plist (union-mounted into /System/Library/LaunchDaemons/)
     plist_xml = """<?xml version="1.0" encoding="UTF-8"?>
