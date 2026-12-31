@@ -59,7 +59,7 @@ BUILD_PROXY_ARGS=()
 if [[ -n "${http_proxy:-}" || -n "${https_proxy:-}" ]]; then
   PROXY_ENV=(--network host -e "http_proxy=${http_proxy:-}" -e "https_proxy=${https_proxy:-}")
   BUILD_PROXY_ARGS=(--network host --build-arg "http_proxy=${http_proxy:-}" --build-arg "https_proxy=${https_proxy:-}")
-elif ss -tln 2>/dev/null | grep -q ':7890 '; then
+elif [[ "${BALDUR_AUTO_LOCAL_PROXY:-0}" == "1" ]] && ss -tln 2>/dev/null | grep -q ':7890 '; then
   PROXY_ENV=(--network host -e "http_proxy=http://127.0.0.1:7890" -e "https_proxy=http://127.0.0.1:7890")
   BUILD_PROXY_ARGS=(--network host --build-arg "http_proxy=http://127.0.0.1:7890" --build-arg "https_proxy=http://127.0.0.1:7890")
 fi
@@ -177,8 +177,12 @@ print(f"Patched ARM64 header -> {sys.argv[2]} ({len(buf)} B)")
 PYEOF
 sha256sum "$WORK/baldur-uefi-kernel${RAM_SUFFIX}.img"
 
-if [[ -f "$STOCK_BOOT" && -f "$WORKSPACE/tb323fu-linux/tools/boot-repack-kernel.py" ]]; then
-  python3 "$WORKSPACE/tb323fu-linux/tools/boot-repack-kernel.py" \
+REPACK_SCRIPT="$ROOT/tools/repack-baldur-boot.py"
+if [[ ! -f "$REPACK_SCRIPT" && -f "$WORKSPACE/tb323fu-linux/tools/boot-repack-kernel.py" ]]; then
+  REPACK_SCRIPT="$WORKSPACE/tb323fu-linux/tools/boot-repack-kernel.py"
+fi
+if [[ -f "$STOCK_BOOT" && -f "$REPACK_SCRIPT" ]]; then
+  python3 "$REPACK_SCRIPT" \
     "$STOCK_BOOT" \
     "$WORK/baldur-uefi-kernel${RAM_SUFFIX}.img" \
     "$WORK/boot-baldur-uefi-v4${RAM_SUFFIX}.img"

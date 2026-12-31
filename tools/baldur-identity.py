@@ -23,12 +23,10 @@ per tablet across ESP upgrades.
 from __future__ import annotations
 
 import argparse
-import os
 import secrets
 import struct
 import subprocess
 import sys
-import tempfile
 import zlib
 from pathlib import Path
 

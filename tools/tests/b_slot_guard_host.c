@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Exercise the real CLI without root or loop devices. Only GPT fixtures
  * may write, and only to the test directory's regular file. */
 #undef NDEBUG
@@ -17,7 +18,7 @@ enum { PART_FD = 42, GPT_FD = 43 };
 static FILE *gpt;
 static int synced;
 static const char *fixture, *part;
-static const char *const names[] = {
+static const char *const mock_part_names[] = {
     "xbl_b", "xbl_config_b", "uefi_b", "abl_b", "tz_b", "init_boot_b"
 };
 
@@ -46,8 +47,8 @@ static int open_part(const char *path, int flags) {
     assert(flags == O_RDONLY && !strncmp(path, prefix, strlen(prefix)));
     part = path + strlen(prefix);
     size_t i = 0;
-    while (i < sizeof(names) / sizeof(names[0]) && strcmp(names[i], part)) i++;
-    assert(i < sizeof(names) / sizeof(names[0]));
+    while (i < sizeof(mock_part_names) / sizeof(mock_part_names[0]) && strcmp(mock_part_names[i], part)) i++;
+    assert(i < sizeof(mock_part_names) / sizeof(mock_part_names[0]));
     if (!strcmp(fixture, "missing")) { errno = ENOENT; return -1; }
     return PART_FD;
 }

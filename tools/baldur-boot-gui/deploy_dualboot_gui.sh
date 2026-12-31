@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 set -euo pipefail
 
 # Y700 Gen 5 (TB323FU) — Dual-Boot UEFI Graphical Picker + KernelSU Auto-Arm Installer

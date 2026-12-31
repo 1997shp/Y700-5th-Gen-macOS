@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Execute the real device-side installer with a directory in place of the ESP.
 set -euo pipefail
 cd "$(dirname "$0")/.."

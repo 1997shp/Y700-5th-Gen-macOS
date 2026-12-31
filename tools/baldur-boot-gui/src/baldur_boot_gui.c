@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * BaldurBootGui.efi — Freestanding AArch64 UEFI Graphical Dual-Boot Picker
  * Target: Lenovo Legion Tab Y700 5th Gen (TB-323FU / baldur)

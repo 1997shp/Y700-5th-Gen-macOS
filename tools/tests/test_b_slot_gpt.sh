@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Run the real write path against a disposable GPT, including delayed I/O errors.
 set -eu
 cd "$(dirname "$0")"

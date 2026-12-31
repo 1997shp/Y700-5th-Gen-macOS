@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Run both Android entry points against host fixtures, never a block device.
 set -eu
 cd "$(dirname "$0")"

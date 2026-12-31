@@ -1,4 +1,5 @@
 #!/usr/bin/osascript -l JavaScript
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Zero-CLT built-in display refresh rate switcher using macOS CoreGraphics via JXA.
 // Usage: baldur-set-hz [60|90|120|165]  (no args queries current mode)
 ObjC.import('CoreGraphics');
