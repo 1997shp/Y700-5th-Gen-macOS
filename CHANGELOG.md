@@ -1,5 +1,36 @@
 # 更新日志 (Changelog)
 
+## [v0.3.1] - 2026-12-31
+
+> `v0.3.1` 针对 `v0.3.0` 实机反馈与离线诊断集中修复 **NativeMetal / QQ 渲染与稳定性**、**`BaldurPower` `BaldurPonLog` 读取竞态**、**USB-C UCSI 5 秒轮询 `dmesg` 刷屏** 及 **UFS / DPU 离线诊断可见性**，并包含已合入主线的 **24 GB（`24+1024`）UEFI / ESP / ADT 与 CI 支持**。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### NativeMetal / QQ 渲染与稳定性修复
+- **驱动内默认关闭 `NM_A840_D24S8`（`patches/nativemetal/0021-default-disable-a840-d24s8.patch`）**：
+  - 将 `NM_A840_D24S8` 改为默认关闭、仅显式设置 `NM_A840_D24S8=1` 时启用，对齐 Apple Silicon 行为，彻底避免 QQ / Electron / Chromium 沙盒 Helper 进程漏读 `launchctl setenv` 导致回退至不完整 D24S8 路径。
+- **撤回未验证或不兼容的编译器补丁并刷新补丁集**：
+  - 撤回未在 NativeMetal 实测验证的 TurnipMetal `ir3_spill.c` 溢出补丁（`patches/nativemetal/mesa/0026`）；
+  - 撤回与 `iceland >= 0212`（`W7 G28`）不兼容的 `patches/nativemetal/0009-no-binning-variant.patch` 与 `patches/nativemetal/mesa/0023-ir3-option-no-binning-variant.patch`；
+  - 刷新 `0006-windowserver-triple-buffering.patch` 与 `0015-wait-for-the-gpu-before-a-surface-is-read.patch` 确保全套补丁 `patch --fuzz=0` 零模糊应用，并更新 `patches/nativemetal/README.md`；
+  - 重编并签名 `NMAdrenoMetal.bundle`（构建标记 `5f8612638cf6`，更新 `baldur.trustcache`）。
+
+### 实机诊断 Bug 修复
+- **修复 `BaldurPower` `BaldurPonLog` 缺失与 SPMI 观测读竞态（`BaldurPower.cpp`、`BaldurPower.json`、`PonLog.h`）**：
+  - 修正只读 MMIO 映射 `RoWin::open()` 为 4 KiB 页对齐并加内存屏障；
+  - 接入共享 `sm8750_spmi_words` 总线锁与有界重试机制（声明依赖 `org.baldur.driver.Sm8750Gpu`），全程保持只读、零 PMIC 写入；
+  - 支持 1-bank / 2-bank PON 环形日志并补充各阶段失败诊断输出（`unavailable(...)` / `empty(...)`），补充 `pon_log.cpp` 单测覆盖。
+- **修复 `BaldurPower` / `Sm8750UsbHost` 5 秒轮询 UCSI `fresh 0 <-> 1` 瞬时抖动刷屏（`UsbcObservation.h`、`BaldurPower.cpp`、`Sm8750UsbHost.cpp`）**：
+  - 引入稳定观测接口 `sm8750_usbc_observe_settled()` / `sm8750_usbc_observe_other_settled()`，避免常规轮询 `notify_pending` 期间短暂清零快照触发无效唤醒；
+  - 在 `Sm8750UsbHost` 抑制无实质状态变化的瞬时日志抖动（解决每 5 秒 24–48 行刷屏冲毁开机 `dmesg` 的问题），保留真实拔插/链路/角色/超时事件实时上报并补充 `host_session.cpp` 单测。
+
+### UFS & 离线诊断可见性
+- **`NativeUfs` 持久化 IOReg 一致性属性（`xnu-kit/drivers/soc/ufs/NativeUfs.cpp`）**：
+  - 导出 `baldur-ufs-coherent`、`baldur-ufs-coherent-probe` 与 `baldur-ufs-smmu` 属性，并在 S2idle 唤醒恢复 SMMU 上下文后同步刷新，便于实机离线核查硬件一致性 DMA 状态。
+- **`firstboot.sh` 离线诊断转储补全（`tools/build-baldur-project.py`）**：
+  - 在 `dump_diag()` 新增 `NativeUfs` 与 `Sm8750Dpu` IOReg 转储，替换过时的 `BaldurMetalGL.bundle` 路径为 `NMAdrenoMetal.bundle` 并移除已废弃路径检查。
+
+### 硬件 SKU 适配
+- 包含主线新增的 **24 GB RAM（`24+1024`）TB-323FU** UEFI、ESP、ADT、1 TB 分区及 CI 校验支持。
+
 ## [v0.3.0] - 2026-12-31
 
 > `v0.3.0` 为功能与架构全面跃迁版本：新增 **NativeMetal Linux 可复现构建与 4 项 Adreno 840 Mesa IR3 编译器优化**、**沙盒应用硬件视频解码（`baldur-video-plugin-view.patch` + `BaldurVideoService.bundle`）**、**UFS 4.1 Stage-1 硬件一致性 DMA（含 6 轮双向运行时探测与回退）**、**DisplayPort 零拷贝直扫 / 行计数 VBlank 节拍 / 可选 DP 音频**、**TB-323FU 特色外设驱动（可选 `BaldurRing` / `BaldurHaptics`、AW88461 7 段 EQ、只读 PMK8850 `PonLog`）**，并完成全栈驱动安全加固与 **46 项 ASan/UBSan 宿主机单元测试** + `arm64e` PAC/符号静态校验体系落地。日常更新仍仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
