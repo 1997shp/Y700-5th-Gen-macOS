@@ -158,7 +158,12 @@ fi
 ls -la "$MNT/EFI/DARWIN/IDENTITY.BIN"
 rm -f /data/local/tmp/IDENTITY.BIN
 """
-    subprocess.check_call(["adb", "shell", "su", "-c", remote_script])
+    subprocess.run(
+        ["adb", "shell", "-T", "su -c 'sh -s'"],
+        input=remote_script,
+        text=True,
+        check=True,
+    )
 
 
 def main() -> int:
