@@ -1,5 +1,35 @@
 # 更新日志 (Changelog)
 
+## [v0.2.28] - 2026-12-31
+
+> 合入社区 PR #53–#61，并针对实机反馈集中修复 **Issue #27 GPU 挂起恢复 `-6` 毒化导致 `WindowServer` 卡死/崩溃**、**QQ/抖音/Chromium 渲染异常（`NM_A840_D24S8=0`）**、**外接 DP/USB-C 休眠唤醒后 250 Hz 死循环过热** 与 **Codex Computer Use 无弹窗 TCC 授权工具**。无需重刷 `boot_b` UEFI；启动异常时重启即自动回退 Android。
+
+### 重点修复
+- **GPU 无缝挂起恢复，根治 `WindowServer` 永久 `-6` 卡死与 `QuartzCore` 空指针崩溃（Issue #27，`BaldurRecoveryGuard.h` / `BaldurGpuProbe.cpp` / `BaldurAgxAccelerator.cpp`）**：
+  - 恢复窗口期（~60 ms）内不再把共享状态页 `SharedStatLine` / `BaldurFencePage` 置为 `poisoned/lost` 或将 `global_retired` 清零；
+  - `opd2515_gpu_wait()`、`mBoAlloc`/`gpuAgxMapAttr`、`mSubmit`、`opd2515_gpu_space_create`、`mGetTimestamp` 在瞬态恢复期间统一在 `gRecoveryDoneEvent` 上短暂排队等待重置完成（`opd2515_gpu_wait` 会先退出 `WaiterScope` 保证零死锁），恢复成功后直接返回成功，不再向 `NMAdrenoMetal` 吐出 `kIOReturnNotReady` (`-6`) 毒化整个图形上下文或令 `newBuffer` 返回 `nil`；同时区分超时（`-2`）与真正掉线（`-1`），并将单次开机挂起恢复上限提升至 32 次。
+- **修复 QQ / 抖音 / Chromium / Electron 渲染异常与着色器缓存权限（`tools/build-baldur-project.py`）**：
+  - 内置 Aqua `LaunchAgent` (`org.baldur.nativemetal-env.plist`) 自动设置 `NM_A840_D24S8=0`，使 `NMAdrenoMetal` 对齐 Apple Silicon 关闭未完整实现的 `Depth24Stencil8` 路径，统一走 `Depth32Float_Stencil8`；
+  - 开机预建 `/private/var/tmp/NMAdrenoMetal.cache/air-v3`（`1777`），避免 `_windowserver` 与普通用户共享着色器缓存冲突。
+- **修复 `Sm8750UsbHost` 休眠唤醒后 250 Hz 死循环刷屏与 96.5°C 过热（`Sm8750UsbHost.cpp`）**：
+  - S2idle 休眠成功归还控制器后清除 `gLoan.latched` 锁定，并在 `gLoan.begin()` 拒绝时强制 `activeRs.defer(nowMs() + 2000)`，彻底消除插着 DP/USB-C 扩展坞唤醒后每 4 ms 刷屏 `usb-a2b domain fault` 拖垮 CPU 与外接 DP 的问题；同时为 `Sm8750Dp` 的 `BaldurDpDetail` 补全 `s6=0x%x q=%u` 细分诊断位。
+- **增强无弹窗 TCC 授权脚本支持 Codex Computer Use（`tools/baldur-tcc-statustrio/grant_tcc_no_reboot.sh`）**：
+  - 新增 `grant-computer-use` / `grant-screen` / `grant-service` 子命令，可绕过 `acm_fastsim=1` GUI 密码弹窗一次性直写 `kTCCServiceAccessibility`、`kTCCServiceScreenCapture`、`kTCCServiceListenEvent`、`kTCCServicePostEvent` 并刷新 `tccd`（例：`sudo ./grant_tcc_no_reboot.sh grant-computer-use com.openai.codex`）。
+
+### 合入社区 PR（#53–#61）
+- **PR #53** (`@eya46`): 修复 `WifiPhySeq.h` GCC `-Werror=sign-compare` 严格编译。
+- **PR #54** (`@eya46`): 修复 `baldur-osk` 控制中心展开时随 HiDPI/屏幕参数变化自动重新定位并调整高度（已重编 `baldur-osk` 并更新 `baldur.trustcache`）。
+- **PR #55** (`@eya46`): 切 B 槽前校验 B 槽早期固件、写 ESP 前确认回退 A 槽，并保护 KernelSU 菜单升级。
+- **PR #56** (`@fxxx23333`): 修复 `BaldurGpu` 空闲 `MINBW` HFI 乒乓、打通热控/LPM `sm8750-gpu-ceiling`、收紧低负载 CPU/GPU 输入提频并优化 `baldur-power-policy` AC 负载感知策略。
+- **PR #57** (`@fxxx23333`): `Sm8750Wifi` TX 池与输出队列翻倍（2048）、流量感知 `bgscan` 退避及 AWDL/PS 共存。
+- **PR #58** (`@fxxx23333`): `DiagnosticDataReadOnly` 动态修正 `hw.memsize` 与物理 DRAM 一致（12GB / 16GB / 24GB 通用）。
+- **PR #59** (`@fxxx23333`): `BaldurAudio` 可选空闲休眠（`baldur-audio-idle-quiesce=1`）与随屏幕旋转交换左右声道。
+- **PR #60** (`@fxxx23333`): USB 断线低唤醒退避 + 双 USB-C 兄弟口 UCSI / 侧口 GPIO 30 mux 策略。
+- **PR #61** (`@fxxx23333`): 可选 DPU SMMU 瞬态 fault 恢复、Panel 健康监测框架、方向/镜像规划器及 `shared-auth` 补丁。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- 仅需通过 Android Root 更新 `macos_esp`（`boot_b` UEFI 无需重刷）：16 GB 机型刷入 `baldur-macos-esp-16gb.img.gz`，12 GB 机型刷入 `baldur-macos-esp-12gb.img.gz`，严禁混刷。
+
 ## [v0.2.20] - 2026-12-29
 
 > 合入社区 PR #18（发布标准 `PerformanceStatistics` 恢复 GPU 占用率显示）、PR #15（修复 SM8850 Iris4 视频硬解断电复位导致黑屏死锁）与 PR #16（修复多进程并发硬解串帧与数组越界竞态）。已完成 arm64e 内核集合链接校验，无需重刷 `boot_b` UEFI；启动异常时重启即自动回退 Android。
