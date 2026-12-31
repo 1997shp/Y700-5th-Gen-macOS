@@ -1,5 +1,69 @@
 # 更新日志 (Changelog)
 
+## [v0.3.0] - 2026-12-31
+
+> `v0.3.0` 为功能与架构全面跃迁版本：新增 **NativeMetal Linux 可复现构建与 4 项 Adreno 840 Mesa IR3 编译器优化**、**沙盒应用硬件视频解码（`baldur-video-plugin-view.patch` + `BaldurVideoService.bundle`）**、**UFS 4.1 Stage-1 硬件一致性 DMA（含 6 轮双向运行时探测与回退）**、**DisplayPort 零拷贝直扫 / 行计数 VBlank 节拍 / 可选 DP 音频**、**TB-323FU 特色外设驱动（可选 `BaldurRing` / `BaldurHaptics`、AW88461 7 段 EQ、只读 PMK8850 `PonLog`）**，并完成全栈驱动安全加固与 **46 项 ASan/UBSan 宿主机单元测试** + `arm64e` PAC/符号静态校验体系落地。日常更新仍仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### 图形与 NativeMetal 编译器优化
+- **NativeMetal 可复现 Linux 构建与补丁整合（`tools/build-nativemetal-linux.py`、`.github/workflows/build-nativemetal.yml`）**：
+  - 建立可在 Linux 容器中稳定复现的 NativeMetal / Turnip 编译流水线，整合社区 ReadWait、CoreImage、OpenGL、HDR 与 AIR 着色器兼容性补丁。
+- **4 项 Adreno 840 Mesa IR3 编译器优化（`patches/nativemetal/mesa/0024`–`0027`）**：
+  - `0024`: 跨 fetch 追踪纹理坐标使用，减少不必要寄存器拷贝；
+  - `0025`: 优化 IR3 `(sy)` 同步屏障调度（对齐上游 MR #47680）；
+  - `0026`: 延迟已溢出 live-in 值的重载并跟踪已溢出状态，降低寄存器压力；
+  - `0027`: 为独立 shuffle 操作共享单一迭代掩码，缩减着色器指令数。
+
+### 沙盒应用硬件视频解码与 Iris VPU 4.0 稳定化
+- **沙盒应用 VideoToolbox 硬件解码（`baldur-video-plugin-view.patch` + `BaldurVideoService.bundle`）**：
+  - 新增内核只读视图补丁 `xnu-kit/kernel/patches/xnu-12377.121.6/local/baldur-video-plugin-view.patch`（受 `baldur-video-plugin` boot-arg 控制，默认开启 `1`，置 `0` 可安全跳过），在 `project-image` 与传统 addon 路径下将 `/System/Library/Video/Plug-Ins` 暴露给 `VTDecoderXPCService`；
+  - 新增原生 `arm64e` `BaldurVideoService.bundle`（`VTRating=300 < 400`，不阻断非沙盒进程直连内核 `Sm8750VideoVTParavirt`），将 `avc1`、`hvc1`、`vp09`、`av01` 路由至 `paravirtualized:org.baldur.sm8750video.decoder.{avc,hevc,vp9,av1}`，并接入 `utilities.py`、`desktop.py` 与 `tools/build-baldur-project.py`。
+- **视频卡死隔离、VPU 4.0 编码器与并发修复**：
+  - 保留并加固视频解码卡死隔离（`kErrStalled = -26`），对齐 SM8850 `AXI1->AXI0->MVS0C->MVS0` 400 us 复位与逆序释放；
+  - 新增 `VideoLoad.h`（SM8850 负载预算与时钟 OPP），修复 16 位会话 ID 回绕（`serial % 0xffffu + 1u`）、VPU 4.0 `numPipes > 2` BIN 缓冲区计算及 RAW/BITSTREAM 端口顺序；
+  - 加固 `Sm8750VideoVT*` 表面锁检查与 `kIOMapPrefault`，移除无锁全局诊断数组与 `secure()` 冗余休眠。
+
+### UFS 4.1 Stage-1 硬件一致性 DMA
+- **`NativeUfs` 硬件一致性 DMA 与双向运行时探测（`SmmuTakeover.h`、`RootCommands.h`、`RootPower.h`、`NativeUfs.cpp`）**：
+  - 结合 SM8850 `ufshc@1d84000` `dma-coherent`（SID `0x60`）启用 Stage-1 一致性映射（私有非零 ASID 分配、`nG|AF|SH=IS|AP=RW|WB` PTE、`CBAR=0x1f300`）；
+  - 启动时执行 6 轮零闪存写入的双向缓存一致性探测（3 轮验证 UFS 写穿透 CPU 脏缓存 + 3 轮验证 UFS 读命中 CPU 脏 UCD），全部通过且无 SMMU fault 后方免除每次 I/O 的软件缓存清理/失效并将 UTRL 升级为 Normal WB-IS；
+  - 增加 S2idle 唤醒 SMMU 上下文校验与自动恢复；探测失败、CBAR 被拒或传入 `native-ufs-coherent=0` 时自动无损回退至非一致性路径。
+
+### DisplayPort 零拷贝直扫、VBlank 节拍与可选 DP 音频
+- **零拷贝直扫与 S2idle 恢复（`BaldurDpSmmu.h`、`BaldurDpDirect.h`、`BaldurDpScanout.h`、`Sm8750Dp.cpp`）**：
+  - 为流 `0x800` 分配独立 SM8850 apps-SMMU bank（不动共享 bank 2，支持 4×64 MiB LRU 零拷贝窗口与黑色回退页），默认开启 `baldur-dp-direct=1`（`0` 回退 memcpy）；S2idle 唤醒及热插拔重连时自动重新校验/恢复 SMMU bank，故障即安全回退 memcpy。
+- **行计数 VBlank 节拍（`BaldurDpClock.h`）**：
+  - 基于硬件行计数器精确估算下一 VBlank 边界（`baldur-dp-clock=1`），消除外接显示器帧同步抖动。
+- **可选 DisplayPort 音频与共享 I2C 总线锁（`BaldurDpSound.h`、`BaldurAudioDp.{h,cpp}`、`BaldurAudio.cpp`、`BaldurSe5Bus.h`）**：
+  - 新增 CTA-861 EDID 音频能力解析、DP LINK 音频寄存器规划与独立 AudioReach 子图（Device `0x4010` / Stream `0x400B`、GPR 端口 `0x2003`、无 PRM 时钟争抢），默认关闭（`baldur-dp-audio=0`）确保零内存/零线程/零 DSP 开销，开启 `baldur-dp-audio=1` 后通过 `BaldurDpAudioOn/Off` 平台函数协同启停；
+  - 新增 `BaldurSe5Bus.h` 原子互斥锁，协调 `Sm8750Dp`（FSA4480）与 `BaldurRing`（AW22127）共享 QUP1 SE5 GPIO 52/53。
+
+### TB-323FU 特色外设与诊断增强
+- **可选后置环形灯驱动 `BaldurRing`（`xnu-kit/drivers/board/baldur/ring/`）**：
+  - 支持 Awinic AW22127（I2C `0x6a`），默认关闭，需 `baldur-ring=1..3` 显式启用；硬件电流上限严格钳制至 `<= 10 mA`，PMH0110 复位脚（PPID `0x392`）完整遵循 SPMI v8 `kMaxPeripherals=8192` 与 `owner==0` + 写通道 `TYPE/SUBTYPE` 只读回读校验门控。
+- **可选双线性马达驱动 `BaldurHaptics`（`xnu-kit/drivers/board/baldur/haptics/`）**：
+  - 支持双 AW86937（QUP1 SE6 `0x5a`/`0x5b`，复位 GPIO 216/215），默认关闭，需 `baldur-haptics=1..2` 显式启用；限定 `<= 8500 mV` 升压、`<= 0x80` 增益与 `<= 15 ms` 单次 RAM 波形，关机立即复位。
+- **AW88461 7 段双二阶扬声器 EQ 与只读上电日志**：
+  - 新增跨编译器 7 段双二阶滤波链（`SpeakerEffect.h`、`BaldurAudioFilter.h`）与零 GPL 依赖拟合脚本 `tools/fit-speaker-tuning.py`；
+  - 新增只读 PMK8850 SDAM `0x7400`/`0x7500` 上电/复位环形日志解码器（`PonLog.h`、`BaldurPower.cpp`），仅映射 observer 通道、零 PMIC 写入，并发布 `BaldurPonLog` 诊断属性。
+
+### 驱动与安全加固
+- **蓝牙与 Wi-Fi 安全修复**：
+  - `BaldurBtHciShim.h` 修复 MultiCore `04 39` `filter_dup` 参数位置、扫描出错时保持 `leScanActive` 状态、强制 `0x2001` 连接事件位并屏蔽 LE Connection Subrating（bit 37）；
+  - `sm8750-wifi-supplicant.c` 完成 WPA2/WPA3 KRACK 防护加固（已安装密钥跟踪、暂存 `pending_*` 握手状态、MIC 校验通过后才推进重放计数、组密钥先装后回、坏 MIC 静默丢弃与 IDLE 清零）。
+- **GPU / 显示 / 电源 / 策略 / 认证修复**：
+  - `BaldurGpuProbe.cpp` 对遥测与状态查询的 GX MMIO 读取增加 `IOLockTryLock(gSubmitLock)` 防 IFPC 并发访问；
+  - `DpuSlices.cpp` 恢复 5000 ms 默认冷投票超时并发布 `sm8750-dpu-power-down`；
+  - `BaldurPower.cpp` / `PowerSource.{h,cpp}` 修复 `!ready` 时释放 `keepAwake(false)` 及休眠/过期时重置低电储备状态；
+  - `Sm8750Policy.cpp` 在 `requestUserActive` 前先调用 `IOPMrootDomain::reportUserInput()`；
+  - `BaldurBacklight` 修正 `EDRPotentialHeadroom = 1 << 16`；
+  - `KeyStoreStandIn.cpp` 支持无密码解锁与 salt 缓存。
+
+### 工程规范化与 CI / ABI 验证加固
+- 新增 `Makefile` 与统一验证入口 `tools/check-repo.sh`（板级契约、UEFI 内存映射、Python AST 未使用导入检查、shell 语法/shellcheck、Markdown 相对链接、历史代号守卫、宿主 C 严格编译与全套单元测试）；
+- 新增 `tools/check-pac.py`（检查 `arm64e` Mach-O 中未带类型多样性的 PAC 函数指针）与 `tools/check-undef.py`（检查未定义与重复强符号）；
+- 修复 `baldur-status` 休眠跳过与 `eval` 风险并新增 `tools/tests/test_baldur_status.sh`，补齐 `.editorconfig`、`.gitattributes` 与 SPDX 头；
+- `tools/run-baldur-host-tests.sh` 扩展至 **46 项** ASan + UBSan + `-Werror` 宿主机单元测试并全部纳入 CI。
+
 ## [v0.2.30] - 2026-12-31
 
 > 合入社区 PR #62–#73、#75、#76，新增 **12 GB / 16 GB 完整 ESP 默认内置中英双语启动菜单（`BaldurBootGui.efi`）**、**QQ 软件 ANGLE（SwiftShader）兼容启动器**、**预览（Preview.app）CoreImage Metal 垫片**、**触屏点按菜单修复**、**AppleSMC 只读温度桥接**与**全栈驱动安全/性能加固**，并修复 **KernelSU 旧版 HIDL `bootctl` 导致 Android 16 纯 AIDL 机型切槽拒写**的问题。**无需重刷 `boot_b` UEFI，仅需更新 `macos_esp`**；启动异常重启即自动回退 Android。
