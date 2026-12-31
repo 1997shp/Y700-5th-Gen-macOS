@@ -11,9 +11,9 @@ Tested on the Mac with tests/read_wait_test.mm: the whole plug-in on native-meta
 
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -3142,6 +3142,7 @@
-     }
-     return false;
+@@ -4168,6 +4168,7 @@
+     }();
+     return on;
  }
 +#include "ReadWait.h"
  __attribute__((constructor)) static void nm_v2_fps2_bridges(void) {
@@ -116,7 +116,7 @@ Tested on the Mac with tests/read_wait_test.mm: the whole plug-in on native-meta
 +    nm_read_wait_say(true, late);
  }
  - (void)waitUntilCompleted {
-     if ([self status] < MTLCommandBufferStatusCommitted) {
+     NM_CPUPROF_SCOPE(kNmProfWaitComp);
 --- a/objc/NativeAdrenoMetalV2/ReadWait.h
 +++ b/objc/NativeAdrenoMetalV2/ReadWait.h
 @@ -0,0 +1,59 @@

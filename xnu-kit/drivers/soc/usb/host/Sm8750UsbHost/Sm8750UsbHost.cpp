@@ -3045,6 +3045,15 @@ void portManager(IOService *self)
     if (rs.enabled) registerMuxSysctls();
   }
   Sm8750UsbcObservation previous = {}, previous2 = {};
+  struct LoggedUcsi {
+    bool seen = false;
+    bool fresh = false;
+    uint8_t owned = 0, ready = 0, connector = 0;
+    uint32_t generation = 0;
+    bool connected = false, provider = false;
+    uint8_t partnerType = 0;
+  };
+  LoggedUcsi logged1 = {}, logged2 = {};
   MuxPortLatch latch1, latch2;
   MuxDecision muxDec = {};
   SideDeviceGate sideDevGate;
@@ -3080,25 +3089,43 @@ void portManager(IOService *self)
       Sm8750UsbcObservation observed = {}, observed2 = {};
       sm8750_usbc_observation(&observed);
       if (muxActive) sm8750_usbc_observation_other(&observed2);
-      auto handleObs = [&](const Sm8750UsbcObservation &obs, PortWitnesses &pw, Sm8750UsbcObservation &prevObs, bool &rdy, const char *label) {
+      auto handleObs = [&](const Sm8750UsbcObservation &obs, PortWitnesses &pw, Sm8750UsbcObservation &prevObs, bool &rdy,
+                           LoggedUcsi &logState, const char *label) {
         const bool fresh = muxActive ? observePortAny(pw, obs, now) : observePort(pw, obs, now);
         if (fresh != rdy || obs.generation != prevObs.generation || obs.seq != prevObs.seq) {
           if (obs.generation != prevObs.generation) pw.panSeen = false;
           rdy = fresh;
           viewDirty = true;
-          note("usb-a2c UCSI %s shared fresh %u owned %u ready %u gen %u seq %u connector %u connected %u provider %u partner %u [Sm8750UsbUcsiSharedA2c]",
-               label, fresh, obs.owned, obs.ready, obs.generation, obs.seq, obs.connector,
-               pw.ucsi.connected, pw.ucsi.provider, pw.ucsi.partnerType);
+          const bool linkChanged = !logState.seen || obs.owned != logState.owned || obs.ready != logState.ready ||
+                                   obs.generation != logState.generation || obs.connector != logState.connector;
+          const bool transientStaleBlink = !fresh && logState.seen && logState.fresh && !linkChanged && obs.seq == prevObs.seq;
+          const bool roleChanged = fresh && (!logState.fresh || pw.ucsi.connected != logState.connected ||
+                                             pw.ucsi.provider != logState.provider || pw.ucsi.partnerType != logState.partnerType);
+          const bool meaningfulStale = !fresh && !transientStaleBlink && (linkChanged || logState.fresh);
+          if (linkChanged || roleChanged || meaningfulStale) {
+            note("usb-a2c UCSI %s shared fresh %u owned %u ready %u gen %u seq %u connector %u connected %u provider %u partner %u [Sm8750UsbUcsiSharedA2c]",
+                 label, fresh, obs.owned, obs.ready, obs.generation, obs.seq, obs.connector,
+                 pw.ucsi.connected, pw.ucsi.provider, pw.ucsi.partnerType);
+            logState.seen = true;
+            logState.fresh = fresh;
+            logState.owned = obs.owned;
+            logState.ready = obs.ready;
+            logState.connector = obs.connector;
+            logState.generation = obs.generation;
+            logState.connected = pw.ucsi.connected;
+            logState.provider = pw.ucsi.provider;
+            logState.partnerType = pw.ucsi.partnerType;
+          }
         }
         prevObs = obs;
       };
       if (!muxActive) {
-        handleObs(observed, w, previous, ready, "port1");
+        handleObs(observed, w, previous, ready, logged1, "port1");
       } else {
         const Sm8750UsbcObservation &o1 = (observed2.connector == 1) ? observed2 : observed;
         const Sm8750UsbcObservation &o2 = (observed.connector == 2) ? observed : observed2;
-        handleObs(o1, w, previous, ready, "port1");
-        handleObs(o2, w2, previous2, ready2, "port2");
+        handleObs(o1, w, previous, ready, logged1, "port1");
+        handleObs(o2, w2, previous2, ready2, logged2, "port2");
       }
     }
     if (viewDirty) {

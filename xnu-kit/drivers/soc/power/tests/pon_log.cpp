@@ -20,14 +20,22 @@ struct Chip {
   uint8_t ring[kBytes] = {};
   unsigned cursor;
 
-  explicit Chip(unsigned at) : cursor(at) {}
+  explicit Chip(unsigned at, unsigned banks = kBanks) : cursor(at), numBanks(banks)
+  {
+    // Poison unused second bank when testing 1-bank rings to ensure decoder never reads past bank 0.
+    if (numBanks < kBanks)
+      std::memset(ring + ringBytes(numBanks), 0xaa, kBytes - ringBytes(numBanks));
+  }
+
+  unsigned numBanks;
 
   void put(uint8_t state, uint8_t event, unsigned data)
   {
+    const unsigned size = ringBytes(numBanks);
     const uint8_t raw[4] = {state, event, uint8_t(data >> 8), uint8_t(data)};
     for (uint8_t b : raw) {
       ring[cursor] = b;
-      cursor = (cursor + 1u) % kBytes;
+      cursor = (cursor + 1u) % size;
     }
   }
 
@@ -63,14 +71,14 @@ struct Chip {
     rise(0x0640);
   }
 
-  Summary now() const { return summary(ring, cursor); }
+  Summary now() const { return summary(ring, cursor, numBanks); }
 
   std::string text() const
   {
     std::string all;
-    for (unsigned back = kEntries; back-- > 0;) {
+    for (unsigned back = ringEntries(numBanks); back-- > 0;) {
       char one[40];
-      word(entry(ring, cursor, back), one, sizeof(one), std::snprintf);
+      word(entry(ring, cursor, back, numBanks), one, sizeof(one), std::snprintf);
       if (*one) {
         all += one;
         all += ' ';
@@ -83,10 +91,34 @@ struct Chip {
 int main()
 {
   static_assert(kEntries == 58u, "PMK8850 SDAM ring holds 58 entries");
+  static_assert(bankCount(0) == 1u && bankCount(1) == 2u && bankCount(2) == 0u, "1..kBanks valid");
+  static_assert(ringBytes(1) == 117u && ringBytes(2) == 234u && ringBytes(0) == 0u && ringBytes(3) == 0u);
+  static_assert(ringEntries(1) == 29u && ringEntries(2) == 58u);
+
+  // 2-bank header validation
   CHECK(next(1, 0x4b, 0) == 0 && next(1, 0xbf, 0) == 116 &&
         next(1, 0x4b, 1) == 117 && next(1, 0xbf, 1) == 233);
-  CHECK(next(0, 0x4b, 0) < 0 && next(1, 0x4a, 0) < 0 &&
+  // 1-bank header validation (header[0] == 0 -> 1 active bank, bank 0 valid, bank 1 invalid)
+  CHECK(next(0, 0x4b, 0) == 0 && next(0, 0xbf, 0) == 116 && next(0, 0x4b, 1) < 0);
+  // Out-of-range banks (>= kBanks), reg, or bank index rejected
+  CHECK(next(2, 0x4b, 0) < 0 && next(kBanks, 0x4b, 0) < 0 && next(1, 0x4a, 0) < 0 &&
         next(1, 0xc0, 0) < 0 && next(1, 0x4b, 2) < 0 && next(0xff, 0xff, 0xff) < 0);
+
+  // 1-bank ring wrap-around & decode test (with bank 1 poisoned)
+  for (unsigned at = 0; at < kBankBytes; ++at) {
+    Chip c(at, 1u);
+    CHECK(!c.now().used && !c.now().resetType && !c.now().trigger && c.text().empty());
+    c.hard();
+    CHECK(c.now().used == 8u && c.now().starts == 1u && c.now().resetType == kHard &&
+          c.now().trigger == 0x0085u && !c.now().supplyLost);
+    CHECK(c.text() == "reset:ps-hold type:hard start:hard-reset up ");
+    c.lost();
+    CHECK(c.now().resetType == kHard && c.now().trigger == kSmpl &&
+          c.now().supplyLost == 1u && c.now().starts == 2u);
+    unsigned lost = 1;
+    for (; c.now().resetType && lost < 100u; ++lost) c.lost();
+    CHECK(lost == 3u && c.now().supplyLost >= 2u && c.now().used == ringEntries(1u));
+  }
 
   for (unsigned at = 0; at < kBytes; ++at) {
     Chip c(at);

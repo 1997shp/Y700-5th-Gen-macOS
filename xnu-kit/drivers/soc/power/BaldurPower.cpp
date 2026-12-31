@@ -16,6 +16,7 @@
 #include "BaldurPowerHid.h"
 #include "PackTemperature.h"
 #include "PonLog.h"
+#include <Sm8750Spmi.h>
 #include <IOKit/IODeviceMemory.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
@@ -916,9 +917,9 @@ static void worker(void *, wait_result_t) {
         IOLockLock(runtime.lock);
         bool notifyUsbc = false;
         if (((!baldurMode && portEvents) || (baldurMode && baldurUcsi)) && runtime.epoch == session.epoch) {
-            observation = sm8750_usbc_observe(&session.contract, true, ready, now);
+            observation = sm8750_usbc_observe_settled(&session.contract, true, ready, now);
             observation.generation = observationGeneration;
-            observationOther = sm8750_usbc_observe_other(&session.contract, true, ready, now);
+            observationOther = sm8750_usbc_observe_other_settled(&session.contract, true, ready, now);
             observationOther.generation = observationGeneration;
             observationPD = session.pd;
             baldurpower::UsbcWakeKey key = {
@@ -1005,7 +1006,8 @@ static void worker(void *, wait_result_t) {
     }
 }
 // Read-only PMK8850 SDAM (0x7400/0x7500) PON log boot decoder.
-// Uses SPMI v8 observer channels ONLY (kObsv + 0x20 * apid); chnls is never mapped and zero PMIC writes occur.
+// Uses SPMI v8 observer channels ONLY (kObsv + 0x20 * apid) serialized via the shared SPMI bus lock;
+// chnls is never mapped and zero PMIC writes occur.
 static void logPonRing(IOService *service) {
     using namespace baldur_pon;
     constexpr uint64_t kCore = 0x0c400000ull, kMap = 0x0c403000ull, kObsv = 0x0c4c0000ull;
@@ -1013,80 +1015,173 @@ static void logPonRing(IOService *service) {
     struct RoWin {
         IOMemoryMap *map = nullptr;
         volatile uint32_t *va = nullptr;
+        RoWin() = default;
+        ~RoWin() { close(); }
+        RoWin(const RoWin &) = delete;
+        RoWin &operator=(const RoWin &) = delete;
         bool open(uint64_t pa, uint64_t len) {
-            IODeviceMemory *m = IODeviceMemory::withRange(pa, len);
+            if (!pa || !len) return false;
+            const uint64_t base = pa & ~0xfffULL;
+            const uint64_t off = pa - base;
+            const uint64_t span = (off + len + 0xfffULL) & ~0xfffULL;
+            IODeviceMemory *m = IODeviceMemory::withRange(base, span);
             map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
             OSSafeReleaseNULL(m);
-            va = map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
+            va = map ? reinterpret_cast<volatile uint32_t *>(uintptr_t(map->getVirtualAddress()) + uintptr_t(off)) : nullptr;
             return va != nullptr;
         }
         void close() { OSSafeReleaseNULL(map); va = nullptr; }
-        uint32_t rd(uint32_t off) const { return va[off / 4u]; }
-        void wr(uint32_t off, uint32_t v) const { va[off / 4u] = v; __builtin_arm_dsb(0xf); }
-    };
-    auto readObsvByte = [](const RoWin &ch, uint8_t reg, uint8_t *val) -> bool {
-        ch.wr(0x00u, (1u << 27) | (uint32_t(reg) << 4));  // ExtReadL, 1 byte on read-only observer channel
-        for (unsigned i = 0; i < 1000u; ++i) {
-            const uint32_t st = ch.rd(0x08u);
-            if (!(st & 1u)) { IODelay(1); continue; }
-            if (st & 0x7eu) return false;
-            *val = uint8_t(ch.rd(0x18u) & 0xffu);
-            return true;
+        uint32_t rd(uint32_t off) const {
+#if defined(__aarch64__)
+            uint32_t v = 0;
+            volatile uint8_t *p = reinterpret_cast<volatile uint8_t *>(const_cast<uint32_t *>(va)) + off;
+            __asm__ volatile("ldr %w0, [%1]\n\tdsb ld" : "=r"(v) : "r"(p) : "memory");
+            return v;
+#else
+            return va[off / 4u];
+#endif
         }
-        return false;
+        void wr(uint32_t off, uint32_t v) const {
+#if defined(__aarch64__)
+            volatile uint8_t *p = reinterpret_cast<volatile uint8_t *>(const_cast<uint32_t *>(va)) + off;
+            __asm__ volatile("dsb st\n\tstr %w0, [%1]\n\tdsb sy" : : "r"(v), "r"(p) : "memory");
+#else
+            va[off / 4u] = v;
+            __builtin_arm_dsb(0xf);
+#endif
+        }
+    };
+    auto fail = [&](const char *diag) {
+        IOLog("BaldurPower: PMK8850 PON log %s\n", diag);
+        if (service) service->setProperty("BaldurPonLog", diag);
+    };
+    auto readObsvByte = [](const RoWin &ch, uint8_t reg, uint8_t *val, uint32_t *statusOut) -> bool {
+        auto rd = [&](uint32_t off) { return ch.rd(off); };
+        auto wr = [&](uint32_t off, uint32_t v) { ch.wr(off, v); };
+        auto dl = [&](unsigned us) { IODelay(us); };
+        uint32_t st = 0;
+        const sm8750spmi::Result r = sm8750spmi::read(rd, wr, dl, reg, val, 1u, &st);
+        if (statusOut) *statusOut = st;
+        return r == sm8750spmi::Result::ok && !(st & 0x7eu);
     };
 
-    RoWin core, map, bank[kBanks];
+    char diag[160] = "";
     int apid[kBanks] = {-1, -1};
-    if (core.open(kCore, 0x1000u) && map.open(kMap, kMaxPeripherals * sizeof(uint32_t)) && (core.rd(0) >> 28) == 8u) {
-        const uint32_t bus0 = core.rd(4) & kCountMask;
-        const uint32_t bus1 = core.rd(8) & kCountMask;
-        if (bus0 > 0u && bus0 + bus1 <= kMaxPeripherals) {
-            for (uint32_t n = 0; n < bus0; ++n) {
-                const uint32_t ppid = map.rd(4u * n) & kPpidMask;
-                if (ppid >= kFirstPpid && ppid < kFirstPpid + kBanks && apid[ppid - kFirstPpid] < 0)
-                    apid[ppid - kFirstPpid] = int(n);
-            }
+    uint32_t ver = 0, bus0 = 0, bus1 = 0;
+    {
+        RoWin core, map;
+        if (!core.open(kCore, 0x1000u) || !map.open(kMap, kMaxPeripherals * sizeof(uint32_t))) {
+            fail("unavailable(map-core)");
+            return;
+        }
+        ver = core.rd(0);
+        bus0 = core.rd(4) & kCountMask;
+        bus1 = core.rd(8) & kCountMask;
+        if ((ver >> 28) != 8u || bus0 == 0u || bus0 + bus1 > kMaxPeripherals) {
+            snprintf(diag, sizeof(diag), "unavailable(arbiter, ver=0x%08x, bus0=%u, bus1=%u)", ver, bus0, bus1);
+            fail(diag);
+            return;
+        }
+        for (uint32_t n = 0; n < bus0; ++n) {
+            const uint32_t entry = map.rd(4u * n);
+            if (!entry || entry == 0xffffffffu) continue;
+            const uint32_t ppid = entry & kPpidMask;
+            if (ppid >= kFirstPpid && ppid < kFirstPpid + kBanks && apid[ppid - kFirstPpid] < 0)
+                apid[ppid - kFirstPpid] = int(n);
         }
     }
-    core.close();
-    map.close();
 
-    bool ok = true;
-    for (unsigned i = 0; i < kBanks; ++i)
-        if (apid[i] < 0 || !bank[i].open(kObsv + 0x20ull * uint32_t(apid[i]), 0x20u)) ok = false;
-
-    uint8_t ring[kBytes] = {};
-    int cursor = -1;
-    if (ok) {
-        uint8_t banks = 0, reg = 0, in = 0, regAfter = 0, inAfter = 0;
-        ok = readObsvByte(bank[0], kBanksReg, &banks) &&
-             readObsvByte(bank[0], kNextReg, &reg) &&
-             readObsvByte(bank[0], kBankReg, &in);
-        for (unsigned n = 0; ok && n < kBytes; ++n)
-            ok = readObsvByte(bank[n / kBankBytes], uint8_t(kFirst + n % kBankBytes), &ring[n]);
-        if (ok) {
-            ok = readObsvByte(bank[0], kNextReg, &regAfter) &&
-                 readObsvByte(bank[0], kBankReg, &inAfter) &&
-                 reg == regAfter && in == inAfter;
-            if (ok) cursor = baldur_pon::next(banks, reg, in);
-        }
-    }
-    for (RoWin &b : bank) b.close();
-    if (!ok || cursor < 0) {
-        IOLog("BaldurPower: PMK8850 PON log unavailable\n");
+    if (apid[0] < 0) {
+        snprintf(diag, sizeof(diag), "unavailable(apid, bus0=%u, apid0=%d, apid1=%d)", bus0, apid[0], apid[1]);
+        fail(diag);
         return;
     }
-    const Summary s = summary(ring, unsigned(cursor));
+
+    RoWin bank[kBanks];
+    if (!bank[0].open(kObsv + 0x20ull * uint32_t(apid[0]), 0x20u)) {
+        snprintf(diag, sizeof(diag), "unavailable(map-obsv, bank=0, apid=%d)", apid[0]);
+        fail(diag);
+        return;
+    }
+
+    uint8_t banks = 0, reg = 0, in = 0, regAfter = 0, inAfter = 0;
+    uint32_t st = 0;
+    if (!readObsvByte(bank[0], kBanksReg, &banks, &st)) {
+        snprintf(diag, sizeof(diag), "unavailable(hdr-read, apid=%d, reg=0x%02x, st=0x%08x)", apid[0], kBanksReg, st);
+        fail(diag);
+        return;
+    }
+    if (!readObsvByte(bank[0], kNextReg, &reg, &st)) {
+        snprintf(diag, sizeof(diag), "unavailable(hdr-read, apid=%d, reg=0x%02x, st=0x%08x)", apid[0], kNextReg, st);
+        fail(diag);
+        return;
+    }
+    if (!readObsvByte(bank[0], kBankReg, &in, &st)) {
+        snprintf(diag, sizeof(diag), "unavailable(hdr-read, apid=%d, reg=0x%02x, st=0x%08x)", apid[0], kBankReg, st);
+        fail(diag);
+        return;
+    }
+
+    const unsigned numBanks = baldur_pon::bankCount(banks);
+    const int cursor = baldur_pon::next(banks, reg, in);
+    if (!numBanks || cursor < 0) {
+        snprintf(diag, sizeof(diag), "unavailable(hdr-invalid, hdr=%02x/%02x/%02x, apid0=%d, apid1=%d)",
+                 banks, reg, in, apid[0], apid[1]);
+        fail(diag);
+        return;
+    }
+
+    for (unsigned i = 1u; i < numBanks; ++i) {
+        if (apid[i] < 0) {
+            snprintf(diag, sizeof(diag), "unavailable(apid, bank=%u, numBanks=%u, apid0=%d, apid1=%d)",
+                     i, numBanks, apid[0], apid[1]);
+            fail(diag);
+            return;
+        }
+        if (!bank[i].open(kObsv + 0x20ull * uint32_t(apid[i]), 0x20u)) {
+            snprintf(diag, sizeof(diag), "unavailable(map-obsv, bank=%u, apid=%d)", i, apid[i]);
+            fail(diag);
+            return;
+        }
+    }
+
+    uint8_t ring[kBytes] = {};
+    const unsigned totalBytes = baldur_pon::ringBytes(numBanks);
+    for (unsigned n = 0; n < totalBytes; ++n) {
+        const unsigned bIdx = n / kBankBytes;
+        const uint8_t rOff = uint8_t(kFirst + n % kBankBytes);
+        if (!readObsvByte(bank[bIdx], rOff, &ring[n], &st)) {
+            snprintf(diag, sizeof(diag), "unavailable(bank-read, bank=%u, apid=%d, reg=0x%02x, st=0x%08x)",
+                     bIdx, apid[bIdx], rOff, st);
+            fail(diag);
+            return;
+        }
+    }
+
+    if (!readObsvByte(bank[0], kNextReg, &regAfter, &st) ||
+        !readObsvByte(bank[0], kBankReg, &inAfter, &st)) {
+        snprintf(diag, sizeof(diag), "unavailable(hdr-reread, apid=%d, st=0x%08x)", apid[0], st);
+        fail(diag);
+        return;
+    }
+    if (reg != regAfter || in != inAfter) {
+        snprintf(diag, sizeof(diag), "unavailable(hdr-moved, before=%02x/%02x, after=%02x/%02x)",
+                 reg, in, regAfter, inAfter);
+        fail(diag);
+        return;
+    }
+
+    const unsigned entries = baldur_pon::ringEntries(numBanks);
+    const Summary s = summary(ring, unsigned(cursor), numBanks);
     const char *by = trigger(s.trigger, false);
-    IOLog("BaldurPower: PON start=%s(%#x) reset=%s supplyLost=%u starts=%u used=%u/%u\n",
+    IOLog("BaldurPower: PON start=%s(%#x) reset=%s supplyLost=%u starts=%u used=%u/%u banks=%u\n",
           by ? by : "?", s.trigger, s.resetType ? type(s.resetType) : "none",
-          s.supplyLost, s.starts, s.used, kEntries);
+          s.supplyLost, s.starts, s.used, entries, numBanks);
     char line[220] = "";
     size_t used = 0;
-    for (unsigned back = kEntries; back-- > 0;) {
+    for (unsigned back = entries; back-- > 0;) {
         char one[40];
-        word(entry(ring, unsigned(cursor), back), one, sizeof(one), snprintf);
+        word(entry(ring, unsigned(cursor), back, numBanks), one, sizeof(one), snprintf);
         const size_t len = strlen(one);
         if (len && used + len + 2u < sizeof(line))
             used += size_t(snprintf(line + used, sizeof(line) - used, "%s%s", used ? " " : "", one));
@@ -1094,6 +1189,10 @@ static void logPonRing(IOService *service) {
     if (used) {
         IOLog("BaldurPower: PON ring (oldest first): %s\n", line);
         if (service) service->setProperty("BaldurPonLog", line);
+    } else {
+        snprintf(diag, sizeof(diag), "empty(banks=%u, cursor=%d, used=%u/%u)", numBanks, cursor, s.used, entries);
+        IOLog("BaldurPower: PON ring %s\n", diag);
+        if (service) service->setProperty("BaldurPonLog", diag);
     }
 }
 

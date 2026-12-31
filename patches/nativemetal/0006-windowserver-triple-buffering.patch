@@ -6,8 +6,8 @@
  #include <dlfcn.h>
 +#include <notify.h>
  #include <errno.h>
+ #include <execinfo.h>
  #include <mach-o/dyld.h>
- #include <mach-o/getsect.h>
 @@ -3094,6 +3095,39 @@
      if (getenv("NM_A840_AUTOTUNE_LEARN") == nullptr && nm_v2_boot_word_present("nm-autotune-learn=1"))
          setenv("NM_A840_AUTOTUNE_LEARN", "1", 0);

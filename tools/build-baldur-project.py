@@ -388,7 +388,7 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             /bin/date
             /usr/sbin/sysctl hw.memsize hw.memsize_usable kern.baldur_bootargs 2>&1
             echo "--- Firmware & libexec ---"
-            /bin/ls -la /Library/Firmware/WCN7860 /Library/Firmware/Sm8750Video /Library/Firmware/BaldurAudio /System/Library/Extensions/BaldurMetalGL.bundle/Contents/MacOS /opt/baldur/libexec 2>&1
+            /bin/ls -la /Library/Firmware/WCN7860 /Library/Firmware/Sm8750Video /Library/Firmware/BaldurAudio /System/Library/Extensions/NMAdrenoMetal.bundle/Contents/MacOS /opt/baldur/libexec 2>&1
             echo "--- Launchd jobs ---"
             /bin/launchctl list 2>&1 | /usr/bin/grep -E "baldur|baldur" || true
             echo "--- LoginWindow & ScreenLock ---"
@@ -423,13 +423,16 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             echo "--- GPU (AGXAccelerator) & Display Refresh ---"
             /usr/sbin/ioreg -l -r -c AGXAccelerator -d 1 2>&1 | /usr/bin/grep -E "model|MetalPlugin|IOGLBundleName|IOGLESBundleName|BaldurGpu" | /usr/bin/head -n 55
             /usr/sbin/ioreg -l -r -c NativeGopDisplay -d 1 2>&1 | /usr/bin/grep -E "NativeGopRefreshHz|NativeGopSupportedHz|NativeGopExtConnected|NativeGopExtMode|NativeGopBeam|IOMFBUUID|DisplayPortCount|frames-(selected|shown|copied|flipped|unfinished)" | /usr/bin/head -n 45
+            echo "--- IOReg Sm8750Dpu ---"
+            /usr/sbin/ioreg -rn Sm8750Dpu -l 2>&1 | /usr/bin/head -n 40
             echo "--- DisplayPort (Sm8750Dp) & Video (Sm8750Video / VideoToolbox) ---"
             /usr/sbin/ioreg -l -r -c Sm8750Dp -d 1 2>&1 | /usr/bin/grep -E "BaldurDp|HPD|AltMode|LaneCount|Orientation|PinAssignment|PortEvents|SBUPlanValid" | /usr/bin/head -n 80
             /usr/sbin/sysctl kern.sm8750_video_vt 2>&1 || true
-            /bin/ls -la /System/Library/Video/Plug-Ins/BaldurVideoService.bundle /private/var/ngpu/video 2>&1 || true
+            /bin/ls -la /System/Library/Video/Plug-Ins/BaldurVideoService.bundle 2>&1 || true
             /usr/sbin/ioreg -l -r -c Sm8750Video -d 1 2>&1 | /usr/bin/head -n 60
             /usr/sbin/ioreg -l -r -c AppleVideoToolboxParavirtualizationDriver -d 1 2>&1 | /usr/bin/head -n 45
-            echo "--- NativeUfs Slot-A Probe (read-only) ---"
+            echo "--- IOReg NativeUfs & Slot-A Probe (read-only) ---"
+            /usr/sbin/ioreg -rn NativeUfs -l 2>&1 | /usr/bin/head -n 60
             /opt/baldur/libexec/baldur-osk --probe-slot-a 2>&1 || true
             echo "--- BaldurAudio / CoreAudio ---"
             /usr/sbin/ioreg -l -r -c BaldurAudio -d 1 2>&1 | /usr/bin/head -n 55

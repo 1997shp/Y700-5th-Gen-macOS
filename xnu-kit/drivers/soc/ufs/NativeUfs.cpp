@@ -1818,6 +1818,26 @@ static void rootDecide (int outcome)
   IOService::publishResource ("NativeUfsRoot", outcome > 0 ? kOSBooleanTrue : kOSBooleanFalse);
 }
 static NativeUfs *gPowerOwner = nullptr;
+static NativeUfs *gUfsService = nullptr;
+
+// Publish persistent IOReg visibility for UFS Stage-1 coherent DMA state so diagnostics survive dmesg wrap.
+// Must be called outside spinlocks / interrupts (allocates OSNumber/OSString via setProperty).
+static void publishUfsCoherenceProps (IOService *svc)
+{
+  if (!svc) return;
+  const unsigned coherent = native_ufs_coherent ? 1U : 0U;
+  const int32_t probe = native_ufs_coherent_probe;
+  const unsigned bank = gSmmuState.valid ? gSmmuState.bank : 0U;
+  const unsigned asid = gSmmuState.valid ? gSmmuState.asid : 0U;
+  const unsigned cbar = gSmmuState.valid ? static_cast<unsigned> (gSmmuState.cbar) : 0U;
+  char smmuBuf[96];
+  snprintf (smmuBuf, sizeof (smmuBuf), "coherent=%u probe=%d bank=%u asid=%u cbar=0x%08x",
+            coherent, static_cast<int> (probe), bank, asid, cbar);
+  svc->setProperty ("baldur-ufs-coherent", coherent ? kOSBooleanTrue : kOSBooleanFalse);
+  svc->setProperty ("baldur-ufs-coherent-probe",
+                    static_cast<unsigned long long> (static_cast<int64_t> (probe)), 64);
+  svc->setProperty ("baldur-ufs-smmu", smmuBuf);
+}
 // UEFI's UFS clocks and power domains, read only, for the log: NativeUfs holds none of them and never writes GCC (GccUfs.h).
 static OSSharedPtr<IOMemoryMap> gPowerGccMap, gPowerPhyGdscMap, gPowerTcsrMap;
 static uintptr_t gPowerGcc = 0, gPowerPhyGdsc = 0, gPowerTcsr = 0;
@@ -1863,39 +1883,49 @@ static bool hostPowerClocksUp (void)
 static bool hostPowerVerifySmmu (const char **why)
 {
   if (!gSmmuState.valid || !gHost.smmu) return true;
-  Sm8750AppsSmmuGuard smmuGuard (0x55465331u);
-  if (!smmuGuard.held) {
-    if (why) *why = "apps SMMU lock timeout";
-    return false;
-  }
-  const uintptr_t smmu = gHost.smmu;
-  auto readGr = [smmu] (unsigned offset) { return read32 (smmu, offset); };
-  if (verifyUfsSmmuState (gSmmuState, readGr)) return true;
-  if (gSmmuTableVirt) cacheClean (gSmmuTableVirt, 8192);
-  auto writeGr = [smmu] (unsigned offset, uint32_t value) {
-    write32 (smmu, offset, value);
-    __asm__ volatile ("dsb sy" ::: "memory");
-  };
-  auto syncWait = [smmu] (unsigned statusOffset) -> bool {
-    uint64_t deadline = 0;
-    clock_interval_to_deadline (100, kMillisecondScale, &deadline);
-    while (read32 (smmu, statusOffset) & 1U) {
-      if (mach_absolute_time () >= deadline) return false;
-      IODelay (1);
+  unsigned prevAsid = 0, bank = 0, asid = 0;
+  uint32_t cbar = 0, sctlr = 0;
+  const char *err = nullptr;
+  {
+    Sm8750AppsSmmuGuard smmuGuard (0x55465331u);
+    if (!smmuGuard.held) {
+      if (why) *why = "apps SMMU lock timeout";
+      return false;
     }
-    return true;
-  };
-  const unsigned prevAsid = gSmmuState.asid;
-  const char *err = restoreUfsSmmuState (gSmmuState, readGr, writeGr, syncWait);
+    const uintptr_t smmu = gHost.smmu;
+    auto readGr = [smmu] (unsigned offset) { return read32 (smmu, offset); };
+    if (verifyUfsSmmuState (gSmmuState, readGr)) return true;
+    if (gSmmuTableVirt) cacheClean (gSmmuTableVirt, 8192);
+    auto writeGr = [smmu] (unsigned offset, uint32_t value) {
+      write32 (smmu, offset, value);
+      __asm__ volatile ("dsb sy" ::: "memory");
+    };
+    auto syncWait = [smmu] (unsigned statusOffset) -> bool {
+      uint64_t deadline = 0;
+      clock_interval_to_deadline (100, kMillisecondScale, &deadline);
+      while (read32 (smmu, statusOffset) & 1U) {
+        if (mach_absolute_time () >= deadline) return false;
+        IODelay (1);
+      }
+      return true;
+    };
+    prevAsid = gSmmuState.asid;
+    err = restoreUfsSmmuState (gSmmuState, readGr, writeGr, syncWait);
+    bank = gSmmuState.bank;
+    asid = gSmmuState.asid;
+    cbar = gSmmuState.cbar;
+    sctlr = gSmmuState.sctlr;
+    if (!err) gRootDiagnostic.cbar = cbar;
+  }
   if (err) {
     hostPowerLog ("resume: SMMU restore FAILED: %s (bank=%u asid=%u cbar=%08x)",
-                  err, gSmmuState.bank, gSmmuState.asid, gSmmuState.cbar);
+                  err, bank, asid, cbar);
     if (why) *why = err;
     return false;
   }
-  gRootDiagnostic.cbar = gSmmuState.cbar;
   hostPowerLog ("resume: SMMU bank/ASID restored (bank=%u asid=%u->%u cbar=%08x sctlr=%08x)",
-                gSmmuState.bank, prevAsid, gSmmuState.asid, gSmmuState.cbar, gSmmuState.sctlr);
+                bank, prevAsid, asid, cbar, sctlr);
+  publishUfsCoherenceProps (gUfsService ? gUfsService : gPowerOwner);
   return true;
 }
 }
@@ -2368,6 +2398,8 @@ bool NativeUfs::startRoot (IOService *provider)
     rootDiagnosticFailure ("IOService start failed");
     return false;
   }
+  gUfsService = this;
+  publishUfsCoherenceProps (this);
   __atomic_store_n (&gLayoutReady, true, __ATOMIC_RELEASE);
   IOLog ("NativeUfs: system disk partition %s: LBA %llu..%llu\n", kMacosName, layout.macos.first, layout.macos.last);
   registerBaldurDiag ();
@@ -2385,6 +2417,7 @@ void NativeUfs::stop (IOService *provider)
     PMstop ();
     fPowerJoined = false;
   }
+  if (gUfsService == this) gUfsService = nullptr;
   IOService::stop (provider);
 }
 

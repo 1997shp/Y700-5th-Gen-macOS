@@ -44,20 +44,39 @@ struct Entry {
   bool unused() const { return !(state | event | hi | lo); }
 };
 
-// Next write cursor inside the 234-byte ring (0..233), or -1 if header registers are invalid.
+// Active bank count (1..kBanks) from header register 0x45 (`num_banks - 1`), or 0 if invalid.
+constexpr unsigned bankCount(uint8_t banks)
+{
+  return banks < kBanks ? unsigned(banks) + 1u : 0u;
+}
+
+constexpr unsigned ringBytes(unsigned numBanks)
+{
+  return (numBanks >= 1u && numBanks <= kBanks) ? numBanks * kBankBytes : 0u;
+}
+
+constexpr unsigned ringEntries(unsigned numBanks)
+{
+  return ringBytes(numBanks) / 4u;
+}
+
+// Next write cursor inside the active ring (0 .. numBanks * kBankBytes - 1), or -1 if header registers are invalid.
 constexpr int next(uint8_t banks, uint8_t reg, uint8_t bank)
 {
-  return (banks != kBanks - 1u || reg < kFirst || reg >= kFirst + kBankBytes || bank >= kBanks)
+  const unsigned count = bankCount(banks);
+  return (!count || reg < kFirst || reg >= kFirst + kBankBytes || bank >= count)
              ? -1
              : int(bank * kBankBytes + reg - kFirst);
 }
 
-// Entry indexed backwards from `next`: back = 0 is newest, kEntries - 1 is oldest.
-inline Entry entry(const uint8_t (&ring)[kBytes], unsigned nextPos, unsigned back)
+// Entry indexed backwards from `next`: back = 0 is newest, ringEntries(numBanks) - 1 is oldest.
+inline Entry entry(const uint8_t (&ring)[kBytes], unsigned nextPos, unsigned back, unsigned numBanks = kBanks)
 {
+  const unsigned size = ringBytes(numBanks);
+  if (!size || back >= size / 4u) return {0, 0, 0, 0};
   uint8_t b[4] = {};
   for (unsigned i = 0; i < 4u; ++i)
-    b[i] = ring[(nextPos + 2u * kBytes - 4u * (back + 1u) + i) % kBytes];
+    b[i] = ring[(nextPos + 2u * size - 4u * (back + 1u) + i) % size];
   return {b[0], b[1], b[2], b[3]};
 }
 
@@ -69,11 +88,12 @@ struct Summary {
   uint16_t trigger;     // newest kTrigger (0 if none left)
 };
 
-inline Summary summary(const uint8_t (&ring)[kBytes], unsigned nextPos)
+inline Summary summary(const uint8_t (&ring)[kBytes], unsigned nextPos, unsigned numBanks = kBanks)
 {
   Summary s = {};
-  for (unsigned back = 0; back < kEntries; ++back) {
-    const Entry e = entry(ring, nextPos, back);
+  const unsigned entries = ringEntries(numBanks);
+  for (unsigned back = 0; back < entries; ++back) {
+    const Entry e = entry(ring, nextPos, back, numBanks);
     s.used += !e.unused();
     s.starts += (e.event == kStarted);
     if (e.event == kResetType && !s.resetType) s.resetType = e.lo;
