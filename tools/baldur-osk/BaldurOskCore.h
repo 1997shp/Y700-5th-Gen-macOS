@@ -663,6 +663,167 @@ static inline bool baldur_cc_scrollbar_thumb(double scrollY, double contentH, do
     return true;
 }
 
+// -----------------------------------------------------------------------------
+// 9. Native macOS Screen Lock Sync & Double-Lock Arbitration Helpers
+// -----------------------------------------------------------------------------
+typedef enum {
+    kBaldurNativeScreenLockUnknown = -1,
+    kBaldurNativeScreenLockOff     = 0,
+    kBaldurNativeScreenLockOn      = 1,
+} BaldurNativeScreenLockState;
+
+// Decode macOS /private/etc/kcpassword (11-byte repeating XOR mask, NUL-terminated).
+// Returns false on empty/invalid buffer or if decoded length would overflow outCap.
+static inline bool baldur_kcpassword_decode(const uint8_t *enc, size_t encLen, char *out, size_t outCap) {
+    static const uint8_t kKey[11] = {
+        0x7du, 0x89u, 0x52u, 0x23u, 0xd2u, 0xbcu, 0xddu, 0xeau, 0xa3u, 0xb9u, 0x1fu
+    };
+    if (!enc || encLen == 0 || !out || outCap < 2) return false;
+    size_t n = 0;
+    for (size_t i = 0; i < encLen; ++i) {
+        uint8_t ch = (uint8_t)(enc[i] ^ kKey[i % sizeof(kKey)]);
+        if (ch == 0u) {
+            out[n] = '\0';
+            return n > 0;
+        }
+        if (n + 1 >= outCap) {
+            baldur_secure_zero(out, outCap);
+            return false;
+        }
+        out[n++] = (char)ch;
+    }
+    out[n] = '\0';
+    return n > 0;
+}
+
+// Validate a mode argument accepted by `baldur-osk --root-screenlock <mode>`.
+// Allowed values: "off", "immediate", or a positive integer number of seconds in [1, 86400].
+static inline bool baldur_validate_screenlock_mode_arg(const char *mode, bool *isSecondsOut) {
+    if (isSecondsOut) *isSecondsOut = false;
+    if (!mode || !mode[0]) return false;
+    if (strcmp(mode, "off") == 0 || strcmp(mode, "immediate") == 0) return true;
+    unsigned long val = 0;
+    for (const char *p = mode; *p; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        val = val * 10ul + (unsigned long)(*p - '0');
+        if (val > 86400ul) return false;
+    }
+    if (val == 0ul) return false;
+    if (isSecondsOut) *isSecondsOut = true;
+    return true;
+}
+
+// Parse `sysadminctl -screenLock status` output (typically printed to stderr).
+// Extracts whether macOS native screen lock is off or on, whether it locks immediately
+// on display sleep, and a safe restore token ("immediate" or "<seconds>").
+static inline BaldurNativeScreenLockState baldur_parse_screenlock_status(const char *text,
+                                                                         bool *isImmediateOut,
+                                                                         char *restoreTokenOut,
+                                                                         size_t restoreCap) {
+    if (isImmediateOut) *isImmediateOut = false;
+    if (restoreTokenOut && restoreCap > 0) restoreTokenOut[0] = '\0';
+    if (!text || !text[0]) return kBaldurNativeScreenLockUnknown;
+
+    if (baldur_str_contains_ci(text, "screenLock is off")) {
+        return kBaldurNativeScreenLockOff;
+    }
+
+    const char *needle = "screenLock delay is ";
+    size_t nlen = strlen(needle);
+    const char *match = NULL;
+    for (const char *p = text; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            ++i;
+        }
+        if (i == nlen) {
+            match = p + nlen;
+            break;
+        }
+    }
+    if (!match) return kBaldurNativeScreenLockUnknown;
+
+    while (*match == ' ' || *match == '\t') ++match;
+    if (strncmp(match, "immediate", 9) == 0 || strncmp(match, "Immediate", 9) == 0) {
+        if (isImmediateOut) *isImmediateOut = true;
+        if (restoreTokenOut && restoreCap > 9) {
+            snprintf(restoreTokenOut, restoreCap, "immediate");
+        }
+        return kBaldurNativeScreenLockOn;
+    }
+
+    if (*match >= '0' && *match <= '9') {
+        unsigned long sec = 0;
+        while (*match >= '0' && *match <= '9') {
+            if (sec <= 86400ul) sec = sec * 10ul + (unsigned long)(*match - '0');
+            ++match;
+        }
+        if (sec == 0ul) {
+            if (isImmediateOut) *isImmediateOut = true;
+            if (restoreTokenOut && restoreCap > 9) {
+                snprintf(restoreTokenOut, restoreCap, "immediate");
+            }
+            return kBaldurNativeScreenLockOn;
+        }
+        if (sec > 86400ul) sec = 86400ul;
+        if (restoreTokenOut && restoreCap > 0) {
+            snprintf(restoreTokenOut, restoreCap, "%lu", sec);
+        }
+        return kBaldurNativeScreenLockOn;
+    }
+
+    return kBaldurNativeScreenLockOn;
+}
+
+static inline bool baldur_touch_unlock_wants_native_screenlock_off(bool enabled,
+                                                                   bool configured,
+                                                                   bool lockOnWake) {
+    return enabled && configured && lockOnWake;
+}
+
+typedef struct {
+    bool touchUnlockEnabled;
+    bool touchUnlockConfigured;
+    bool lockOnWake;
+    bool touchLockShown;
+    bool nativeSystemScreenLocked;
+    bool nativeScreenLockImmediateOnSleep;
+    bool justUnlockedNativeScreen;
+} BaldurLockArbitrationInput;
+
+// Decide whether to pre-arm the user-space Touch Lock Screen right before display/system sleep.
+// Skips arming when macOS native screen lock is already active or guaranteed to fire immediately
+// on display sleep, preventing a double-unlock sequence (macOS password -> PIN).
+static inline bool baldur_should_arm_touch_lock_on_sleep(const BaldurLockArbitrationInput *in) {
+    if (!in) return false;
+    if (!baldur_touch_unlock_wants_native_screenlock_off(in->touchUnlockEnabled,
+                                                         in->touchUnlockConfigured,
+                                                         in->lockOnWake)) {
+        return false;
+    }
+    if (in->touchLockShown || in->nativeSystemScreenLocked || in->nativeScreenLockImmediateOnSleep) {
+        return false;
+    }
+    return true;
+}
+
+// Decide whether to arm the user-space Touch Lock Screen upon display/system wake.
+// Never arms if macOS native lock screen is active or was just unlocked (single-unlock guarantee).
+static inline bool baldur_should_arm_touch_lock_on_wake(const BaldurLockArbitrationInput *in) {
+    if (!in) return false;
+    if (!baldur_touch_unlock_wants_native_screenlock_off(in->touchUnlockEnabled,
+                                                         in->touchUnlockConfigured,
+                                                         in->lockOnWake)) {
+        return false;
+    }
+    if (in->touchLockShown || in->nativeSystemScreenLocked ||
+        in->justUnlockedNativeScreen || in->nativeScreenLockImmediateOnSleep) {
+        return false;
+    }
+    return true;
+}
+
 #ifdef __cplusplus
 }
 #endif

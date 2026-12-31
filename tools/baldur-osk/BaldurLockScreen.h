@@ -34,14 +34,14 @@
 + (id)defaultSession;
 @end
 
-static inline BOOL baldurVerifySystemPasswordSync(NSString *password, NSString * __autoreleasing *errOut) {
+static inline BOOL baldurVerifySystemPasswordForUserSync(NSString *user, NSString *password,
+                                                         NSString * __autoreleasing *errOut) {
     if (!password) {
         if (errOut) *errOut = @"密码不能为空";
         return NO;
     }
-    NSString *user = NSUserName();
     if (!user.length) {
-        if (errOut) *errOut = @"无法获取当前用户名";
+        if (errOut) *errOut = @"无法获取目标用户名";
         return NO;
     }
 
@@ -82,6 +82,10 @@ static inline BOOL baldurVerifySystemPasswordSync(NSString *password, NSString *
     // argv in the system process table). Fail closed if OpenDirectory is unavailable.
     if (errOut) *errOut = @"系统验证服务不可用";
     return NO;
+}
+
+static inline BOOL baldurVerifySystemPasswordSync(NSString *password, NSString * __autoreleasing *errOut) {
+    return baldurVerifySystemPasswordForUserSync(NSUserName(), password, errOut);
 }
 
 // -----------------------------------------------------------------------------
@@ -1640,6 +1644,7 @@ typedef struct {
 @property (nonatomic, copy) void (^onLockStateChanged)(BOOL locked);
 - (instancetype)initWithStore:(BaldurUnlockStore *)store;
 - (void)lockNow;
+- (void)dismissImmediately;
 - (void)relayoutForScreenChange;
 @end
 
@@ -1783,6 +1788,22 @@ typedef struct {
     if (!scr) return;
     [_win setFrame:scr.frame display:YES];
     [self layoutSubviewsForBounds:_win.contentView.bounds];
+}
+
+- (void)dismissImmediately {
+    if (!_win && !_clockTimer) return;
+    oskLog("BaldurLockScreen: dismissed immediately");
+    [_clockTimer invalidate];
+    _clockTimer = nil;
+    [_pinBuffer setString:@""];
+    [_sysPassView clearBuffer];
+    [_win orderOut:nil];
+    _pinView = nil;
+    _patternView = nil;
+    _sysPassView = nil;
+    _barView = nil;
+    _backdrop = nil;
+    _win = nil;
 }
 
 - (void)unlockSuccess {
@@ -2055,11 +2076,14 @@ typedef struct {
 // -----------------------------------------------------------------------------
 @interface BaldurUnlockSetupController : NSObject <NSWindowDelegate>
 @property (nonatomic, strong) BaldurUnlockStore *store;
+@property (nonatomic, assign) BOOL nativeScreenLockOn;
 @property (nonatomic, copy) void (^onConfigChanged)(void);
 @property (nonatomic, copy) void (^onTestLockRequested)(void);
+@property (nonatomic, copy) void (^onDisableNativeScreenLockRequested)(void);
 - (instancetype)initWithStore:(BaldurUnlockStore *)store;
 - (void)show;
 - (void)close;
+- (void)updateNativeScreenLockStatus:(BOOL)isOn;
 @end
 
 @implementation BaldurUnlockSetupController {
@@ -2075,6 +2099,8 @@ typedef struct {
     NSTextField *_stageHintLbl;
     BaldurPinPadView *_pinSetupPad;
     BaldurPatternGridView *_patSetupGrid;
+    NSButton *_testBtn;
+    NSButton *_disableNativeLockBtn;
     int _enrollMode; // 0=overview, 1=pin-enter, 2=pin-confirm, 3=pat-enter, 4=pat-confirm
     NSString *_firstSecret;
     NSMutableString *_pinDraft;
@@ -2100,6 +2126,32 @@ typedef struct {
     return tf;
 }
 
+- (void)updateNativeScreenLockStatus:(BOOL)isOn {
+    _nativeScreenLockOn = isOn;
+    if (!_win) return;
+    BOOL inPin = (_enrollMode == 1 || _enrollMode == 2);
+    BOOL inPat = (_enrollMode == 3 || _enrollMode == 4);
+    BOOL showNativeWarn = _nativeScreenLockOn &&
+        baldur_touch_unlock_wants_native_screenlock_off(_store.enabled, _store.hasConfiguredUnlock, _store.lockOnWake);
+    _disableNativeLockBtn.hidden = !showNativeWarn;
+    CGFloat w = _win.frame.size.width;
+    if (showNativeWarn) {
+        _disableNativeLockBtn.frame = NSMakeRect(round(w * 0.5 - 156.0), 14.0, 148.0, 28.0);
+        _testBtn.frame = NSMakeRect(round(w * 0.5 + 8.0), 14.0, 148.0, 28.0);
+    } else {
+        _testBtn.frame = NSMakeRect(round((w - 144.0) * 0.5), 14.0, 144.0, 28.0);
+    }
+    if (!inPin && !inPat) {
+        if (showNativeWarn) {
+            _stageHintLbl.textColor = [NSColor colorWithSRGBRed:1.0 green:0.78 blue:0.35 alpha:0.96];
+            _stageHintLbl.stringValue = @"系统原生锁屏仍开启，请关闭以在唤醒时直接进入 PIN 解锁";
+        } else {
+            _stageHintLbl.textColor = [NSColor colorWithWhite:1.0 alpha:0.78];
+            _stageHintLbl.stringValue = @"密码使用 PBKDF2-SHA256 本地加盐存储，随时可用系统密码解锁";
+        }
+    }
+}
+
 - (void)refreshState {
     if (!_win) return;
     _enableSwitch.state = _store.enabled ? NSControlStateValueOn : NSControlStateValueOff;
@@ -2114,16 +2166,34 @@ typedef struct {
 
     BOOL inPin = (_enrollMode == 1 || _enrollMode == 2);
     BOOL inPat = (_enrollMode == 3 || _enrollMode == 4);
+    BOOL showNativeWarn = _nativeScreenLockOn &&
+        baldur_touch_unlock_wants_native_screenlock_off(_store.enabled, _store.hasConfiguredUnlock, _store.lockOnWake);
     _pinSetupPad.hidden = !inPin;
     _patSetupGrid.hidden = !inPat;
+    _disableNativeLockBtn.hidden = !showNativeWarn;
+    if (_win) {
+        CGFloat w = _win.frame.size.width;
+        if (showNativeWarn) {
+            _disableNativeLockBtn.frame = NSMakeRect(round(w * 0.5 - 156.0), 14.0, 148.0, 28.0);
+            _testBtn.frame = NSMakeRect(round(w * 0.5 + 8.0), 14.0, 148.0, 28.0);
+        } else {
+            _testBtn.frame = NSMakeRect(round((w - 144.0) * 0.5), 14.0, 144.0, 28.0);
+        }
+    }
     if (inPin) {
+        _stageHintLbl.textColor = [NSColor colorWithWhite:1.0 alpha:0.78];
         _stageHintLbl.stringValue = (_enrollMode == 1) ? @"请输入新的 4 位 PIN" : @"请再次输入 4 位 PIN 以确认";
         _pinSetupPad.promptText = _stageHintLbl.stringValue;
         _pinSetupPad.enteredLength = (NSInteger)_pinDraft.length;
         [_pinSetupPad setNeedsDisplay:YES];
     } else if (inPat) {
+        _stageHintLbl.textColor = [NSColor colorWithWhite:1.0 alpha:0.78];
         _stageHintLbl.stringValue = (_enrollMode == 3) ? @"请绘制 9 点解锁手势（至少连接 4 点）" : @"请再次绘制相同手势以确认";
+    } else if (showNativeWarn) {
+        _stageHintLbl.textColor = [NSColor colorWithSRGBRed:1.0 green:0.78 blue:0.35 alpha:0.96];
+        _stageHintLbl.stringValue = @"系统原生锁屏仍开启，请关闭以在唤醒时直接进入 PIN 解锁";
     } else {
+        _stageHintLbl.textColor = [NSColor colorWithWhite:1.0 alpha:0.78];
         _stageHintLbl.stringValue = @"密码使用 PBKDF2-SHA256 本地加盐存储，随时可用系统密码解锁";
     }
     if (self.onConfigChanged) self.onConfigChanged();
@@ -2266,11 +2336,17 @@ typedef struct {
     _patSetupGrid.onPatternCompleted = ^(NSString *pat, int cnt) { [weakSelf onEnrollPattern:pat count:cnt]; };
     [cv addSubview:_patSetupGrid];
 
-    // Bottom Test Lock button
-    NSButton *testBtn = [NSButton buttonWithTitle:@"立即锁屏测试" target:self action:@selector(testLockAction:)];
-    testBtn.bezelStyle = NSBezelStyleRounded;
-    testBtn.frame = NSMakeRect(round((w - 144.0) * 0.5), 14.0, 144.0, 28.0);
-    [cv addSubview:testBtn];
+    // Bottom action buttons (optional "关闭系统锁屏" + "立即锁屏测试")
+    _disableNativeLockBtn = [NSButton buttonWithTitle:@"关闭系统锁屏" target:self action:@selector(disableNativeLockAction:)];
+    _disableNativeLockBtn.bezelStyle = NSBezelStyleRounded;
+    _disableNativeLockBtn.frame = NSMakeRect(round(w * 0.5 - 156.0), 14.0, 148.0, 28.0);
+    _disableNativeLockBtn.hidden = YES;
+    [cv addSubview:_disableNativeLockBtn];
+
+    _testBtn = [NSButton buttonWithTitle:@"立即锁屏测试" target:self action:@selector(testLockAction:)];
+    _testBtn.bezelStyle = NSBezelStyleRounded;
+    _testBtn.frame = NSMakeRect(round((w - 144.0) * 0.5), 14.0, 144.0, 28.0);
+    [cv addSubview:_testBtn];
 
     [self refreshState];
     [NSApp activateIgnoringOtherApps:YES];
@@ -2392,6 +2468,11 @@ typedef struct {
     }
 }
 
+- (void)disableNativeLockAction:(id)sender {
+    (void)sender;
+    if (self.onDisableNativeScreenLockRequested) self.onDisableNativeScreenLockRequested();
+}
+
 - (void)testLockAction:(id)sender {
     (void)sender;
     [self close];
@@ -2405,6 +2486,8 @@ typedef struct {
     _win.delegate = nil;
     _pinSetupPad = nil;
     _patSetupGrid = nil;
+    _testBtn = nil;
+    _disableNativeLockBtn = nil;
     _container = nil;
     _glass = nil;
     _win = nil;

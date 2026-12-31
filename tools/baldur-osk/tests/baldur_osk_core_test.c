@@ -260,6 +260,98 @@ static void testControlCenterScrollAndPan(void) {
     assert(fabs((thumbBotY + thumbBotH) - 480.0) < 1e-6);
 }
 
+static void testScreenLockSyncAndArbitration(void) {
+    // 1. kcpassword decode round-trip against Apple's 11-byte XOR key (matching build-baldur-project.py)
+    const uint8_t key[11] = {
+        0x7du, 0x89u, 0x52u, 0x23u, 0xd2u, 0xbcu, 0xddu, 0xeau, 0xa3u, 0xb9u, 0x1fu
+    };
+    const char *plain = "baldur";
+    uint8_t enc[12];
+    for (size_t i = 0; i < sizeof(enc); ++i) {
+        uint8_t b = (i < strlen(plain)) ? (uint8_t)plain[i] : 0u;
+        enc[i] = (uint8_t)(b ^ key[i % 11]);
+    }
+    char decoded[64];
+    assert(baldur_kcpassword_decode(enc, sizeof(enc), decoded, sizeof(decoded)));
+    assert(strcmp(decoded, "baldur") == 0);
+    // Reject empty / truncated output buffer
+    assert(!baldur_kcpassword_decode(enc, sizeof(enc), decoded, 4));
+    uint8_t emptyEnc[12];
+    for (size_t i = 0; i < sizeof(emptyEnc); ++i) emptyEnc[i] = key[i % 11];
+    assert(!baldur_kcpassword_decode(emptyEnc, sizeof(emptyEnc), decoded, sizeof(decoded)));
+
+    // 2. sysadminctl -screenLock status parser
+    bool imm = false;
+    char tok[32];
+    assert(baldur_parse_screenlock_status(
+               "2026-12-31 12:00:00.123 sysadminctl[999:1234] screenLock is off\n",
+               &imm, tok, sizeof(tok)) == kBaldurNativeScreenLockOff);
+    assert(!imm && tok[0] == '\0');
+
+    assert(baldur_parse_screenlock_status(
+               "2026-12-31 12:00:00.123 sysadminctl[999:1234] screenLock delay is immediate\n",
+               &imm, tok, sizeof(tok)) == kBaldurNativeScreenLockOn);
+    assert(imm && strcmp(tok, "immediate") == 0);
+
+    assert(baldur_parse_screenlock_status(
+               "2026-12-31 12:00:00.123 sysadminctl[999:1234] screenLock delay is 5 seconds\n",
+               &imm, tok, sizeof(tok)) == kBaldurNativeScreenLockOn);
+    assert(!imm && strcmp(tok, "5") == 0);
+
+    assert(baldur_parse_screenlock_status(
+               "2026-12-31 12:00:00.123 sysadminctl[999:1234] screenLock delay is 0 seconds\n",
+               &imm, tok, sizeof(tok)) == kBaldurNativeScreenLockOn);
+    assert(imm && strcmp(tok, "immediate") == 0);
+
+    assert(baldur_parse_screenlock_status("error: unexpected", &imm, tok, sizeof(tok)) == kBaldurNativeScreenLockUnknown);
+
+    // 3. Mode argument validation for --root-screenlock
+    bool isSec = false;
+    assert(baldur_validate_screenlock_mode_arg("off", &isSec) && !isSec);
+    assert(baldur_validate_screenlock_mode_arg("immediate", &isSec) && !isSec);
+    assert(baldur_validate_screenlock_mode_arg("300", &isSec) && isSec);
+    assert(!baldur_validate_screenlock_mode_arg("0", &isSec));
+    assert(!baldur_validate_screenlock_mode_arg("999999", &isSec));
+    assert(!baldur_validate_screenlock_mode_arg("off;id", &isSec));
+    assert(!baldur_validate_screenlock_mode_arg("-5", &isSec));
+
+    // 4. Double-lock arbitration
+    assert(baldur_touch_unlock_wants_native_screenlock_off(true, true, true));
+    assert(!baldur_touch_unlock_wants_native_screenlock_off(false, true, true));
+    assert(!baldur_touch_unlock_wants_native_screenlock_off(true, false, true));
+    assert(!baldur_touch_unlock_wants_native_screenlock_off(true, true, false));
+
+    BaldurLockArbitrationInput base = {
+        .touchUnlockEnabled = true,
+        .touchUnlockConfigured = true,
+        .lockOnWake = true,
+        .touchLockShown = false,
+        .nativeSystemScreenLocked = false,
+        .nativeScreenLockImmediateOnSleep = false,
+        .justUnlockedNativeScreen = false,
+    };
+    // Normal PIN mode (native screenLock is off): arm on sleep & wake
+    assert(baldur_should_arm_touch_lock_on_sleep(&base));
+    assert(baldur_should_arm_touch_lock_on_wake(&base));
+
+    // Native screenLock still immediate (e.g. custom password user didn't disable yet): NEVER double-lock!
+    BaldurLockArbitrationInput nativeImm = base;
+    nativeImm.nativeScreenLockImmediateOnSleep = true;
+    assert(!baldur_should_arm_touch_lock_on_sleep(&nativeImm));
+    assert(!baldur_should_arm_touch_lock_on_wake(&nativeImm));
+
+    // Native lock screen already active: NEVER arm PIN underneath it
+    BaldurLockArbitrationInput nativeLocked = base;
+    nativeLocked.nativeSystemScreenLocked = true;
+    assert(!baldur_should_arm_touch_lock_on_sleep(&nativeLocked));
+    assert(!baldur_should_arm_touch_lock_on_wake(&nativeLocked));
+
+    // Just unlocked macOS native lock screen: NEVER pop PIN on trailing wake notification
+    BaldurLockArbitrationInput justUnlocked = base;
+    justUnlocked.justUnlockedNativeScreen = true;
+    assert(!baldur_should_arm_touch_lock_on_wake(&justUnlocked));
+}
+
 int main(void) {
     testPhysicalKeyboardClassifier();
     testDynamicVolumeKeys();
@@ -268,6 +360,7 @@ int main(void) {
     testDisplayModeSelectionPreservesRefreshRate();
     testControlCenterPanelFrame();
     testControlCenterScrollAndPan();
+    testScreenLockSyncAndArbitration();
     printf("baldur_osk_core_test: all checks passed\n");
     return 0;
 }

@@ -23,11 +23,20 @@
 #import <IOKit/hidsystem/ev_keymap.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <QuartzCore/QuartzCore.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <notify.h>
+#include <poll.h>
+#include <pwd.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <util.h>
 
 #import "BaldurOskCore.h"
 #import "BaldurGlassCommon.h"
@@ -1400,6 +1409,11 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
     BOOL _systemScreenLocked;
     BOOL _wasSecureInput;
     NSTimeInterval _lastWakeTime;
+    NSTimeInterval _lastSystemUnlockTime;
+    BaldurNativeScreenLockState _nativeScreenLockState;
+    BOOL _nativeScreenLockImmediate;
+    dispatch_queue_t _screenLockQueue;
+    uint64_t _screenLockSyncSeq;
     int _lastRotDeg;
     CGFloat _floatW, _floatH;
     int _targetScalePct;
@@ -1751,9 +1765,398 @@ static BOOL baldurApplyBypassChargeLimit(int pct) {
     }];
 }
 
+// -----------------------------------------------------------------------------
+// Native macOS Screen Lock Query & PTY-Backed sysadminctl Helpers
+// -----------------------------------------------------------------------------
+static BaldurNativeScreenLockState baldurQueryNativeScreenLockStatus(uid_t targetUid,
+                                                                     BOOL useLaunchctlAsUser,
+                                                                     bool *isImmediateOut,
+                                                                     char *restoreTokenOut,
+                                                                     size_t restoreCap) {
+    if (isImmediateOut) *isImmediateOut = false;
+    if (restoreTokenOut && restoreCap > 0) restoreTokenOut[0] = '\0';
+
+    int fds[2];
+    if (pipe(fds) != 0) return kBaldurNativeScreenLockUnknown;
+
+    char uidStr[32];
+    snprintf(uidStr, sizeof(uidStr), "%u", (unsigned)targetUid);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return kBaldurNativeScreenLockUnknown;
+    }
+    if (pid == 0) {
+        close(fds[0]);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        dup2(fds[1], STDOUT_FILENO);
+        dup2(fds[1], STDERR_FILENO);
+        if (fds[1] > 2) close(fds[1]);
+        if (useLaunchctlAsUser) {
+            char *const argv[] = {
+                (char *)"launchctl", (char *)"asuser", uidStr,
+                (char *)"/usr/sbin/sysadminctl", (char *)"-screenLock", (char *)"status", NULL
+            };
+            execv("/bin/launchctl", argv);
+        } else {
+            char *const argv[] = {
+                (char *)"sysadminctl", (char *)"-screenLock", (char *)"status", NULL
+            };
+            execv("/usr/sbin/sysadminctl", argv);
+        }
+        _exit(127);
+    }
+
+    close(fds[1]);
+    int fl = fcntl(fds[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
+
+    char outBuf[1024];
+    size_t outLen = 0;
+    NSTimeInterval deadline = [NSDate timeIntervalSinceReferenceDate] + 5.0;
+    for (;;) {
+        NSTimeInterval rem = deadline - [NSDate timeIntervalSinceReferenceDate];
+        if (rem <= 0.0) {
+            kill(pid, SIGKILL);
+            break;
+        }
+        struct pollfd pfd = { .fd = fds[0], .events = POLLIN | POLLHUP };
+        int prc = poll(&pfd, 1, (int)MIN(250.0, rem * 1000.0));
+        if (prc > 0) {
+            char tmp[256];
+            ssize_t n = read(fds[0], tmp, sizeof(tmp));
+            if (n > 0) {
+                size_t copy = (size_t)n;
+                if (outLen + copy >= sizeof(outBuf) - 1) copy = (sizeof(outBuf) - 1) - outLen;
+                if (copy > 0) {
+                    memcpy(outBuf + outLen, tmp, copy);
+                    outLen += copy;
+                }
+            } else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+                break;
+            }
+        }
+    }
+    outBuf[outLen] = '\0';
+    close(fds[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+
+    return baldur_parse_screenlock_status(outBuf, isImmediateOut, restoreTokenOut, restoreCap);
+}
+
+// Run `sysadminctl -screenLock <mode> -password -` over a real PTY so the password is never
+// exposed in process argv. Verifies the resulting state via `sysadminctl -screenLock status`.
+static BOOL baldurRunSysadminctlScreenLockWithPassword(uid_t targetUid,
+                                                       BOOL useLaunchctlAsUser,
+                                                       const char *modeArg,
+                                                       const char *password) {
+    bool isSeconds = false;
+    if (!baldur_validate_screenlock_mode_arg(modeArg, &isSeconds) || !password || !password[0]) {
+        return NO;
+    }
+
+    char uidStr[32];
+    snprintf(uidStr, sizeof(uidStr), "%u", (unsigned)targetUid);
+
+    int masterFd = -1;
+    pid_t pid = forkpty(&masterFd, NULL, NULL, NULL);
+    if (pid < 0) return NO;
+    if (pid == 0) {
+        struct termios tio;
+        if (tcgetattr(STDIN_FILENO, &tio) == 0) {
+            tio.c_lflag &= ~(tcflag_t)ECHO;
+            tcsetattr(STDIN_FILENO, TCSANOW, &tio);
+        }
+        char *argv[12];
+        int ac = 0;
+        if (useLaunchctlAsUser) {
+            argv[ac++] = (char *)"launchctl";
+            argv[ac++] = (char *)"asuser";
+            argv[ac++] = uidStr;
+            argv[ac++] = (char *)"/usr/sbin/sysadminctl";
+        } else {
+            argv[ac++] = (char *)"sysadminctl";
+        }
+        argv[ac++] = (char *)"-screenLock";
+        argv[ac++] = (char *)modeArg;
+        if (isSeconds) argv[ac++] = (char *)"seconds";
+        argv[ac++] = (char *)"-password";
+        argv[ac++] = (char *)"-";
+        argv[ac] = NULL;
+        execv(useLaunchctlAsUser ? "/bin/launchctl" : "/usr/sbin/sysadminctl", argv);
+        _exit(127);
+    }
+
+    int fl = fcntl(masterFd, F_GETFL, 0);
+    if (fl >= 0) fcntl(masterFd, F_SETFL, fl | O_NONBLOCK);
+
+    char outBuf[1024];
+    size_t outLen = 0;
+    BOOL sentPw = NO;
+    NSTimeInterval startTs = [NSDate timeIntervalSinceReferenceDate];
+    NSTimeInterval deadline = startTs + 8.0;
+
+    for (;;) {
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (now >= deadline) {
+            kill(pid, SIGKILL);
+            break;
+        }
+        struct pollfd pfd = { .fd = masterFd, .events = POLLIN | POLLHUP };
+        int prc = poll(&pfd, 1, 100);
+        if (prc > 0) {
+            char tmp[256];
+            ssize_t n = read(masterFd, tmp, sizeof(tmp));
+            if (n > 0) {
+                size_t copy = (size_t)n;
+                if (outLen + copy >= sizeof(outBuf) - 1) copy = (sizeof(outBuf) - 1) - outLen;
+                if (copy > 0) {
+                    memcpy(outBuf + outLen, tmp, copy);
+                    outLen += copy;
+                    outBuf[outLen] = '\0';
+                }
+            } else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+                break;
+            }
+        }
+        if (!sentPw) {
+            BOOL sawPrompt = (outLen > 0) &&
+                (baldur_str_contains_ci(outBuf, "password") || strchr(outBuf, ':') != NULL);
+            if (sawPrompt || (now - startTs) >= 0.45) {
+                if (sawPrompt) usleep(30000);
+                size_t plen = strlen(password);
+                size_t off = 0;
+                while (off < plen) {
+                    ssize_t w = write(masterFd, password + off, plen - off);
+                    if (w > 0) off += (size_t)w;
+                    else if (w < 0 && (errno == EAGAIN || errno == EINTR)) usleep(5000);
+                    else break;
+                }
+                const char nl = '\n';
+                (void)write(masterFd, &nl, 1);
+                sentPw = YES;
+            }
+        }
+        int status = 0;
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) break;
+    }
+
+    close(masterFd);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+
+    bool immAfter = false;
+    BaldurNativeScreenLockState after = baldurQueryNativeScreenLockStatus(
+        targetUid, useLaunchctlAsUser, &immAfter, NULL, 0);
+    if (strcmp(modeArg, "off") == 0) {
+        return after == kBaldurNativeScreenLockOff;
+    }
+    return after == kBaldurNativeScreenLockOn;
+}
+
 - (void)requestRootPowerAction:(NSString *)cmd {
     oskLog("baldur-osk: requesting root power action=%s", cmd.UTF8String);
     [cmd writeToFile:@"/tmp/baldur-power-req" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+- (BaldurLockArbitrationInput)currentLockArbitrationInput {
+    BaldurLockArbitrationInput in;
+    memset(&in, 0, sizeof(in));
+    in.touchUnlockEnabled = _unlockStore.enabled ? true : false;
+    in.touchUnlockConfigured = _unlockStore.hasConfiguredUnlock ? true : false;
+    in.lockOnWake = _unlockStore.lockOnWake ? true : false;
+    in.touchLockShown = _lockScreen.locked ? true : false;
+    in.nativeSystemScreenLocked = (_systemScreenLocked || baldurIsSystemScreenLocked()) ? true : false;
+    in.nativeScreenLockImmediateOnSleep =
+        (_nativeScreenLockState == kBaldurNativeScreenLockOn && _nativeScreenLockImmediate) ? true : false;
+    in.justUnlockedNativeScreen =
+        (_lastSystemUnlockTime > 0.0 && ([NSDate timeIntervalSinceReferenceDate] - _lastSystemUnlockTime) < 3.0) ? true : false;
+    return in;
+}
+
+- (void)writeUserScreensaverPasswordPref:(BOOL)askForPassword {
+    NSNumber *askVal = askForPassword ? @(1) : @(0);
+    CFPreferencesSetValue(CFSTR("askForPassword"), (__bridge CFNumberRef)askVal,
+                          CFSTR("com.apple.screensaver"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+    CFPreferencesSetValue(CFSTR("askForPassword"), (__bridge CFNumberRef)askVal,
+                          CFSTR("com.apple.screensaver"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (!askForPassword) {
+        CFPreferencesSetValue(CFSTR("idleTime"), (__bridge CFNumberRef)@(0),
+                              CFSTR("com.apple.screensaver"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+    }
+    CFPreferencesSynchronize(CFSTR("com.apple.screensaver"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
+    CFPreferencesSynchronize(CFSTR("com.apple.screensaver"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+}
+
+- (void)recheckNativeScreenLockStatusWithSeq:(uint64_t)seq expectOff:(BOOL)expectOff retryAction:(NSString *)retryAction {
+    if (!_screenLockQueue) _screenLockQueue = dispatch_queue_create("org.baldur.osk.screenlock", DISPATCH_QUEUE_SERIAL);
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_screenLockQueue, ^{
+        bool imm = false;
+        char tok[32];
+        BaldurNativeScreenLockState st = baldurQueryNativeScreenLockStatus(getuid(), NO, &imm, tok, sizeof(tok));
+        NSString *tokStr = (tok[0] != '\0') ? [NSString stringWithUTF8String:tok] : @"";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BaldurOskApp *s = weakSelf;
+            if (!s || s->_screenLockSyncSeq != seq) return;
+            s->_nativeScreenLockState = st;
+            s->_nativeScreenLockImmediate = imm ? YES : NO;
+            [s->_unlockSetup updateNativeScreenLockStatus:(st == kBaldurNativeScreenLockOn)];
+            if (expectOff && st == kBaldurNativeScreenLockOff) {
+                [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"BaldurManagedNativeScreenLockOff"];
+                oskLog("baldur-osk: native screenLock confirmed OFF for Touch Unlock");
+            } else if (!expectOff && st == kBaldurNativeScreenLockOn) {
+                [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"BaldurManagedNativeScreenLockOff"];
+                oskLog("baldur-osk: native screenLock confirmed restored ON (imm=%d tok=%s)", (int)imm, tokStr.UTF8String);
+            } else if (retryAction.length > 0) {
+                oskLog("baldur-osk: retrying root power action=%s (curState=%d)", retryAction.UTF8String, (int)st);
+                [s requestRootPowerAction:retryAction];
+            }
+        });
+    });
+}
+
+// Keep macOS native screenLock in sync with Touch Unlock so waking with PIN/Pattern configured
+// goes straight to BaldurLockScreen instead of double-locking (macOS password -> PIN).
+- (void)syncSystemScreenLockPolicy {
+    if (getuid() == 0) return;
+    if (!_screenLockQueue) _screenLockQueue = dispatch_queue_create("org.baldur.osk.screenlock", DISPATCH_QUEUE_SERIAL);
+
+    BOOL wantOff = baldur_touch_unlock_wants_native_screenlock_off(
+        _unlockStore.enabled ? true : false,
+        _unlockStore.hasConfiguredUnlock ? true : false,
+        _unlockStore.lockOnWake ? true : false) ? YES : NO;
+    uint64_t seq = ++_screenLockSyncSeq;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    BOOL managedOff = [ud boolForKey:@"BaldurManagedNativeScreenLockOff"];
+    NSString *savedDelay = [ud stringForKey:@"BaldurSavedNativeScreenLockDelay"] ?: @"immediate";
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_screenLockQueue, ^{
+        bool imm = false;
+        char tok[32];
+        BaldurNativeScreenLockState st = baldurQueryNativeScreenLockStatus(getuid(), NO, &imm, tok, sizeof(tok));
+        NSString *tokStr = (tok[0] != '\0') ? [NSString stringWithUTF8String:tok] : @"immediate";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BaldurOskApp *s = weakSelf;
+            if (!s || s->_screenLockSyncSeq != seq) return;
+            s->_nativeScreenLockState = st;
+            s->_nativeScreenLockImmediate = imm ? YES : NO;
+            [s->_unlockSetup updateNativeScreenLockStatus:(st == kBaldurNativeScreenLockOn)];
+            oskLog("baldur-osk: screenLock sync wantOff=%d curState=%d imm=%d tok=%s managedOff=%d",
+                   (int)wantOff, (int)st, (int)imm, tokStr.UTF8String, (int)managedOff);
+
+            if (wantOff) {
+                [s writeUserScreensaverPasswordPref:NO];
+                if (st == kBaldurNativeScreenLockOn) {
+                    if (!managedOff) {
+                        [[NSUserDefaults standardUserDefaults] setObject:tokStr forKey:@"BaldurSavedNativeScreenLockDelay"];
+                    }
+                    [s requestRootPowerAction:@"screenlock-off"];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)),
+                                   dispatch_get_main_queue(), ^{
+                        [weakSelf recheckNativeScreenLockStatusWithSeq:seq expectOff:YES retryAction:@"screenlock-off"];
+                    });
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2800 * NSEC_PER_MSEC)),
+                                   dispatch_get_main_queue(), ^{
+                        [weakSelf recheckNativeScreenLockStatusWithSeq:seq expectOff:YES retryAction:nil];
+                    });
+                }
+            } else if (managedOff) {
+                [s writeUserScreensaverPasswordPref:YES];
+                NSString *restore = savedDelay;
+                if (!baldur_validate_screenlock_mode_arg(restore.UTF8String, NULL) ||
+                    [restore isEqualToString:@"off"]) {
+                    restore = @"immediate";
+                }
+                [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"BaldurManagedNativeScreenLockOff"];
+                if (st == kBaldurNativeScreenLockOff) {
+                    NSString *cmd = [NSString stringWithFormat:@"screenlock-restore:%@", restore];
+                    [s requestRootPowerAction:cmd];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1400 * NSEC_PER_MSEC)),
+                                   dispatch_get_main_queue(), ^{
+                        [weakSelf recheckNativeScreenLockStatusWithSeq:seq expectOff:NO retryAction:nil];
+                    });
+                }
+            }
+        });
+    });
+}
+
+- (void)promptDisableNativeScreenLock {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"关闭 macOS 原生息屏锁屏";
+        alert.informativeText = @"启用 PIN / 手势触控解锁时，需关闭系统自带的息屏密码锁定，否则唤醒后会先要求输入系统密码。请输入当前账户的系统密码以一次性关闭：";
+        NSSecureTextField *pwField = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+        pwField.placeholderString = @"macOS 登录密码";
+        alert.accessoryView = pwField;
+        [alert addButtonWithTitle:@"关闭系统锁屏"];
+        [alert addButtonWithTitle:@"打开系统设置"];
+        [alert addButtonWithTitle:@"取消"];
+        alert.window.level = NSPopUpMenuWindowLevel + 4;
+        [alert layout];
+        [alert.window setInitialFirstResponder:pwField];
+
+        NSModalResponse resp = [alert runModal];
+        if (resp == NSAlertSecondButtonReturn) {
+            NSURL *u = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"];
+            if (u) [[NSWorkspace sharedWorkspace] openURL:u];
+            return;
+        }
+        if (resp != NSAlertFirstButtonReturn) return;
+
+        NSString *pw = pwField.stringValue ?: @"";
+        pwField.stringValue = @"";
+        if (!pw.length) return;
+
+        if (!s->_screenLockQueue) s->_screenLockQueue = dispatch_queue_create("org.baldur.osk.screenlock", DISPATCH_QUEUE_SERIAL);
+        uint64_t seq = ++s->_screenLockSyncSeq;
+        dispatch_async(s->_screenLockQueue, ^{
+            NSString *errMsg = nil;
+            BOOL ok = NO;
+            if (baldurVerifySystemPasswordSync(pw, &errMsg)) {
+                char buf[256];
+                if ([pw getCString:buf maxLength:sizeof(buf) encoding:NSUTF8StringEncoding]) {
+                    ok = baldurRunSysadminctlScreenLockWithPassword(getuid(), NO, "off", buf);
+                    baldur_secure_zero(buf, sizeof(buf));
+                }
+                if (!ok) errMsg = @"无法修改系统锁屏设置，请前往系统设置→锁定屏幕改为「从不」";
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                BaldurOskApp *s2 = weakSelf;
+                if (!s2) return;
+                if (ok) {
+                    [s2 writeUserScreensaverPasswordPref:NO];
+                    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"BaldurManagedNativeScreenLockOff"];
+                    if (s2->_screenLockSyncSeq == seq) {
+                        s2->_nativeScreenLockState = kBaldurNativeScreenLockOff;
+                        s2->_nativeScreenLockImmediate = NO;
+                        [s2->_unlockSetup updateNativeScreenLockStatus:NO];
+                    }
+                    [s2 showRotationHud:@"已关闭系统原生息屏锁屏"
+                               subtitle:@"唤醒后将直接进入 PIN / 手势触控解锁"
+                                 symbol:@"lock.shield.fill"];
+                } else {
+                    [s2 showRotationHud:@"关闭系统锁屏失败"
+                               subtitle:(errMsg ?: @"系统密码不正确")
+                                 symbol:@"exclamationmark.triangle.fill"];
+                }
+            });
+        });
+    });
 }
 
 - (void)wakeDisplayIfAsleep {
@@ -1858,6 +2261,7 @@ static BOOL baldurApplyBypassChargeLimit(int pct) {
     }
     _unlockStore.enabled = !_unlockStore.enabled;
     [_unlockStore save];
+    [self syncSystemScreenLockPolicy];
     [self refreshControlCenter];
 }
 
@@ -2094,6 +2498,13 @@ static BOOL baldurRestartMenuEnabled(void) {
     _systemScreenLocked = locked;
     oskLog("baldur-osk: systemScreenLocked=%d source=%s", (int)locked, src ? src : "?");
     if (locked) {
+        // Native macOS Lock Screen took over: dismiss any pre-armed Touch Lock Screen so the user
+        // is NEVER forced to unlock twice (system password AND then PIN).
+        if (_lockScreen.locked) {
+            oskLog("baldur-osk: dismissing touch lock screen because native system lock screen took over");
+            [_lockScreen dismissImmediately];
+        }
+        if (_trackpadOverlay.visible) [_trackpadOverlay hide];
         [_controlCenter hide];
         [_unlockSetup close];
         // Fresh panels above the native lock screen, and force visible even if an external USB
@@ -2106,9 +2517,17 @@ static BOOL baldurRestartMenuEnabled(void) {
         [self positionPanels];
         [self showKeyboard];
     } else {
+        // User just unlocked macOS native Lock Screen with their system password; suppress any
+        // trailing wake-lock re-trigger and guarantee Touch Lock Screen is dismissed.
+        _lastSystemUnlockTime = [NSDate timeIntervalSinceReferenceDate];
+        if (_lockScreen.locked) {
+            oskLog("baldur-osk: dismissing touch lock screen after native system unlock");
+            [_lockScreen dismissImmediately];
+        }
         [self buildPanels];
         _visible = NO;
         [self positionPanels];
+        if (_trackpadMode) [_trackpadOverlay show];
         [_extKbdMonitor scheduleRescan];
         [self applyExternalKeyboardPolicy:NO];
     }
@@ -2387,7 +2806,8 @@ static BOOL baldurRestartMenuEnabled(void) {
                                                                             reason:@"follow the power key"];
     }
     if (kScreenOffSleepSec > 0) _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + kScreenOffSleepSec;
-    BOOL lock = _unlockStore.enabled && _unlockStore.lockOnWake && _unlockStore.hasConfiguredUnlock && !_lockScreen.locked;
+    BaldurLockArbitrationInput arb = [self currentLockArbitrationInput];
+    BOOL lock = baldur_should_arm_touch_lock_on_sleep(&arb) ? YES : NO;
     if (lock) [self ccTriggerLockNow];
     // The lock window's 0.16 s fade ends before the display sleeps, so the desktop does not show at the next press.
     __weak typeof(self) weakSelf = self;
@@ -2690,26 +3110,27 @@ static BOOL baldurRestartMenuEnabled(void) {
         return;
     }
 
-    // Keep ByHost legacy screensaver password lock disabled in Aqua so Touch Lock Screen (or unlocked wake) owns wake UX
-    CFPreferencesSetValue(CFSTR("askForPassword"), (__bridge CFNumberRef)@(0),
-                          CFSTR("com.apple.screensaver"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
-    CFPreferencesSetValue(CFSTR("idleTime"), (__bridge CFNumberRef)@(0),
-                          CFSTR("com.apple.screensaver"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
-    CFPreferencesSynchronize(CFSTR("com.apple.screensaver"), kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
-
+    _nativeScreenLockState = kBaldurNativeScreenLockUnknown;
     _unlockStore = [[BaldurUnlockStore alloc] init];
     _lockScreen = [[BaldurLockScreenController alloc] initWithStore:_unlockStore];
     _lockScreen.onLockStateChanged = ^(BOOL locked) {
         BaldurOskApp *s = weakSelf;
         if (!s) return;
-        if (!locked) {
+        if (!locked && !s->_systemScreenLocked) {
             [s positionPanels];
             if (s->_trackpadMode) [s->_trackpadOverlay show];
         }
     };
     _unlockSetup = [[BaldurUnlockSetupController alloc] initWithStore:_unlockStore];
-    _unlockSetup.onConfigChanged = ^{ [weakSelf refreshControlCenter]; };
+    _unlockSetup.onConfigChanged = ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        [s syncSystemScreenLockPolicy];
+        [s refreshControlCenter];
+    };
     _unlockSetup.onTestLockRequested = ^{ [weakSelf ccTriggerLockNow]; };
+    _unlockSetup.onDisableNativeScreenLockRequested = ^{ [weakSelf promptDisableNativeScreenLock]; };
+    [self syncSystemScreenLockPolicy];
 
     _trackpadOverlay = [[BaldurTrackpadOverlayController alloc] init];
     _trackpadOverlay.onClosed = ^{
@@ -2819,9 +3240,9 @@ static BOOL baldurRestartMenuEnabled(void) {
         if (!s) return;
         s->_displayAsleep = YES;
         oskLog("baldur-osk: sleep event=%s", n.name.UTF8String);
-        // Pre-lock BEFORE sleep when Touch Lock Screen is enabled -> zero desktop flash on wake!
-        if (s->_unlockStore.enabled && s->_unlockStore.lockOnWake &&
-            s->_unlockStore.hasConfiguredUnlock && !s->_lockScreen.locked) {
+        // Pre-lock BEFORE sleep when Touch Lock Screen owns wake -> zero desktop flash on wake!
+        BaldurLockArbitrationInput arb = [s currentLockArbitrationInput];
+        if (baldur_should_arm_touch_lock_on_sleep(&arb)) {
             [s ccTriggerLockNow];
         }
     };
@@ -2831,9 +3252,14 @@ static BOOL baldurRestartMenuEnabled(void) {
         s->_displayAsleep = NO;
         s->_lastWakeTime = [NSDate timeIntervalSinceReferenceDate];
         oskLog("baldur-osk: wake event=%s", n.name.UTF8String);
-        if (s->_unlockStore.enabled && s->_unlockStore.lockOnWake &&
-            s->_unlockStore.hasConfiguredUnlock && !s->_lockScreen.locked) {
-            [s ccTriggerLockNow];
+        if (baldurIsSystemScreenLocked()) {
+            [s handleSystemScreenLockChanged:YES source:"wake_locked"];
+            [s showKeyboard];
+        } else {
+            BaldurLockArbitrationInput arb = [s currentLockArbitrationInput];
+            if (baldur_should_arm_touch_lock_on_wake(&arb)) {
+                [s ccTriggerLockNow];
+            }
         }
         // Re-verify external USB keyboard presence after S2idle wake
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC)),
@@ -2906,6 +3332,111 @@ static int baldurRunNativeUfsSlotA(int32_t op, const char *modeName) {
     return (rc == kIOReturnSuccess) ? 0 : 1;
 }
 
+// -----------------------------------------------------------------------------
+// Root CLI Helper for Native macOS ScreenLock Sync (--root-screenlock <mode>)
+// Invoked by com.baldur.power-helper (uid=0) when Touch Unlock is enabled/disabled.
+// Resolves active console user's verifiable credential from root-only /private/etc/kcpassword
+// (or default "baldur" password if unchanged), feeds it over a PTY to `sysadminctl -password -`
+// (never in argv), and wipes all secret buffers immediately.
+// -----------------------------------------------------------------------------
+static BOOL baldurResolveConsoleUser(uid_t *uidOut, char *nameOut, size_t nameCap) {
+    struct stat cst;
+    if (stat("/dev/console", &cst) == 0 && cst.st_uid >= 501) {
+        struct passwd *pw = getpwuid(cst.st_uid);
+        if (pw && pw->pw_name && pw->pw_name[0]) {
+            if (uidOut) *uidOut = pw->pw_uid;
+            if (nameOut && nameCap > 0) strlcpy(nameOut, pw->pw_name, nameCap);
+            return YES;
+        }
+    }
+    NSDictionary *lw = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/com.apple.loginwindow.plist"];
+    NSString *autoUser = [lw[@"autoLoginUser"] isKindOfClass:[NSString class]] ? lw[@"autoLoginUser"] : nil;
+    if (autoUser.length > 0) {
+        struct passwd *pw = getpwnam(autoUser.UTF8String);
+        if (pw && pw->pw_uid >= 501) {
+            if (uidOut) *uidOut = pw->pw_uid;
+            if (nameOut && nameCap > 0) strlcpy(nameOut, pw->pw_name, nameCap);
+            return YES;
+        }
+    }
+    struct passwd *defPw = getpwnam("baldur");
+    if (defPw && defPw->pw_uid >= 501) {
+        if (uidOut) *uidOut = defPw->pw_uid;
+        if (nameOut && nameCap > 0) strlcpy(nameOut, defPw->pw_name, nameCap);
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL baldurReadKcPassword(char *out, size_t outCap) {
+    if (!out || outCap < 2) return NO;
+    struct stat st;
+    if (lstat("/private/etc/kcpassword", &st) != 0) return NO;
+    if (!S_ISREG(st.st_mode) || st.st_uid != 0 || st.st_size <= 0 || st.st_size > 1024) return NO;
+    int fd = open("/private/etc/kcpassword", O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return NO;
+    uint8_t enc[1024];
+    ssize_t n = read(fd, enc, (size_t)st.st_size);
+    close(fd);
+    BOOL ok = (n > 0) && baldur_kcpassword_decode(enc, (size_t)n, out, outCap);
+    baldur_secure_zero(enc, sizeof(enc));
+    return ok;
+}
+
+static int baldurRunRootScreenLock(const char *modeArg) {
+    if (getuid() != 0) {
+        fprintf(stderr, "baldur-osk --root-screenlock: root required\n");
+        return 2;
+    }
+    if (!baldur_validate_screenlock_mode_arg(modeArg, NULL)) {
+        fprintf(stderr, "baldur-osk --root-screenlock: invalid mode '%s'\n", modeArg ? modeArg : "(null)");
+        return 2;
+    }
+    uid_t uid = 0;
+    char user[128] = {0};
+    if (!baldurResolveConsoleUser(&uid, user, sizeof(user))) {
+        oskLog("baldur-osk --root-screenlock: could not resolve console user");
+        return 3;
+    }
+
+    bool immBefore = false;
+    BaldurNativeScreenLockState before = baldurQueryNativeScreenLockStatus(uid, YES, &immBefore, NULL, 0);
+    if (strcmp(modeArg, "off") == 0 && before == kBaldurNativeScreenLockOff) {
+        oskLog("baldur-osk --root-screenlock: already off for uid=%u (%s)", (unsigned)uid, user);
+        return 0;
+    }
+
+    NSString *userNs = [NSString stringWithUTF8String:user];
+    char pwBuf[256];
+    memset(pwBuf, 0, sizeof(pwBuf));
+    BOOL haveCred = NO;
+
+    if (baldurReadKcPassword(pwBuf, sizeof(pwBuf))) {
+        NSString *cand = [NSString stringWithUTF8String:pwBuf];
+        if (cand.length > 0 && baldurVerifySystemPasswordForUserSync(userNs, cand, NULL)) {
+            haveCred = YES;
+        } else {
+            baldur_secure_zero(pwBuf, sizeof(pwBuf));
+        }
+    }
+    if (!haveCred && strcmp(user, "baldur") == 0) {
+        if (baldurVerifySystemPasswordForUserSync(userNs, @"baldur", NULL)) {
+            strlcpy(pwBuf, "baldur", sizeof(pwBuf));
+            haveCred = YES;
+        }
+    }
+    if (!haveCred) {
+        oskLog("baldur-osk --root-screenlock %s: no verifiable credential for uid=%u (%s)",
+               modeArg, (unsigned)uid, user);
+        return 4;
+    }
+
+    BOOL ok = baldurRunSysadminctlScreenLockWithPassword(uid, YES, modeArg, pwBuf);
+    baldur_secure_zero(pwBuf, sizeof(pwBuf));
+    oskLog("baldur-osk --root-screenlock %s uid=%u (%s) ok=%d", modeArg, (unsigned)uid, user, (int)ok);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, const char *argv[]) {
     if (argc >= 2 && argv[1]) {
         if (strcmp(argv[1], "--force-slot-a") == 0) {
@@ -2920,6 +3451,11 @@ int main(int argc, const char *argv[]) {
             sync();
             execl("/sbin/reboot", "reboot", (char *)NULL);
             return 1;
+        }
+        if (strcmp(argv[1], "--root-screenlock") == 0 && argc >= 3 && argv[2]) {
+            @autoreleasepool {
+                return baldurRunRootScreenLock(argv[2]);
+            }
         }
     }
     @autoreleasepool {

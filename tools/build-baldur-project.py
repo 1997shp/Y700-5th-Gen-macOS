@@ -335,13 +335,21 @@ if [ ! -f /private/var/db/.baldur_screenlock_restored_v1 ]; then
     _had_dis=$(/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow DisableScreenLock 2>/dev/null || echo "")
     /usr/bin/defaults delete /Library/Preferences/com.apple.loginwindow DisableScreenLock 2>/dev/null || :
     /usr/bin/defaults delete /Library/Preferences/com.apple.loginwindow DisableScreenLockImmediate 2>/dev/null || :
-    /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver askForPassword -int 1 2>/dev/null || :
-    /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver askForPasswordDelay -int 0 2>/dev/null || :
-    /usr/sbin/chown {UID}:{GID} /Users/{USER}/Library/Preferences/com.apple.screensaver.plist 2>/dev/null || :
-    /bin/launchctl asuser {UID} /usr/bin/defaults -currentHost write com.apple.screensaver askForPassword -int 1 2>/dev/null || :
-    /bin/launchctl asuser {UID} /usr/bin/defaults -currentHost write com.apple.screensaver askForPasswordDelay -int 0 2>/dev/null || :
-    if /usr/bin/dscl . -authonly {USER} {PASSWORD.decode()} >/dev/null 2>&1; then
-        /bin/launchctl asuser {UID} /usr/sbin/sysadminctl -screenLock immediate -password {PASSWORD.decode()} >/dev/null 2>&1 || :
+    _touch_unlock_on=0
+    _unlock_json="/Users/{USER}/Library/Application Support/org.baldur.osk/unlock.json"
+    if [ -f "$_unlock_json" ] && /usr/bin/grep -q '"enabled"[[:space:]]*:[[:space:]]*true' "$_unlock_json" 2>/dev/null && \
+       ! /usr/bin/grep -q '"lockOnWake"[[:space:]]*:[[:space:]]*false' "$_unlock_json" 2>/dev/null; then
+        _touch_unlock_on=1
+    fi
+    if [ "$_touch_unlock_on" = 0 ]; then
+        /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver askForPassword -int 1 2>/dev/null || :
+        /usr/bin/defaults write /Users/{USER}/Library/Preferences/com.apple.screensaver askForPasswordDelay -int 0 2>/dev/null || :
+        /usr/sbin/chown {UID}:{GID} /Users/{USER}/Library/Preferences/com.apple.screensaver.plist 2>/dev/null || :
+        /bin/launchctl asuser {UID} /usr/bin/defaults -currentHost write com.apple.screensaver askForPassword -int 1 2>/dev/null || :
+        /bin/launchctl asuser {UID} /usr/bin/defaults -currentHost write com.apple.screensaver askForPasswordDelay -int 0 2>/dev/null || :
+        if /usr/bin/dscl . -authonly {USER} {PASSWORD.decode()} >/dev/null 2>&1; then
+            /bin/launchctl asuser {UID} /usr/sbin/sysadminctl -screenLock immediate -password {PASSWORD.decode()} >/dev/null 2>&1 || :
+        fi
     fi
     /usr/bin/touch /private/var/db/.baldur_screenlock_restored_v1 2>/dev/null || :
     say "restored native screen lock on display sleep (prev DisableScreenLock=$_had_dis)"
@@ -571,6 +579,25 @@ if [ -f /tmp/baldur-power-req ] && [ ! -L /tmp/baldur-power-req ]; then
         shutdown)
             /bin/sync
             /sbin/shutdown -h now
+            ;;
+        screenlock-off)
+            if [ ! -L /tmp/baldur-osk-0.log ]; then
+                /opt/baldur/libexec/baldur-osk --root-screenlock off >>/tmp/baldur-osk-0.log 2>&1 || :
+            else
+                /opt/baldur/libexec/baldur-osk --root-screenlock off >/dev/null 2>&1 || :
+            fi
+            ;;
+        screenlock-restore:*)
+            _sl_mode="${act#screenlock-restore:}"
+            case "$_sl_mode" in
+                immediate|[0-9]|[0-9][0-9]|[0-9][0-9][0-9]|[0-9][0-9][0-9][0-9]|[0-9][0-9][0-9][0-9][0-9])
+                    if [ ! -L /tmp/baldur-osk-0.log ]; then
+                        /opt/baldur/libexec/baldur-osk --root-screenlock "$_sl_mode" >>/tmp/baldur-osk-0.log 2>&1 || :
+                    else
+                        /opt/baldur/libexec/baldur-osk --root-screenlock "$_sl_mode" >/dev/null 2>&1 || :
+                    fi
+                    ;;
+            esac
             ;;
     esac
 fi
