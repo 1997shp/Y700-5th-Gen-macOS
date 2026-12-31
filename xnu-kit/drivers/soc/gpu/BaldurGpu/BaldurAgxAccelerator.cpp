@@ -209,12 +209,17 @@ extern "C" {
 bool opd2515_gpu_agx_up(void);
 void opd2515_gpu_agx_status(uint32_t * lost, uint32_t * back, uint32_t * issued, uint32_t * retired);
 int opd2515_gpu_wait(uint32_t fence, uint32_t ms);
+IOReturn baldur_gpu_set_ceiling(uintptr_t client, uintptr_t khz);
 }
 
 IOReturn
 AGXAccelerator::callPlatformFunction(const OSSymbol * functionName, bool waitForFunction,
     void * param1, void * param2, void * param3, void * param4)
 {
+	if (functionName && functionName->isEqualTo("sm8750-gpu-ceiling")) {
+		return baldur_gpu_set_ceiling(reinterpret_cast<uintptr_t>(param2),
+		    reinterpret_cast<uintptr_t>(param1));
+	}
 	if (functionName && functionName->isEqualTo("native-adreno-fences")) {
 		if (!param1 || !param2) {
 			return kIOReturnBadArgument;
@@ -6056,6 +6061,8 @@ class Sm8750Gpu : public IOService {
 public:
 	IOService *probe(IOService *provider, SInt32 *score) override;
 	bool start(IOService *provider) override;
+	IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+	    void *param1, void *param2, void *param3, void *param4) override;
 };
 
 OSDefineMetaClassAndStructors(Sm8750Gpu, IOService)
@@ -6077,6 +6084,8 @@ bool Sm8750Gpu::start(IOService *provider)
 	static bool started = false;
 	if (started) return true;
 	started = true;
+	setProperty("sm8750-gpu-ceiling-clients", opd2515_power::kGpuCeilingClients, 32);
+	registerService();
 	uint32_t gp = 0, soft = 0;
 	PE_parse_boot_argn("gpuprobe", &gp, sizeof(gp));
 	PE_parse_boot_argn("baldur-soft-metal", &soft, sizeof(soft));
@@ -6088,6 +6097,16 @@ bool Sm8750Gpu::start(IOService *provider)
 		(void)opd2515_agx_publish("baldur-soft-metal");
 	}
 	return true;
+}
+
+IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+    void *param1, void *param2, void *param3, void *param4)
+{
+	if (functionName && functionName->isEqualTo("sm8750-gpu-ceiling")) {
+		return baldur_gpu_set_ceiling(reinterpret_cast<uintptr_t>(param2),
+		    reinterpret_cast<uintptr_t>(param1));
+	}
+	return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
 
 #endif /* XNU_TARGET_OS_OSX */

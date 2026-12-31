@@ -583,6 +583,13 @@ void testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp()
         CHECK(tr.domainInteractiveFloorKhz(0x3FULL, t) == 0u);
         t += 3000ULL * kUs;
     }
+
+    // 3. Newly spawned thread (stamp == 0) starts at 25% util (kUtilOne / 4 -> ~31.25% max clock, not 62.5%).
+    governor::ThreadLoad fresh{};
+    tr.contextSwitch(2, t, nullptr, &fresh, minKhz, maxKhz, false);
+    CHECK(fresh.util == governor::kUtilOne / 4 && fresh.fiUtil == governor::kUtilOne / 4);
+    const uint32_t freshReq = tr.domainDemandKhz(1ULL << 2, t, minKhz, maxKhz);
+    CHECK(freshReq <= (maxKhz * 32u) / 100u);
 }
 
 #include "registered_callbacks.inc"
