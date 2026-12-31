@@ -1,5 +1,36 @@
 # 更新日志 (Changelog)
 
+## [v0.2.30] - 2026-12-31
+
+> 合入社区 PR #62–#73、#75、#76，新增 **12 GB / 16 GB 完整 ESP 默认内置中英双语启动菜单（`BaldurBootGui.efi`）**、**QQ 软件 ANGLE（SwiftShader）兼容启动器**、**预览（Preview.app）CoreImage Metal 垫片**、**触屏点按菜单修复**、**AppleSMC 只读温度桥接**与**全栈驱动安全/性能加固**，并修复 **KernelSU 旧版 HIDL `bootctl` 导致 Android 16 纯 AIDL 机型切槽拒写**的问题。**无需重刷 `boot_b` UEFI，仅需更新 `macos_esp`**；启动异常重启即自动回退 Android。
+
+### 重点更新
+- **12 GB / 16 GB 完整 ESP 默认内置中英双语图形启动菜单（PR #73 / #75，感谢 `@q980516-cmd`、`@peiban666`）**：
+  - 完整镜像默认内置 `BaldurButtonsDxe.efi` + `BaldurBootGui.efi`（支持 13-bit SPMI v8 PPID 与 Bus0 范围校验）+ `menu_assets.rgb` + `baldur_pref.cfg`（`TB323FU-SDAM2-v1`）与 `baldur-menu=1`，UniXNU 设为零等待单入口避免重复选择；首次进入菜单默认选中 Android，8 秒内按音量键选 macOS、短按电源键确认。
+- **macOS 应用兼容性与触屏体验增强（`tools/baldur-compat-fix.sh` / `tools/baldur-qq-compat.sh`）**：
+  - **QQ 渲染兼容启动器（`/opt/baldur/bin/baldur-qq`）**：以 Chromium/Electron 软件 ANGLE（SwiftShader）参数启动 `/Applications/QQ.app`，解决 QQ 聊天列表/文字/气泡花屏与局部残缺，不破坏 QQ 签名也不影响其余应用 Metal 加速；检测到已安装 QQ 时开机自动在 `~/Applications/` 生成 `QQ 兼容启动.app`（运行时复用本机 QQ 图标）。
+  - **预览（Preview.app）CoreImage Metal 垫片**：容器目录存在时自动在 `~/Library/Containers/com.apple.Preview/Data/` 建立 `CIKernelMetalLib.h` 软链与 `CIKernelMetalLibPrivate.h` 保护头文件。
+  - **触屏点按菜单修复**：默认配置 `NSMouseEmulationPostsMouseMoved = false`（并为连连控 `com.asklink.AskLink` 保留 `true`），改善手指点按弹出菜单响应；不覆盖用户已有自定义值，可通过 `/opt/baldur/bin/baldur-compat-fix --revert-touch` 一键回退。
+  - **`NMAdrenoMetal.cache/air-v3` 分片子目录权限**：启动时对已有分片子目录一并应用 `1777`，避免 `_windowserver` 与用户态应用缓存权限冲突。
+- **修复 KernelSU 旧版 `bootctl` 在 Android 16 纯 AIDL ROM 上拒写 ESP（PR #76，感谢 `@1997shp`）**：
+  - `baldur-arm-once.sh` 在 `bootctl get-active-boot-slot` 返回非零（如 KernelSU 注入的旧版 HIDL v1.0 `/data/adb/ksu/bin/bootctl`）时自动回退至严格 AIDL `IBootControl` 查询；返回非法输出时仍严格拒写。
+
+### 合入社区 PR（#62–#73、#75–#76）
+- **PR #62** (`@q980516-cmd`): `BaldurGpu` IRQ GICD 预映射、`gStatLock` 与 Stage 4.4 UAF 修复、遥测 `WaiterScope` 与 DCVS 重同步。
+- **PR #63** (`@q980516-cmd`): SPMI v8 13-bit PPID 与 `bus0+bus1<=8192` 边界、`PmicAdc` XPU 写通道回读校验、`sm8750-thermal-profile` 与 `BaldurButtons` 硬件参数补全。
+- **PR #64** (`@q980516-cmd`): SDHC 唤醒死锁、蓝牙未开时钟 MMIO/停止 UAF、USBHost S2idle 卡死及 VideoVT/Audio/WiFi/Power 可靠性修复。
+- **PR #65** (`@q980516-cmd`): Touch `vkbdCtrl` UAF/静音竞态/休眠应答、Keyboard `waitForever`、Backlight `BaldurBacklightStep`、DPU NightShift 与 Panel/DP 生命周期修复。
+- **PR #66** (`@q980516-cmd`): 修复 `sm8750-wifi-supplicant` 与 `baldur-osk` 栈溢出、`clip-bridge` FD 竞态、移除 `dscl` 命令行密码暴露与 `sm8750-rotated` 熄屏唤醒（已重编全部用户态二进制并更新 `baldur.trustcache`）。
+- **PR #67** (`@q980516-cmd`): 完善 `board.toml`、RPMh 补丁、doctor/identity/ICC/repack/set-hz 及 30 项宿主机单元测试。
+- **PR #68 / #69** (`@eya46`): Status Trio 逐键回退 `AppleSmartBattery` 功耗读取，新增只读 `AppleSMC` 温度桥接接口（`BaldurSmcBridge`）。
+- **PR #70 / #71 / #72** (`@q980516-cmd`): `GopCompose` RGB10/混合向量化、`WifiCe`/`WifiDp` 批处理、`BaldurMetalGL` 16 MiB GLIR 工作线程复用（已补充 `callMu` 并发锁加固）、`firstboot.sh` 改为事件驱动 `WatchPaths` 与 `baldur-airdrop-coexist.sh` 零空闲 fork 优化（已修正 `ioreg` 布尔值匹配）。
+- **PR #73 / #75 / #76** (`@q980516-cmd` / `@peiban666` / `@1997shp`): 双语启动菜单 SPMI v8/initrd 加固、完整 ESP 默认内置双语菜单、KernelSU 旧版 `bootctl` 回退 AIDL。
+
+### 刷机说明（12 GB / 16 GB 双内存版本）
+- **仅需通过 Android Root 更新 `macos_esp`（`boot_b` UEFI 无需重刷）**，同时建议更新 Android 端 `baldur-arm-once.sh`：
+  - 16 GB 机型：`baldur-macos-esp-16gb.img.gz`（SHA-256 `72329f66ca5ceefbee70c4967b57083616e4bb4a428965c23678a3cfc2994686`）
+  - 12 GB 机型：`baldur-macos-esp-12gb.img.gz`（SHA-256 `b60b32605fe674cab07fce945304b5420a29a27ff09ece877a8ba8581868cfde`）
+
 ## [v0.2.29] - 2026-12-31
 
 > **紧急热修复（取代 `v0.2.28`）**：修复 `v0.2.28` 进 macOS 后全黑屏、`NativeGopBeam` 缺失、刷新率跌回 60 Hz 与 `WindowServer` `mSubmitManifestFlex` `kIOReturnBusy` 回归。保留 `v0.2.28` 全部 PR #53–#61 及 Issue #27 修复；无需重刷 `boot_b` UEFI，启动异常重启即自动回退 Android。
