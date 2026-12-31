@@ -979,6 +979,11 @@ void shellThread(void *, wait_result_t)
        kq == 0 ? ", poll and kqueue" : " only (cdevsw_setkqueueok refused)");
 }
 
+volatile uint32_t gDevicePort = 1u;
+volatile bool gDevicePortChanged = false;
+
+void usbcPublished(void *, void *, IOService *, IONotifier *) { gWake.kick(); }
+
 // ------------------------------------------------------------------------------------------------------- the gadget's Hal
 struct KernelHal {
   uint32_t rd(uint32_t off) { return coreRd(off); }
@@ -1078,11 +1083,13 @@ struct KernelHal {
       }
     }
   }
-  // BaldurPower's word (UsbcPresence), on IOResources once its worker runs: until then, and without it, nothing is known.
+  // BaldurPower's word (UsbcPresence / UsbcPresence2): watches the connector currently routed to Device mode.
   bool usbcEmpty(uint32_t *detaches)
   {
-    uint32_t w;
-    baldurpower::UsbcPresence::read(&w);
+    const uint8_t activePort = sanitizeDevicePort(__atomic_load_n(&gDevicePort, __ATOMIC_ACQUIRE));
+    baldurpower::UsbcPort *const port = baldurpower::UsbcPort::findPort(activePort);
+    if (port) port->follow(&gWake.gen);
+    const uint32_t w = port ? port->read() : 0u;
     *detaches = baldurpower::UsbcPresence::detaches(w);
     return baldurpower::UsbcPresence::empty(w);
   }
@@ -2621,6 +2628,11 @@ void usbThread(void *prepared, wait_result_t)
     const unsigned events = gGadget.poll();
     const bool moved = logPump();
     gGadget.pump();
+    if (__atomic_exchange_n(&gDevicePortChanged, false, __ATOMIC_ACQ_REL)) {
+      uint32_t curDetaches = 0;
+      (void)gHal.usbcEmpty(&curDetaches);
+      gGadget.resetPortWatch(curDetaches);
+    }
     gGadget.tick();
     if (gSleep.state() == SleepState::awake) {   // the controller recovery (USB-WEDGE.md) and its test hook
       if (gWedgeSimAtMs && nowNs() / 1000000 >= gWedgeSimAtMs) {
@@ -2679,9 +2691,13 @@ void usbThread(void *prepared, wait_result_t)
     a.linkState = dwc3::dstsLinkState(gHal.rd(dwc3::DSTS));
     a.sinceActivityMs = now - lastActivity;
     a.sinceEventMs = now - lastEvent;
+    {
+      uint32_t idleDetaches = 0;
+      a.usbcEmpty = gHal.usbcEmpty(&idleDetaches);
+    }
     gTier = usbTier(a);
     ++passes[unsigned(gTier)];
-    const uint32_t period = periodMs(gTier, gIrqMode && !kept ? kIrqPeriods : kPolledPeriods);
+    const uint32_t period = idlePeriodMs(a, gIrqMode && !kept);
     if (gIrqMode && !kept) {   // unmask: events already pending raise the line at once
       gHal.wr(dwc3::GEVNTSIZ, Layout::kEventBytes);
       gHal.barrier();
@@ -2958,6 +2974,19 @@ IOReturn Sm8750Dwc3::callPlatformFunction(const OSSymbol *functionName, bool wai
     info->net = __atomic_load_n(&gDomainNet, __ATOMIC_ACQUIRE) != 0;
     return identityVerify() ? kIOReturnSuccess : kIOReturnNotReady;
   }
+  if (functionName && functionName->isEqualTo(kDevicePortFunction)) {
+    const uint8_t nextPort = sanitizeDevicePort(uint32_t(uintptr_t(param1)));
+    const uint8_t prevPort = sanitizeDevicePort(__atomic_exchange_n(&gDevicePort, uint32_t(nextPort), __ATOMIC_ACQ_REL));
+    if (prevPort != nextPort) {
+      if (baldurpower::UsbcPort *oldP = baldurpower::UsbcPort::findPort(prevPort)) oldP->follow(nullptr);
+      __atomic_store_n(&gDevicePortChanged, true, __ATOMIC_RELEASE);
+      setProperty("sm8750-usb-device-port", uint64_t(nextPort), 32);
+      note("hand-off: device port switched %u -> %u (watching %s)", prevPort, nextPort,
+           nextPort == 2 ? baldurpower::UsbcPresence::kResource2 : baldurpower::UsbcPresence::kResource);
+      gWake.kick();
+    }
+    return kIOReturnSuccess;
+  }
   if (!functionName || !functionName->isEqualTo(kHandoffFunction))
     return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
   uint32_t *state = static_cast<uint32_t *>(param2);
@@ -3126,6 +3155,17 @@ bool Sm8750Dwc3::start(IOService *provider)
   if (gArgs.handoff) {
     note("hand-off: sm8750-usb-handoff=1: Sm8750UsbHost may borrow the controller for host mode (released and reclaimed on its ask)");
     if (!gArgs.hid && !gArgs.net) registerService();   // the HID and network paths registered it already
+  }
+  const uint32_t initDevicePort = (gArgs.baldur && gArgs.usbPort == 1) ? 2u : 1u;
+  __atomic_store_n(&gDevicePort, initDevicePort, __ATOMIC_RELEASE);
+  setProperty("sm8750-usb-device-port", uint64_t(initDevicePort), 32);
+  if (OSDictionary *matching = IOService::resourceMatching(baldurpower::UsbcPresence::kResource)) {
+    IOService::addMatchingNotification(gIOPublishNotification, matching, usbcPublished, nullptr);
+    matching->release();
+  }
+  if (OSDictionary *matching2 = IOService::resourceMatching(baldurpower::UsbcPresence::kResource2)) {
+    IOService::addMatchingNotification(gIOPublishNotification, matching2, usbcPublished, nullptr);
+    matching2->release();
   }
   if (kernel_thread_start(usbThread, prepare ? &gColdLast : nullptr, &thread) != KERN_SUCCESS) { stage(-8, "USB thread"); return true; }
   thread_deallocate(thread);
