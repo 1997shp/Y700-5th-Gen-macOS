@@ -52,12 +52,16 @@ sysctl_val() {
 
 redact_stream() {
   # Strip MAC addresses, IPv4 addresses, serial-like properties, and SSIDs before bundling.
+  # Avoid GNU-only \b word boundaries so macOS BSD sed redacts IPv4 addresses reliably.
   sed -E \
     -e 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/XX:XX:XX:XX:XX:XX/g' \
-    -e 's/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/X.X.X.X/g' \
+    -e 's/(^|[^0-9.])([0-9]{1,3}\.){3}[0-9]{1,3}([^0-9.]|$)/\1X.X.X.X\3/g' \
+    -e 's/(^|[^0-9.])([0-9]{1,3}\.){3}[0-9]{1,3}([^0-9.]|$)/\1X.X.X.X\3/g' \
     -e 's/("IOPlatformSerialNumber" = )"[^"]*"/\1"<REDACTED>"/g' \
     -e 's/("IOPlatformUUID" = )"[^"]*"/\1"<REDACTED>"/g' \
-    -e 's/("Serial" = )"[^"]*"/\1"<REDACTED>"/g'
+    -e 's/("Serial" = )"[^"]*"/\1"<REDACTED>"/g' \
+    -e 's/("?(SSID|ssid|sm8750-wifi-ssid|BSSID|bssid)"?[[:space:]]*[:=][[:space:]]*)"[^"]*"/\1"<REDACTED>"/g' \
+    -e 's/([[:space:]]SSID:[[:space:]]*).*/\1<REDACTED>/g'
 }
 
 generate_report() {

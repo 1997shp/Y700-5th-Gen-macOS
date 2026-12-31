@@ -171,4 +171,68 @@ if [ -f "$ROOT/tools/baldur-power-policy/tests/test_power_policy.cpp" ]; then
   '
 fi
 
+# 11. Recently added PR #47 / #58–#61 driver host tests & tooling tests
+if [ -f drivers/common/platform/tests/physical_memory_host.cpp ]; then
+  run_test "platform-physical-memory" bash -c '
+    "$CXX" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+      -Idrivers/common/platform \
+      drivers/common/platform/tests/physical_memory_host.cpp -o "$OUT/t_phys_mem"
+    "$OUT/t_phys_mem"
+  '
+fi
+if [ -f drivers/soc/audio/tests/audio_sleep_guard_host.cpp ]; then
+  run_test "audio-sleep-guard" bash -c '
+    "$CXX" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+      -Idrivers/soc/audio \
+      drivers/soc/audio/tests/audio_sleep_guard_host.cpp -o "$OUT/t_audio_sleep"
+    "$OUT/t_audio_sleep"
+  '
+fi
+if [ -f drivers/soc/audio/tests/audio_idle_guard_host.cpp ]; then
+  run_test "audio-idle-guard" bash -c '
+    "$CXX" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+      -Idrivers/soc/audio \
+      drivers/soc/audio/tests/audio_idle_guard_host.cpp -o "$OUT/t_audio_idle"
+    "$OUT/t_audio_idle"
+  '
+fi
+if [ -f drivers/soc/audio/tests/audio_channel_swap_host.cpp ]; then
+  run_test "audio-channel-swap" bash -c '
+    "$CXX" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+      -Idrivers/soc/audio \
+      drivers/soc/audio/tests/audio_channel_swap_host.cpp -o "$OUT/t_audio_swap"
+    "$OUT/t_audio_swap"
+  '
+fi
+if [ -f drivers/soc/display/BaldurPanel/tests/panel_health_watch_host.cpp ]; then
+  run_test "baldur-panel-health-watch" bash -c '
+    "$CXX" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+      -Idrivers/soc/display/BaldurPanel \
+      drivers/soc/display/BaldurPanel/tests/panel_health_watch_host.cpp -o "$OUT/t_panel_watch"
+    "$OUT/t_panel_watch"
+  '
+fi
+if [ -f drivers/soc/display/NativeGopDisplay/tests/display_orient_plan_host.cpp ]; then
+  run_test "display-orient-plan" bash -c '
+    "$CXX" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+      -Idrivers/soc/display/NativeGopDisplay \
+      drivers/soc/display/NativeGopDisplay/tests/display_orient_plan_host.cpp -o "$OUT/t_disp_orient"
+    "$OUT/t_disp_orient"
+  '
+fi
+if [ -f "$ROOT/tools/tests/test_repack_baldur_boot.py" ]; then
+  run_test "repack-baldur-boot" python3 "$ROOT/tools/tests/test_repack_baldur_boot.py"
+fi
+if [ -f "$ROOT/tools/baldur-boot-gui/tests/test_prefs.sh" ]; then
+  run_test "baldur-boot-gui-prefs" sh "$ROOT/tools/baldur-boot-gui/tests/test_prefs.sh"
+fi
+if [ -f "$ROOT/tools/baldur-osk/tests/baldur_osk_core_test.c" ]; then
+  run_test "baldur-osk-core" bash -c '
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+      -I"$ROOT/tools/baldur-osk" \
+      "$ROOT/tools/baldur-osk/tests/baldur_osk_core_test.c" -o "$OUT/t_osk_core"
+    "$OUT/t_osk_core"
+  '
+fi
+
 echo "ALL $PASS BALDUR HOST UNIT TESTS PASSED."

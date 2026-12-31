@@ -153,8 +153,11 @@ def repack_boot_image(stock: bytes, new_kernel: bytes) -> bytes:
     # Determine tail boundary: everything from tail_start to EOF (boot signature + AVB vbmeta + footer)
     # stays at its exact original byte offset inside the partition image.
     tail_start = info.total_size
-    if info.has_avb_footer and info.avb_vbmeta_offset > 0:
-        tail_start = min(tail_start, info.avb_vbmeta_offset)
+    if info.has_avb_footer:
+        tail_start = min(tail_start, info.total_size - AVB_FOOTER_SIZE)
+        if info.avb_vbmeta_offset > 0:
+            tail_start = min(tail_start, info.avb_vbmeta_offset)
+    sig_size = 0
     if info.header_version == 4:
         sig_size = struct.unpack_from("<I", stock, 1580)[0]
         if sig_size > 0:
@@ -172,8 +175,12 @@ def repack_boot_image(stock: bytes, new_kernel: bytes) -> bytes:
         )
 
     out = bytearray(stock)
-    # 1. Update kernel_size at header offset 8 (preserving all other v3/v4 header fields)
+    # 1. Update kernel_size at header offset 8 (preserving all other v3/v4 header fields;
+    #    on v4, if payload shrank and a boot signature existed at the old ramdisk_aligned_end,
+    #    clear signature_size so parsers do not read zeroed bytes as a boot signature).
     struct.pack_into("<I", out, 8, len(new_kernel))
+    if info.header_version == 4 and sig_size > 0 and new_payload_end != info.ramdisk_aligned_end:
+        struct.pack_into("<I", out, 1580, 0)
 
     # 2. Clear old kernel+ramdisk span up to max(old_end, new_end) before tail_start
     clear_end = min(tail_start, max(info.ramdisk_aligned_end, new_payload_end))
