@@ -46,7 +46,7 @@ def kcpassword_encode(pw: bytes) -> bytes:
     return bytes(b ^ key[i % len(key)] for i, b in enumerate(padded))
 
 
-def build_seed_files() -> list[tuple[Path, str, int]]:
+def build_seed_files(wifi_install: Path) -> list[tuple[Path, str, int]]:
     SEED_DIR.mkdir(parents=True, exist_ok=True)
     files: list[tuple[Path, str, int]] = []
 
@@ -815,7 +815,6 @@ exit 0
     add(nm_env_plist, "System/Library/LaunchAgents/org.baldur.nativemetal-env.plist", 0o644)
 
     # 14. WCN7860 Wi-Fi LaunchDaemons + airportd kick script (paths rewritten to /opt/baldur/libexec/)
-    wifi_install = ROOT / "build/xnu-sm8850/wifi/install"
     wifi_plists = [
         "org.baldur.wcn7860-firmware.plist",
         "org.baldur.sm8750-wifi-controls.plist",
@@ -861,6 +860,10 @@ exit 0
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
+        "--xnu-output", type=Path,
+        help="Use Wi-Fi and the required signed video service from this xnu-kit build output",
+    )
+    ap.add_argument(
         "--guest-release",
         default=os.environ.get("BALDUR_GUEST_RELEASE", DEFAULT_GUEST_RELEASE),
         help=(
@@ -871,10 +874,11 @@ def main() -> None:
     args = ap.parse_args()
     guest_release = args.guest_release
 
-    seed_files = build_seed_files()
+    xnu_output = args.xnu_output.resolve() if args.xnu_output else ROOT / "build/xnu-sm8850"
+    wifi_install = xnu_output / "wifi/install"
+    seed_files = build_seed_files(wifi_install)
 
     metal = FW / "metal-addon/GPUBundles"
-    wifi_install = ROOT / "build/xnu-sm8850/wifi/install"
     wifi_fw_dir = FW / "WCN7860" if (FW / "WCN7860").is_dir() else (XNU_KIT / "firmware/vendor/baldur/WCN7860")
     wifi_fw_names = (
         "amss20.bin",
@@ -921,13 +925,14 @@ def main() -> None:
     if video_fw.is_file():
         base_files.append((video_fw, "Library/Firmware/Sm8750Video/vpu40_2v.mbn", 0o644))
         project_mounts.append("Library/Firmware/Sm8750Video")
-    # Optional VideoToolbox sandbox plug-in (BaldurVideoService.bundle): staged into the read-only
-    # project image under System/Library/Video/Plug-Ins (union-mounted over /System/Library/Video/Plug-Ins
-    # by native_project_prepare, gated by baldur-video-plugin boot-arg). Skipped gracefully if not prebuilt.
-    video_service_candidates = (
-        FW / "video/install/System/Library/Video/Plug-Ins/BaldurVideoService.bundle",
+    # Explicit builds must stage the exact bundle used to generate the TrustCache.
+    # Standalone builds without --xnu-output can still use a pre-staged bundle or omit it.
+    bundle_path = Path("System/Library/Video/Plug-Ins/BaldurVideoService.bundle")
+    built_service = xnu_output / "utilities/install" / bundle_path
+    video_service_candidates = (built_service,) if args.xnu_output else (
+        FW / "video/install" / bundle_path,
         FW / "video/BaldurVideoService.bundle",
-        ROOT / "build/xnu-sm8850/utilities/install/System/Library/Video/Plug-Ins/BaldurVideoService.bundle",
+        built_service,
     )
     video_service = next(
         (
@@ -937,12 +942,14 @@ def main() -> None:
         ),
         None,
     )
+    if args.xnu_output and (video_service is None or not (video_service / "Contents/_CodeSignature/CodeResources").is_file()):
+        raise SystemExit(f"Missing or incomplete video service bundle: {built_service}")
     if video_service is not None:
         for src in sorted(p for p in video_service.rglob("*") if p.is_file()):
             rel = src.relative_to(video_service)
             mode = 0o755 if rel.parent.name == "MacOS" else 0o644
-            base_files.append((src, f"System/Library/Video/Plug-Ins/BaldurVideoService.bundle/{rel.as_posix()}", mode))
-        project_mounts.append("System/Library/Video/Plug-Ins")
+            base_files.append((src, (bundle_path / rel).as_posix(), mode))
+        project_mounts.append(bundle_path.parent.as_posix())
     audio_fw = FW / "audio/aw882xx_acf.bin"
     if audio_fw.is_file():
         base_files.append((audio_fw, "Library/Firmware/BaldurAudio/aw882xx_acf.bin", 0o644))

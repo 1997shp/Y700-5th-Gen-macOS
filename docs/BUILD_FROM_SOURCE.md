@@ -101,12 +101,13 @@ bash tools/build-baldur-uefi.sh --ram-gb 24   # 24GB
 
 ## 四、编译 XNU 内核集合、驱动与用户态组件
 
-### 1. 编译持久化 `kernelcollection-persistent.bin` 与 Wi-Fi / 自动旋屏守护进程
+### 1. 编译持久化 `kernelcollection-persistent.bin`、Wi-Fi、自动旋屏和视频插件
 
 ```bash
 ./xnu-kit/tools/build collection --persistent-data --output build/xnu-sm8850 --inputs ../inputs
 ./xnu-kit/tools/build wifi       --persistent-data --output build/xnu-sm8850 --inputs ../inputs
 ./xnu-kit/tools/build rotate     --persistent-data --output build/xnu-sm8850 --inputs ../inputs
+./xnu-kit/tools/build utilities  --output build/xnu-sm8850 --inputs ../inputs
 
 mkdir -p build/xnu build/baldur-fw/userland
 cp -f build/xnu-sm8850/kernelcollection-persistent.bin build/xnu/kernelcollection.bin
@@ -148,8 +149,8 @@ sys.path.insert(0, "xnu-kit/tools/build-support")
 import trustcache
 root = pathlib.Path(".")
 machos = [
-    root / "build/baldur-fw/metal-addon/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal",
-    root / "build/baldur-fw/metal-addon/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib",
+    root / "build/baldur-fw/metal-addon/GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal",
+    root / "build/xnu-sm8850/utilities/install/System/Library/Video/Plug-Ins/BaldurVideoService.bundle/Contents/MacOS/BaldurVideoService",
     root / "build/xnu-sm8850/wifi/install/usr/local/libexec/wcn7860-firmware",
     root / "build/xnu-sm8850/wifi/install/usr/local/libexec/sm8750-wifi-controls",
     root / "build/xnu-sm8850/wifi/install/usr/local/libexec/sm8750-wifi-supplicant",
@@ -168,7 +169,7 @@ PY
 python3 tools/build-baldur-camera.py
 
 # 2. 构建 Project APFS 叠加镜像 (scratch-project.img)
-PATH="$(pwd)/build/host-bin:$PATH" python3 tools/build-baldur-project.py
+PATH="$(pwd)/build/host-bin:$PATH" python3 tools/build-baldur-project.py --xnu-output build/xnu-sm8850
 
 # 3. 完整镜像默认带双语菜单，使用第三节生成的 build/uefi/BaldurButtonsDxe.efi。
 # 同步打包 12GB / 16GB / 24GB 1 GiB FAT32 macos_esp 镜像并压缩、生成 SHA-256

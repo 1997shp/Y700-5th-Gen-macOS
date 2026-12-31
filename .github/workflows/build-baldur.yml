@@ -146,7 +146,7 @@ jobs:
             > build/release/SHA256SUMS-xnu.txt
           cat build/release/SHA256SUMS-xnu.txt
 
-      - name: Build baldur-osk, TrustCache, Project APFS, and 1 GiB macos_esp
+      - name: Build video service, baldur-osk, TrustCache, Project APFS, and 1 GiB macos_esp
         if: ${{ inputs.build_target == 'full-esp' }}
         env:
           INPUTS_DIR: ${{ inputs.inputs_dir }}
@@ -165,6 +165,8 @@ jobs:
               exit 1
             fi
           done
+
+          ./xnu-kit/tools/build utilities --output "$OUTPUT_DIR" --inputs "$INPUTS_DIR"
 
           CONTAINER_IMAGE="$(python3 - <<'PY'
           import tomllib
@@ -199,6 +201,7 @@ jobs:
           out_dir = root / sys.argv[1]
           machos = [
               root / "build/baldur-fw/metal-addon/GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal",
+              out_dir / "utilities/install/System/Library/Video/Plug-Ins/BaldurVideoService.bundle/Contents/MacOS/BaldurVideoService",
               out_dir / "wifi/install/usr/local/libexec/wcn7860-firmware",
               out_dir / "wifi/install/usr/local/libexec/sm8750-wifi-controls",
               out_dir / "wifi/install/usr/local/libexec/sm8750-wifi-supplicant",
@@ -216,7 +219,7 @@ jobs:
           print(f"TrustCache updated: {len(hashes)} Mach-Os ({len(out)} bytes)")
           PY
 
-          PATH="$(pwd)/build/host-bin:$PATH" python3 tools/build-baldur-project.py
+          PATH="$(pwd)/build/host-bin:$PATH" python3 tools/build-baldur-project.py --xnu-output "$OUTPUT_DIR"
           python3 tools/pack-baldur-esp.py --ram-gb 24 --output build/esp/baldur-macos-esp-24gb.img
           python3 tools/pack-baldur-esp.py --ram-gb 16 --output build/esp/baldur-macos-esp-16gb.img
           python3 tools/pack-baldur-esp.py --ram-gb 12 --output build/esp/baldur-macos-esp-12gb.img
