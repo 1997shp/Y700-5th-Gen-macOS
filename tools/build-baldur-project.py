@@ -3,19 +3,20 @@
 """Generate baldur first-boot desktop seed files + project.toml and build scratch-project.img."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
 import plistlib
 import struct
 import subprocess
 import sys
-import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 XNU_KIT = ROOT / "xnu-kit"
 FW = ROOT / "build/baldur-fw"
 SEED_DIR = FW / "firstboot-seed"
+DEFAULT_GUEST_RELEASE = "6.14.0-29-generic"
 
 USER = "baldur"
 PASSWORD = b"baldur"
@@ -425,6 +426,7 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             echo "--- DisplayPort (Sm8750Dp) & Video (Sm8750Video / VideoToolbox) ---"
             /usr/sbin/ioreg -l -r -c Sm8750Dp -d 1 2>&1 | /usr/bin/grep -E "BaldurDp|HPD|AltMode|LaneCount|Orientation|PinAssignment|PortEvents|SBUPlanValid" | /usr/bin/head -n 80
             /usr/sbin/sysctl kern.sm8750_video_vt 2>&1 || true
+            /bin/ls -la /System/Library/Video/Plug-Ins/BaldurVideoService.bundle /private/var/ngpu/video 2>&1 || true
             /usr/sbin/ioreg -l -r -c Sm8750Video -d 1 2>&1 | /usr/bin/head -n 60
             /usr/sbin/ioreg -l -r -c AppleVideoToolboxParavirtualizationDriver -d 1 2>&1 | /usr/bin/head -n 45
             echo "--- NativeUfs Slot-A Probe (read-only) ---"
@@ -711,6 +713,18 @@ fi
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument(
+        "--guest-release",
+        default=os.environ.get("BALDUR_GUEST_RELEASE", DEFAULT_GUEST_RELEASE),
+        help=(
+            "Guest Linux kernel release passed to build_volumes.py "
+            f"(env: BALDUR_GUEST_RELEASE, default: {DEFAULT_GUEST_RELEASE})"
+        ),
+    )
+    args = ap.parse_args()
+    guest_release = args.guest_release
+
     seed_files = build_seed_files()
 
     metal = FW / "metal-addon/GPUBundles"
@@ -761,6 +775,28 @@ def main() -> None:
     if video_fw.is_file():
         base_files.append((video_fw, "Library/Firmware/Sm8750Video/vpu40_2v.mbn", 0o644))
         project_mounts.append("Library/Firmware/Sm8750Video")
+    # Optional VideoToolbox sandbox plug-in (BaldurVideoService.bundle): staged into the read-only
+    # project image under System/Library/Video/Plug-Ins (union-mounted over /System/Library/Video/Plug-Ins
+    # by native_project_prepare, gated by baldur-video-plugin boot-arg). Skipped gracefully if not prebuilt.
+    video_service_candidates = (
+        FW / "video/install/System/Library/Video/Plug-Ins/BaldurVideoService.bundle",
+        FW / "video/BaldurVideoService.bundle",
+        ROOT / "build/xnu-sm8850/utilities/install/System/Library/Video/Plug-Ins/BaldurVideoService.bundle",
+    )
+    video_service = next(
+        (
+            bundle for bundle in video_service_candidates
+            if (bundle / "Contents/MacOS/BaldurVideoService").is_file()
+            and (bundle / "Contents/Info.plist").is_file()
+        ),
+        None,
+    )
+    if video_service is not None:
+        for src in sorted(p for p in video_service.rglob("*") if p.is_file()):
+            rel = src.relative_to(video_service)
+            mode = 0o755 if rel.parent.name == "MacOS" else 0o644
+            base_files.append((src, f"System/Library/Video/Plug-Ins/BaldurVideoService.bundle/{rel.as_posix()}", mode))
+        project_mounts.append("System/Library/Video/Plug-Ins")
     audio_fw = FW / "audio/aw882xx_acf.bin"
     if audio_fw.is_file():
         base_files.append((audio_fw, "Library/Firmware/BaldurAudio/aw882xx_acf.bin", 0o644))
@@ -805,7 +841,7 @@ def main() -> None:
         p = work_dir / f
         if p.exists():
             p.unlink()
-    guest_kernel = work_dir / "tools/guest-6.14.0-29-generic/boot/vmlinuz-6.14.0-29-generic"
+    guest_kernel = work_dir / f"tools/guest-{guest_release}/boot/vmlinuz-{guest_release}"
     cmd = [
         sys.executable,
         str(XNU_KIT / "image/build_volumes.py"),
@@ -813,7 +849,7 @@ def main() -> None:
         "/tmp",
         str(work_dir),
         "--recipe", str(proj_toml),
-        "--release", "6.14.0-29-generic",
+        "--release", guest_release,
         "--kernel", str(guest_kernel),
     ]
     print("Running:", " ".join(cmd))

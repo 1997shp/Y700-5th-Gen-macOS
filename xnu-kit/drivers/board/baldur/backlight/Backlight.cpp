@@ -240,6 +240,7 @@ bool BaldurBacklight::publish(unsigned code, bool calibration) {
         !params.commit("IODisplayParameters")) return false;
     if (!calibration) return true;
     const uint32_t table[] = {lo, kPanel[(kMinLevel + kLastLevel) / 2].nits, hi};
+    const uint32_t headroom = baldurbacklight::kEdrPotentialHeadroomFixed;
     NativeProperties props(*this);
     // No force-brightness-control, as on the Apple silicon backlight nodes: brightness arrives with the
     // swap (BaldurBacklightNits), and WindowServer's sandbox allows brightness-nits only on AppleARMBacklight.
@@ -249,6 +250,7 @@ bool BaldurBacklight::publish(unsigned code, bool calibration) {
         props.commit("backlight-calibration-parameters") &&
         props.data("backlight-marketing-table", table, sizeof(table)) &&
         props.data("LmaxProduct", &table[2], sizeof(table[2])) &&
+        props.data("EDRPotentialHeadroom", &headroom, sizeof(headroom)) &&
         props.scalar("LminProduct", (table[0] + 32768) >> 16) &&
         props.scalar("LmidProduct", (table[1] + 32768) >> 16) &&
         setProperty("backlight-control", true);

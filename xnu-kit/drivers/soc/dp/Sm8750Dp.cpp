@@ -9,9 +9,11 @@
 //   baldur-dp=3 : Full QMP v8 DP PLL (qmp_v6_n4_dp_serdes_tbl, PLL_IVCO=0x07) + LINK/PIXEL0 + link training
 //                 + DP mainlink MSA/TU + optional DP P0 checkerboard TPG (`baldur-dp-tpg=1`)
 //   baldur-dp=4 : Full Level 3 + DPU 13.0 INTF0/CTL1/LM2/DMA0 external scanout (isolated from panel CTL0/INTF1/2)
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -22,13 +24,28 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
+#include <BaldurSe5Bus.h>
 #include <Sm8750AdspContract.h>
 #include <Sm8750BitI2c.h>
+#include <Sm8750SmmuLock.h>
 #include <stdint.h>
 #include <string.h>
 #include "../display/NativeGopDisplay/BeamPacer.h"   // the scan position NativeGopDisplay asks for
+#include "BaldurDpClock.h"
+#include "BaldurDpDirect.h"
 #include "BaldurDpEngine.h"
 #include "BaldurDpSleep.h"
+#include "BaldurDpSmmu.h"
+#include "BaldurDpSound.h"
+
+extern "C" task_t kernel_task;
+extern "C" void flush_dcache64(addr64_t address, unsigned bytes, int physical);
+// Shared QUP1 SE5 I2C GPIO 52/53 ownership word (BaldurSe5Bus.h; shared with BaldurRing).
+extern "C" volatile uint32_t baldur_se5_owner = 0;
+
+SYSCTL_DECL(_machdep);
 
 namespace {
 
@@ -279,10 +296,14 @@ struct BaldurKernelHal {
   {
     if (smmuReady) smmu.wr(off, v);
   }
+  bool smmuLock() const { return sm8750AppsSmmuAcquire(0x4450534Du); }
+  void smmuUnlock() const { sm8750AppsSmmuRelease(); }
 
   bool i2cReadReg(uint8_t addr, uint8_t reg, uint8_t &val)
   {
     if (!i2cReady) return false;
+    baldurse5::LockGuard se5Guard(baldurse5::kTagDp, [](unsigned ms) { IOSleep(ms); });
+    if (!se5Guard) return false;
     sda.mux();
     scl.mux();
     busyDelayUs(12);
@@ -295,6 +316,8 @@ struct BaldurKernelHal {
   bool i2cWriteReg(uint8_t addr, uint8_t reg, uint8_t val)
   {
     if (!i2cReady) return false;
+    baldurse5::LockGuard se5Guard(baldurse5::kTagDp, [](unsigned ms) { IOSleep(ms); });
+    if (!se5Guard) return false;
     const uint8_t buf[2] = {reg, val};
     sda.mux();
     scl.mux();
@@ -307,6 +330,114 @@ struct BaldurKernelHal {
 
   void delayUs(unsigned us) { busyDelayUs(us); }
 };
+
+volatile uint32_t gBaldurDpDirectLevel = 1u;
+volatile uint32_t gBaldurDpClockEnabled = 1u;
+struct sysctl_oid gBaldurDpDirectOid{};
+struct sysctl_oid gBaldurDpClockOid{};
+bool gBaldurDpSysctlsRegistered = false;
+
+int baldurDpDirectSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *request)
+{
+  int value = int(__atomic_load_n(&gBaldurDpDirectLevel, __ATOMIC_RELAXED));
+  const int error = sysctl_handle_int(oidp, &value, 0, request);
+  if (error || !request->newptr) return error;
+  if (value < 0 || value > 2) return EINVAL;
+  __atomic_store_n(&gBaldurDpDirectLevel, uint32_t(value), __ATOMIC_RELAXED);
+  return 0;
+}
+
+int baldurDpClockSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *request)
+{
+  int value = int(__atomic_load_n(&gBaldurDpClockEnabled, __ATOMIC_RELAXED));
+  const int error = sysctl_handle_int(oidp, &value, 0, request);
+  if (error || !request->newptr) return error;
+  if (value < 0 || value > 1) return EINVAL;
+  __atomic_store_n(&gBaldurDpClockEnabled, uint32_t(value), __ATOMIC_RELAXED);
+  return 0;
+}
+
+void registerBaldurDpSysctls()
+{
+  if (gBaldurDpSysctlsRegistered) return;
+  gBaldurDpSysctlsRegistered = true;
+
+  bzero(&gBaldurDpDirectOid, sizeof(gBaldurDpDirectOid));
+  gBaldurDpDirectOid.oid_parent = &sysctl__machdep_children;
+  gBaldurDpDirectOid.oid_number = OID_AUTO;
+  gBaldurDpDirectOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gBaldurDpDirectOid.oid_name = "baldur_dp_direct";
+  gBaldurDpDirectOid.oid_handler = baldurDpDirectSysctl;
+  gBaldurDpDirectOid.oid_fmt = "I";
+  gBaldurDpDirectOid.oid_descr = "Sm8750Dp: 0=memcpy, 1=zero-copy direct scanout, 2=direct+cache clean";
+  gBaldurDpDirectOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gBaldurDpDirectOid);
+
+  bzero(&gBaldurDpClockOid, sizeof(gBaldurDpClockOid));
+  gBaldurDpClockOid.oid_parent = &sysctl__machdep_children;
+  gBaldurDpClockOid.oid_number = OID_AUTO;
+  gBaldurDpClockOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gBaldurDpClockOid.oid_name = "baldur_dp_clock";
+  gBaldurDpClockOid.oid_handler = baldurDpClockSysctl;
+  gBaldurDpClockOid.oid_fmt = "I";
+  gBaldurDpClockOid.oid_descr = "Sm8750Dp: 1=INTF0 line-counter VBlank pacing, 0=timer only";
+  gBaldurDpClockOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gBaldurDpClockOid);
+}
+
+void cleanDirectTableCache(const baldur_dp_direct::Table &tbl, uint32_t offset, uint32_t bytes)
+{
+  const uint8_t *at = reinterpret_cast<const uint8_t *>(tbl.word) + offset;
+  for (uint32_t i = 0; i < bytes; i += 64u) __asm__ volatile("dc cvac, %0" : : "r"(at + i) : "memory");
+  __asm__ volatile("dsb sy" : : : "memory");
+}
+
+// Optional DP audio bridge into BaldurAudio via IOService::callPlatformFunction (zero link-time
+// dependency on BaldurAudio; only invoked when opted in via boot-arg `baldur-dp-audio=1`).
+IOService *findBaldurAudioService()
+{
+  OSDictionary *match = IOService::serviceMatching("BaldurAudio");
+  if (!match) return nullptr;
+  IOService *found = nullptr;
+  if (OSIterator *it = IOService::getMatchingServices(match)) {
+    while (OSObject *o = it->getNextObject()) {
+      if (IOService *svc = OSDynamicCast(IOService, o)) {
+        svc->retain();
+        found = svc;
+        break;
+      }
+    }
+    it->release();
+  }
+  match->release();
+  return found;
+}
+
+bool dpAudioSinkOpen(void *, const char *name, const char *maker, uint32_t product)
+{
+  IOService *audio = findBaldurAudioService();
+  if (!audio) return false;
+  uint32_t accepted = 0;
+  const IOReturn rc = audio->callPlatformFunction(
+      "BaldurDpAudioOn", false,
+      const_cast<char *>(name), const_cast<char *>(maker),
+      reinterpret_cast<void *>(uintptr_t(product)), &accepted);
+  audio->release();
+  return rc == kIOReturnSuccess && accepted != 0u;
+}
+
+bool dpAudioSinkClose(void *, bool leaves, uint32_t ms)
+{
+  IOService *audio = findBaldurAudioService();
+  if (!audio) return true;
+  uint32_t closed = 0;
+  const IOReturn rc = audio->callPlatformFunction(
+      "BaldurDpAudioOff", false,
+      reinterpret_cast<void *>(uintptr_t(leaves ? 1u : 0u)),
+      reinterpret_cast<void *>(uintptr_t(ms)), &closed, nullptr);
+  audio->release();
+  return rc == kIOReturnSuccess ? (closed != 0u) : true;
+}
 
 }  // namespace
 
@@ -342,6 +473,7 @@ class Sm8750Dp : public IOService {
 
   IOLock *queueLock = nullptr;
   IOLock *workLock = nullptr;
+  IOLock *directLock = nullptr;  // Lock order: directLock -> workLock -> queueLock.
   thread_call_t workCall = nullptr;
   IONotifier *sleepNotifier = nullptr;
   sm8750dp::baldur::BaldurDpSleep sleepPm{};
@@ -349,6 +481,21 @@ class Sm8750Dp : public IOService {
   PortQueue portQueue{};
   uint32_t totalEvents = 0, droppedEvents = 0;
   bool initialSurveyPending = false;
+  volatile uint32_t cachedFramePeriodNs = 0;
+
+  // Zero-copy direct scan-out state (protected by directLock).
+  baldur_dp_direct::Table directTable{};
+  IOBufferMemoryDescriptor *directTableMem = nullptr;
+  uint64_t *directPages = nullptr;
+  baldur_dp_direct::Windows directWindows{};
+  IOMemoryDescriptor *directHeld[baldur_dp_direct::kWindows]{};
+  baldur_dp_direct::Latch directLatch{};
+  bool directLatchPending = false;
+  bool directBad = false;
+  int directPendingWindow = -1;
+  int directShown = -1;
+  uint32_t directMapped = 0;
+  uint32_t directFaultsSeen = 0;
 
   // External display consumer subscription (protected by queueLock, ALWAYS delivered outside workLock & queueLock).
   DisplaySubscription subscription{};
@@ -478,9 +625,12 @@ class Sm8750Dp : public IOService {
       if (!doSleepTeardown && !doResume && !doSurvey && !hasItem && !doCatchup) break;
 
       if (doSleepTeardown) {
+        directReleaseWindows(true);
         IOLockLock(workLock);
         IOLog("Sm8750Dp(baldur): system will sleep -> tearing down active DP link\n");
         engine.forceDisconnect();
+        engine.markDirectSmmuNeedsVerify();
+        __atomic_store_n(&cachedFramePeriodNs, 0u, __ATOMIC_RELEASE);
         IOLockLock(queueLock);
         lastLinkActive = false;
         void *ackRef = sleepPm.finishTeardown();
@@ -493,6 +643,9 @@ class Sm8750Dp : public IOService {
       }
 
       if (doResume) {
+        IOLockLock(workLock);
+        engine.markDirectSmmuNeedsVerify();
+        IOLockUnlock(workLock);
         IOLockLock(queueLock);
         const bool pushed = portQueue.push(resumeEv);
         if (pushed) {
@@ -500,7 +653,7 @@ class Sm8750Dp : public IOService {
           droppedEvents = portQueue.dropped;
         }
         IOLockUnlock(queueLock);
-        IOLog("Sm8750Dp(baldur): system woke -> scheduling DP link retrain (port=%u pin=%u orient=%u)\n",
+        IOLog("Sm8750Dp(baldur): system woke -> scheduling DP link retrain & SMMU re-verify (port=%u pin=%u orient=%u)\n",
               resumeEv.port, resumeEv.pin, resumeEv.orientation);
         continue;
       }
@@ -542,8 +695,21 @@ class Sm8750Dp : public IOService {
           IOLockUnlock(workLock);
           continue;
         }
-        if (reprobe) engine.forceDisconnect();
+        if (reprobe) {
+          IOLockUnlock(workLock);
+          directReleaseWindows(true);
+          IOLockLock(workLock);
+          engine.forceDisconnect();
+          engine.markDirectSmmuNeedsVerify();
+        }
         const EngineStatus st = engine.handlePortEvent(ev);
+        if (st == EngineStatus::Idle) {
+          engine.markDirectSmmuNeedsVerify();
+          __atomic_store_n(&cachedFramePeriodNs, 0u, __ATOMIC_RELEASE);
+        } else if (st == EngineStatus::StreamingDpu && engine.activeMode().refresh16_16) {
+          const uint64_t periodNs = (1000000000ull << 16) / engine.activeMode().refresh16_16;
+          __atomic_store_n(&cachedFramePeriodNs, uint32_t(periodNs), __ATOMIC_RELEASE);
+        }
         IOLockLock(queueLock);
         portQueue.processed();
         lastLinkActive = (st != EngineStatus::Idle && st != EngineStatus::SurveyOnly);
@@ -598,6 +764,7 @@ class Sm8750Dp : public IOService {
         }
         publishState();
         IOLockUnlock(workLock);
+        if (st == EngineStatus::Idle) directReleaseWindows(true);
         notifyDisplayIfChanged(false);
         continue;
       }
@@ -791,6 +958,22 @@ class Sm8750Dp : public IOService {
     }
     setStrProperty("BaldurDpMode", buf);
 
+    {
+      const auto &sm = engine.directSmmu();
+      snprintf(buf, sizeof(buf),
+               "level=%u active=%u bank=%u asid=%u mapped=%u faults=%u reprog=%u bad=%u why=%s",
+               directLevel(), sm.active() ? 1u : 0u, sm.bank, sm.asid, directMapped,
+               engine.directFaults(), sm.reprograms, directBad ? 1u : 0u,
+               sm.why ? sm.why : "ok");
+      setStrProperty("BaldurDpDirect", buf);
+      setProperty("BaldurDpClock", __atomic_load_n(&gBaldurDpClockEnabled, __ATOMIC_RELAXED), 32);
+      const auto &snd = engine.sound();
+      snprintf(buf, sizeof(buf), "mode=%u offer=%u on=%u known=%u",
+               unsigned(snd.mode), snd.offer.enough() ? 1u : 0u,
+               snd.on ? 1u : 0u, snd.known ? 1u : 0u);
+      setStrProperty("BaldurDpAudio", buf);
+    }
+
     if (engine.edidLength() > 0) {
       OSData *edidData = OSData::withBytes(engine.edidRaw(), engine.edidLength());
       if (edidData) {
@@ -826,11 +1009,19 @@ class Sm8750Dp : public IOService {
     serviceId = __atomic_add_fetch(&nextServiceId, 1u, __ATOMIC_RELAXED);
     if (!serviceId) serviceId = __atomic_add_fetch(&nextServiceId, 1u, __ATOMIC_RELAXED);
     uint32_t tpgArg = 0, maxWArg = 0, rgb10Arg = 0;
+    uint32_t directArg = 1u, clockArg = 1u, audioArg = 0u, audioProbeArg = 0u;
     PE_parse_boot_argn("baldur-dp-tpg", &tpgArg, sizeof(tpgArg));
     PE_parse_boot_argn("baldur-dp-max-w", &maxWArg, sizeof(maxWArg));
     PE_parse_boot_argn("baldur-dp-rgb10", &rgb10Arg, sizeof(rgb10Arg));
+    PE_parse_boot_argn("baldur-dp-direct", &directArg, sizeof(directArg));
+    PE_parse_boot_argn("baldur-dp-clock", &clockArg, sizeof(clockArg));
+    PE_parse_boot_argn("baldur-dp-audio", &audioArg, sizeof(audioArg));
+    PE_parse_boot_argn("baldur-dp-audio-probe", &audioProbeArg, sizeof(audioProbeArg));
     baldurTpg = (tpgArg != 0);
     baldurRgb10 = (rgb10Arg != 0);
+    if (directArg > 2u) directArg = 0u;
+    __atomic_store_n(&gBaldurDpDirectLevel, directArg, __ATOMIC_RELAXED);
+    __atomic_store_n(&gBaldurDpClockEnabled, clockArg ? 1u : 0u, __ATOMIC_RELAXED);
 
     ScanoutConfig scanCfg{};
     uint32_t fbIova = 0, fbW = 0, fbH = 0, fbStride = 0;
@@ -847,8 +1038,9 @@ class Sm8750Dp : public IOService {
 
     queueLock = IOLockAlloc();
     workLock = IOLockAlloc();
+    directLock = IOLockAlloc();
     workCall = thread_call_allocate(workerEntry, this);
-    if (!queueLock || !workLock || !workCall) {
+    if (!queueLock || !workLock || !directLock || !workCall) {
       IOLog("Sm8750Dp(baldur): failed to allocate worker resources\n");
       cleanupResources();
       return false;
@@ -861,6 +1053,27 @@ class Sm8750Dp : public IOService {
     engine.setRgb10(baldurRgb10);
     engine.setMaxWidth(maxWArg);
     engine.setScanoutConfig(scanCfg);
+    if (baldurLevel >= 4u && !baldurTpg && directArg >= 1u) {
+      if (initDirectTable()) {
+        engine.setDirectTablePa(directTable.pa);
+        IOLog("Sm8750Dp(baldur): direct scan-out table at %#llx (%u x %u MiB windows, level=%u)\n",
+              static_cast<unsigned long long>(directTable.pa),
+              baldur_dp_direct::kWindows, baldur_dp_direct::kWindowBytes >> 20, directArg);
+      } else {
+        IOLog("Sm8750Dp(baldur): direct scan-out table alloc failed; falling back to memcpy\n");
+      }
+    }
+    if (audioArg >= 1u) {
+      const auto aMode = audioProbeArg ? sm8750dp::baldur::DpAudioMode::ProbeOnly
+                                       : sm8750dp::baldur::DpAudioMode::Active;
+      engine.setAudioMode(aMode);
+      engine.setAudioSink({nullptr, dpAudioSinkOpen, dpAudioSinkClose});
+      IOLog("Sm8750Dp(baldur): DP audio opted in (baldur-dp-audio=%u, probe=%u)\n",
+            audioArg, audioProbeArg ? 1u : 0u);
+    } else {
+      engine.setAudioMode(sm8750dp::baldur::DpAudioMode::Off);
+    }
+    registerBaldurDpSysctls();
     initialSurveyPending = true;
 
     static const Sm8750PortClient baldurClient = {event};
@@ -874,6 +1087,7 @@ class Sm8750Dp : public IOService {
     sleepNotifier = registerSleepWakeInterest(&Sm8750Dp::sleepWakeEntry, this);
     IOLog("Sm8750Dp(baldur): S2idle sleep/wake handler %s\n", sleepNotifier ? "armed" : "unavailable");
 
+    __atomic_store_n(&sInstance, this, __ATOMIC_RELEASE);
     publishState();
     registerService();
     thread_call_enter(workCall);
@@ -913,6 +1127,46 @@ class Sm8750Dp : public IOService {
         }
       }
       return out->valid ? kIOReturnSuccess : kIOReturnNotReady;
+    }
+    if (baldurMode && functionName && engineAttached && param1 && param2 &&
+        functionName->isEqualTo("BaldurDpRefresh")) {
+      return queryRefreshNs(static_cast<uint64_t *>(param1), static_cast<uint64_t *>(param2))
+          ? kIOReturnSuccess
+          : kIOReturnNotReady;
+    }
+    if (baldurMode && functionName && engineAttached && directLock && workLock) {
+      if (functionName->isEqualTo(baldur_dp_direct::kFnDirectShow) && param1) {
+        auto *req = static_cast<baldur_dp_direct::DirectShowRequest *>(param1);
+        req->outcome = directShowSurface(static_cast<IOMemoryDescriptor *>(req->memory),
+                                         req->offset, req->stride, req->width, req->height,
+                                         req->cleanCache != 0);
+        return req->outcome == baldur_dp_direct::kDirectShown ? kIOReturnSuccess : kIOReturnNotReady;
+      }
+      if (functionName->isEqualTo(baldur_dp_direct::kFnDirectLatched) && param1) {
+        *static_cast<uint32_t *>(param1) = directCheckLatched() ? 1u : 0u;
+        return kIOReturnSuccess;
+      }
+      if (functionName->isEqualTo(baldur_dp_direct::kFnDirectRelease)) {
+        directReleaseWindows(true);
+        return kIOReturnSuccess;
+      }
+      if (functionName->isEqualTo(baldur_dp_direct::kFnDirectStatus) && param1) {
+        auto *st = static_cast<baldur_dp_direct::DirectStatus *>(param1);
+        IOLockLock(directLock);
+        IOLockLock(workLock);
+        const auto &sm = engine.directSmmu();
+        st->level = directLevel();
+        st->active = sm.active() && !directBad ? 1u : 0u;
+        st->bank = sm.bank;
+        st->asid = sm.asid;
+        st->mapped = directMapped;
+        st->faults = engine.directFaults();
+        st->reprograms = sm.reprograms;
+        st->why = sm.why;
+        IOLockUnlock(workLock);
+        IOLockUnlock(directLock);
+        return kIOReturnSuccess;
+      }
     }
     if (baldurMode && functionName && engineAttached && workLock) {
       if (functionName->isEqualTo("BaldurDpGetState") && param1) {
@@ -1015,6 +1269,10 @@ class Sm8750Dp : public IOService {
         }
         if (ok && (req->operation == baldurdp::kCommit || req->operation == baldurdp::kAbort ||
                    req->operation == baldurdp::kDiscard)) {
+          if (req->operation == baldurdp::kCommit && engine.activeMode().refresh16_16) {
+            const uint64_t periodNs = (1000000000ull << 16) / engine.activeMode().refresh16_16;
+            __atomic_store_n(&cachedFramePeriodNs, uint32_t(periodNs), __ATOMIC_RELEASE);
+          }
           const auto &la = engine.lastActiveStream();
           IOLog("Sm8750Dp(baldur): setMode op=%u idx=%u->%u fmt=%u fb=0x%x(%ux%u/%u) active=%ux%u@%uHz dual=%u wide=%u "
                 "fc+%u ur=%u(y=%u) mux=0x%x pp=0x%x/0x%x dma=0x%x/0x%x smmu=cb%u/sctlr:0x%x/fsr:0x%x/far:0x%llx/rec:%u\n",
@@ -1032,6 +1290,13 @@ class Sm8750Dp : public IOService {
         IOLockUnlock(workLock);
         if (needDrain && workCall) thread_call_enter(workCall);
         return ok ? kIOReturnSuccess : kIOReturnNotReady;
+      }
+      if (functionName->isEqualTo("BaldurDpRegisterAudioSink") && param1) {
+        const auto *sink = static_cast<const sm8750dp::baldur::DpSoundSink *>(param1);
+        IOLockLock(workLock);
+        engine.setAudioSink(*sink);
+        IOLockUnlock(workLock);
+        return kIOReturnSuccess;
       }
       if (functionName->isEqualTo("BaldurDpResurvey")) {
         IOLockLock(queueLock);
@@ -1054,6 +1319,8 @@ class Sm8750Dp : public IOService {
       thread_call_cancel_wait(workCall);
     }
     if (baldurMode && engineAttached && workLock && queueLock) {
+      __atomic_store_n(&sInstance, nullptr, __ATOMIC_RELEASE);
+      directReleaseWindows(true);
       IOLockLock(workLock);
       const uint32_t gen = engine.generation();
       IOLockLock(queueLock);
@@ -1071,7 +1338,277 @@ class Sm8750Dp : public IOService {
     IOService::stop(provider);
   }
 
+  // Direct scan-out & line-counter refresh helpers (used by both callPlatformFunction and C ABI).
+  static Sm8750Dp *instance() { return __atomic_load_n(&sInstance, __ATOMIC_ACQUIRE); }
+
+  unsigned directLevel() const
+  {
+    return directTableMem ? __atomic_load_n(&gBaldurDpDirectLevel, __ATOMIC_RELAXED) : 0u;
+  }
+
+  bool queryRefreshNs(uint64_t *sinceNs, uint64_t *leftNs) const
+  {
+    using namespace sm8750dp::baldur;
+    if (!sinceNs || !leftNs || !__atomic_load_n(&gBaldurDpClockEnabled, __ATOMIC_RELAXED)) return false;
+    const uint32_t period = __atomic_load_n(&cachedFramePeriodNs, __ATOMIC_ACQUIRE);
+    if (!period) return false;
+    ClockGates g{};
+    g.dispMdssGdsc = hal.rdDispCc(kCcMdssGdsc);
+    g.dispAhb = hal.rdDispCc(kCcAhb);
+    if (!g.canAccessMdss() || !(hal.rdMdss(kIntf0 + kIntfTimingEn) & 1u)) return false;
+    const uint32_t hTotal = hal.rdMdss(kIntf0 + kIntfHsyncCtl) >> 16;
+    if (!hTotal) return false;
+    const uint32_t vTotal = hal.rdMdss(kIntf0 + kIntfVsyncPeriodF0) / hTotal;
+    const uint32_t line = hal.rdMdss(kIntf0 + kIntfLineCount) & 0xffffu;
+    return baldur_dp_clock::placeFromLine(line, vTotal, period, sinceNs, leftNs);
+  }
+
+  int directShowSurface(IOMemoryDescriptor *memory, uint64_t offset, uint64_t stride,
+                        uint32_t width, uint32_t height, bool clean)
+  {
+    using namespace baldur_dp_direct;
+    if (!directTableMem || !directLock || !workLock || !memory) return kDirectOff;
+    if (!directLevel()) return kDirectOff;
+
+    IOLockLock(directLock);
+    IOLockLock(workLock);
+    uint64_t far = 0;
+    uint32_t fsr = 0, fsynr = 0;
+    if (engine.pollDirectSmmuFault(&far, &fsr, &fsynr)) {
+      IOLog("Sm8750Dp(baldur): direct SMMU fault far=%#llx fsr=%#x fsynr=%#x -> fallback to memcpy\n",
+            static_cast<unsigned long long>(far), fsr, fsynr);
+    }
+    const bool smmuUp = engine.directSmmuActive();
+    const uint32_t faultsNow = engine.directFaults();
+    if (!directBad && faultsNow != directFaultsSeen) {
+      directFaultsSeen = faultsNow;
+      directGiveUpLocked("the SMMU refused an access");
+    }
+    if (!smmuUp || directBad) {
+      IOLockUnlock(workLock);
+      IOLockUnlock(directLock);
+      return kDirectOff;
+    }
+    (void)directSettledLocked();
+    IOLockUnlock(workLock);
+
+    const uint64_t used = offset + stride * height;
+    const int w = directMapIntoLocked(memory, used);
+    int got = w == -1 ? kDirectNoWindow : w < 0 ? kDirectNoPages : kDirectShown;
+    if (got == kDirectShown && clean) {
+      for (uint64_t at = offset; at < used;) {
+        IOByteCount segLen = 0;
+        const addr64_t pa = memory->getPhysicalSegment(at, &segLen, kIOMemoryMapperNone);
+        if (!pa || !segLen) {
+          got = kDirectNoPages;
+          break;
+        }
+        if (segLen > used - at) segLen = used - at;
+        flush_dcache64(pa, unsigned(segLen), 1);
+        at += segLen;
+      }
+    }
+    if (got == kDirectShown) {
+      IOLockLock(workLock);
+      const uint32_t iova = Windows::iova(unsigned(w), offset);
+      uint32_t frame = 0;
+      if (engine.directShow(iova, uint32_t(stride), frame)) {
+        directLatch.flushed(frame, iova);
+        directLatchPending = true;
+        directPendingWindow = w;
+        directWindows.busy |= 1u << unsigned(w);
+      } else {
+        got = kDirectGone;
+      }
+      IOLockUnlock(workLock);
+    }
+    IOLockUnlock(directLock);
+    return got;
+  }
+
+  bool directCheckLatched()
+  {
+    if (!directLock || !workLock) return true;
+    IOLockLock(directLock);
+    IOLockLock(workLock);
+    const bool done = !engine.dpuActive() || directSettledLocked();
+    IOLockUnlock(workLock);
+    IOLockUnlock(directLock);
+    return done;
+  }
+
+  void directMarkFailed(const char *why)
+  {
+    if (!directLock || !workLock) return;
+    IOLockLock(directLock);
+    IOLockLock(workLock);
+    directGiveUpLocked(why);
+    uint32_t frame = 0;
+    (void)engine.directRestoreCopyFrame(frame);
+    IOLockUnlock(workLock);
+    IOLockUnlock(directLock);
+  }
+
+  void directReleaseWindows(bool resetBad)
+  {
+    if (!directTableMem || !directLock) return;
+    IOLockLock(directLock);
+    for (unsigned w = 0; w < baldur_dp_direct::kWindows; ++w) {
+      if (directHeld[w]) (void)directEmptyWindowLocked(w);
+    }
+    directWindows = {};
+    directLatchPending = false;
+    directShown = directPendingWindow = -1;
+    if (resetBad) directBad = false;
+    IOLockUnlock(directLock);
+  }
+
+  void directCounts(uint32_t *mappedOut, uint32_t *faultsOut)
+  {
+    if (mappedOut) *mappedOut = directMapped;
+    if (faultsOut) *faultsOut = engineAttached ? engine.directFaults() : 0u;
+  }
+
+  const char *directWhy() const
+  {
+    return engineAttached ? engine.directSmmu().why : "not started";
+  }
+
  private:
+  static inline Sm8750Dp *sInstance = nullptr;
+
+  bool initDirectTable()
+  {
+    using namespace baldur_dp_direct;
+    const uint32_t bytes = kTablePages * kPage;
+    IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous),
+        bytes, 0xffffff000ull);
+    if (!m || m->prepare() != kIOReturnSuccess) {
+      OSSafeReleaseNULL(m);
+      return false;
+    }
+    IOByteCount length = 0;
+    const addr64_t pa = m->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
+    directPages = static_cast<uint64_t *>(IOMallocData(kPagesPerWindow * sizeof(uint64_t)));
+    if (!pa || (pa & 0xfffu) || length < bytes || !m->getBytesNoCopy() || !directPages) {
+      if (directPages) {
+        IOFreeData(directPages, kPagesPerWindow * sizeof(uint64_t));
+        directPages = nullptr;
+      }
+      m->complete();
+      m->release();
+      return false;
+    }
+    directTable = {static_cast<uint64_t *>(m->getBytesNoCopy()), pa};
+    directTable.build();
+    cleanDirectTableCache(directTable, 0, bytes);
+    directTableMem = m;
+    directShown = directPendingWindow = -1;
+    return true;
+  }
+
+  // Must be called under directLock AND workLock.
+  bool directSettledLocked()
+  {
+    if (!directLatchPending) return true;
+    uint32_t frame = 0, reading = 0;
+    bool flushClear = false;
+    if (!engine.directLatchState(frame, flushClear, reading)) return true;
+    if (!directLatch.done(frame, flushClear, reading)) return false;
+    directLatchPending = false;
+    directWindows.busy = directPendingWindow >= 0 ? (1u << unsigned(directPendingWindow)) : 0u;
+    directShown = directPendingWindow;
+    return true;
+  }
+
+  // Must be called under directLock AND workLock.
+  void directGiveUpLocked(const char *why)
+  {
+    if (directBad) return;
+    directBad = true;
+    directLatchPending = false;
+    for (unsigned w = 0; w < baldur_dp_direct::kWindows; ++w) {
+      if (directWindows.slot[w].key) directWindows.busy |= 1u << w;
+    }
+    uint32_t e0 = 0, e1 = 0;
+    engine.directPipeErrors(e0, e1);
+    IOLog("Sm8750Dp(baldur): direct scan-out disabled for this plug: %s (pipe err %#x %#x)\n",
+          why ? why : "unknown", e0, e1);
+  }
+
+  // Must be called under directLock (acquires workLock internally for TLB invalidation).
+  bool directEmptyWindowLocked(unsigned w)
+  {
+    (void)directTable.fill(w, nullptr, 0);
+    uint32_t offset = 0, bytes = 0;
+    baldur_dp_direct::Table::filled(w, &offset, &bytes);
+    cleanDirectTableCache(directTable, offset, bytes);
+    bool gone = true;
+    IOLockLock(workLock);
+    if (engine.directSmmuActive()) gone = engine.directInvalidateTlb();
+    if (!gone) directGiveUpLocked("SMMU TLB invalidation timed out");
+    IOLockUnlock(workLock);
+    if (gone && directHeld[w]) {
+      directHeld[w]->complete();
+      directHeld[w]->release();
+      directHeld[w] = nullptr;
+    }
+    directWindows.slot[w] = {};
+    return gone;
+  }
+
+  // Must be called under directLock.
+  int directMapIntoLocked(IOMemoryDescriptor *memory, uint64_t used)
+  {
+    using namespace baldur_dp_direct;
+    int w = directWindows.find(memory);
+    if (w >= 0 && uint64_t(directWindows.slot[w].pages) * kPage >= used) {
+      directWindows.touch(unsigned(w));
+      return w;
+    }
+    if (w >= 0 && ((directWindows.busy >> unsigned(w)) & 1u)) return -1;
+    if (w < 0 && (w = directWindows.pick()) < 0) return -1;
+
+    uint32_t n = 0;
+    const bool keep = directHeld[w] == memory;
+    if (!keep && memory->prepare() != kIOReturnSuccess) return -2;
+    for (uint64_t at = 0; at < used;) {
+      IOByteCount segLen = 0;
+      const addr64_t pa = memory->getPhysicalSegment(at, &segLen, kIOMemoryMapperNone);
+      if (!pa || !segLen || (pa & (kPage - 1u)) || ((pa + segLen) >> 40) ||
+          ((segLen & (kPage - 1u)) && at + segLen < used))
+        break;
+      for (uint64_t p = 0; p < segLen && n < kPagesPerWindow; p += kPage) directPages[n++] = pa + p;
+      at += segLen;
+      if (at < used && n == kPagesPerWindow) break;
+    }
+    if (uint64_t(n) * kPage < used) {
+      if (!keep) memory->complete();
+      return -2;
+    }
+    if (directHeld[w] && !keep && !directEmptyWindowLocked(unsigned(w))) {
+      memory->complete();
+      return -2;
+    }
+    if (!keep) {
+      memory->retain();
+      directHeld[w] = memory;
+    }
+    (void)directTable.fill(unsigned(w), directPages, n);
+    uint32_t offset = 0, bytes = 0;
+    Table::filled(unsigned(w), &offset, &bytes);
+    cleanDirectTableCache(directTable, offset, bytes);
+    IOLockLock(workLock);
+    const bool tlbOk = engine.directInvalidateTlb();
+    if (!tlbOk) directGiveUpLocked("SMMU TLB invalidation timed out");
+    IOLockUnlock(workLock);
+    if (!tlbOk) return -2;
+    directWindows.take(unsigned(w), memory, n);
+    ++directMapped;
+    return w;
+  }
+
   void cleanupResources()
   {
     if (sleepNotifier) {
@@ -1084,6 +1621,19 @@ class Sm8750Dp : public IOService {
       workCall = nullptr;
     }
     engineAttached = false;
+    if (directPages) {
+      IOFreeData(directPages, baldur_dp_direct::kPagesPerWindow * sizeof(uint64_t));
+      directPages = nullptr;
+    }
+    if (directTableMem) {
+      directTableMem->complete();
+      directTableMem->release();
+      directTableMem = nullptr;
+    }
+    if (directLock) {
+      IOLockFree(directLock);
+      directLock = nullptr;
+    }
     if (workLock) {
       IOLockFree(workLock);
       workLock = nullptr;
@@ -1097,3 +1647,47 @@ class Sm8750Dp : public IOService {
 };
 
 OSDefineMetaClassAndStructors(Sm8750Dp, IOService)
+
+extern "C" unsigned baldur_dp_direct_level(void)
+{
+  auto *dp = Sm8750Dp::instance();
+  return dp ? dp->directLevel() : 0u;
+}
+extern "C" int baldur_dp_direct_show(void *memory, uint64_t offset, uint64_t stride,
+                                     uint32_t width, uint32_t height, bool clean)
+{
+  auto *dp = Sm8750Dp::instance();
+  return dp ? dp->directShowSurface(static_cast<IOMemoryDescriptor *>(memory), offset, stride, width, height, clean)
+            : baldur_dp_direct::kDirectOff;
+}
+extern "C" bool baldur_dp_direct_latched(void)
+{
+  auto *dp = Sm8750Dp::instance();
+  return !dp || dp->directCheckLatched();
+}
+extern "C" void baldur_dp_direct_failed(const char *why)
+{
+  if (auto *dp = Sm8750Dp::instance()) dp->directMarkFailed(why);
+}
+extern "C" void baldur_dp_direct_release(void)
+{
+  if (auto *dp = Sm8750Dp::instance()) dp->directReleaseWindows(true);
+}
+extern "C" void baldur_dp_direct_counts(uint32_t *mapped, uint32_t *faults)
+{
+  if (auto *dp = Sm8750Dp::instance()) dp->directCounts(mapped, faults);
+  else {
+    if (mapped) *mapped = 0;
+    if (faults) *faults = 0;
+  }
+}
+extern "C" const char *baldur_dp_direct_why(void)
+{
+  auto *dp = Sm8750Dp::instance();
+  return dp ? dp->directWhy() : "not started";
+}
+extern "C" bool baldur_dp_refresh(uint64_t *sinceNs, uint64_t *leftNs)
+{
+  auto *dp = Sm8750Dp::instance();
+  return dp && dp->queryRefreshNs(sinceNs, leftNs);
+}

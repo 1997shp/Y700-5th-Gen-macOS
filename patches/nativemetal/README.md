@@ -23,6 +23,20 @@ All patches below are ported from [`juniorWee/y700-gen5-macos`](https://github.c
 | `0015-wait-for-the-gpu-before-a-surface-is-read.patch` | **`ReadWait.h`** (enabled by default; opt-out: `nm-read=0` or `NATIVE_METAL_DISABLE_READ_WAIT=1`): wait for GPU completion on IOSurface-writing command buffers in `waitUntilScheduled` before CPU `IOSurfaceLock` readback — fixes Safari 2D Canvas, CoreGraphics, and Electron/Chromium/QQ surface readback corruption |
 | `0020-read-legacy-stores-and-debug-locations.patch` | Support LLVM `FN_INST_STORE_OLD (24)` typed-pointer stores and skip debug location records `(35)` in `air-to-nir` (`UniXNU/NativeMetal#161`, fixes DaVinci Resolve & legacy Metal shaders) |
 
+### Mesa IR3 Compiler Patches (`mesa/`)
+
+Applied on top of Mesa `1b7dfc3d56f4` + `nm/patches/0003`–`0009` (MIT, ported from
+[`bobsixsixsix-boop/Y700-Gen5-macOS`](https://github.com/bobsixsixsix-boop/Y700-Gen5-macOS)
+`tools/baldur-turnipmetal/baldur-turnipmetal.patch`, with upstream credits preserved in headers):
+
+| Patch | Purpose |
+| --- | --- |
+| `mesa/0023-ir3-option-no-binning-variant.patch` | Add `ir3_compiler_options.no_binning_variant` (paired with `0009-no-binning-variant.patch`) |
+| `mesa/0024-ir3-look-past-a-fetch-for-the-use-of-its-coordinates.patch` | Look past `META_SPLIT`/`META_COLLECT` and one `is_tex` fetch in `ir3_sched.c` `nearest_use()` — eliminates catastrophic multi-sample blur register spills on Adreno 840 (129-texel blur 2005→1365 instrs & 0 spills; 243-texel blur 60–150 ms→0.23 ms) |
+| `mesa/0025-ir3-refine-SY-scheduling-mr47680.patch` | Upstream Mesa MR !47680 (`ir3_sched.c`): skip `__is_false_dep` in `sched_check_src_cond()` and stop delaying `(sy)` consumers once 8 outstanding `(sy)` texture fetches are in flight |
+| `mesa/0026-ir3-defer-spilled-live-ins-and-track-already-spilled.patch` | Braun & Hack `ir3_spill.c` improvements: defer reloading live-through spilled intervals at multi-predecessor joins (`defer_spilled_live_ins`) and track per-block `state->spilled` to avoid redundant re-spills |
+| `mesa/0027-ir3-share-one-iteration-mask-for-independent-shuffles.patch` | Batch up to 4 independent scalar 32-bit divergent `nir_intrinsic_shuffle` ops in `ir3_lower_subgroups.c` into one waterfall loop on Adreno 840 (`0x44050a31`, dynamic-workgroup compute shaders) |
+
 ## Reproducible Build
 
 - **GitHub Actions (recommended, free `macos-26` runner)**: trigger `.github/workflows/build-nativemetal.yml` via `workflow_dispatch` and download the `NMAdrenoMetal-bundle` artifact.

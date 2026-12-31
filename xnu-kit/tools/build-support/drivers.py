@@ -381,6 +381,18 @@ def touch_driver():
     compile_driver('BaldurTouch', [touch / 'Nt36536.cpp'], [INCLUDE], common, touch / 'BaldurTouch.json')
 
 
+def ring_driver():
+    ring = DRIVERS / 'board/baldur/ring'
+    compile_driver('BaldurRing', [ring / 'BaldurRing.cpp'], [ring, INCLUDE],
+                   ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=ring / 'BaldurRing.json')
+
+
+def haptics_driver():
+    hap = DRIVERS / 'board/baldur/haptics'
+    compile_driver('BaldurHaptics', [hap / 'BaldurHaptics.cpp', hap / 'HapticsBus.cpp', hap / 'GeniI2c.c'],
+                   [hap, INCLUDE], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=hap / 'BaldurHaptics.json')
+
+
 def extra_driver(name):
     if name in ('torch', 'dp', 'sdhc'):
         run(sys.executable, DRIVERS / 'soc' / name / 'compile.py')
@@ -450,6 +462,10 @@ def run_group(name):
         sensors_driver()
     elif name == 'bluetooth':
         bluetooth_driver()
+    elif name == 'ring':
+        ring_driver()
+    elif name == 'haptics':
+        haptics_driver()
     elif name in ('torch', 'dp', 'camera', 'sdhc'):
         extra_driver(name)
     else:

@@ -163,3 +163,4 @@ local/baldur-ramoops-wipe-ecc.patch
 local/baldur-sm8850-s2idle.patch
 local/baldur-s2idle-power-key-backstop.patch
 local/baldur-shared-auth-cache.patch
+local/baldur-video-plugin-view.patch

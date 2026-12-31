@@ -15,6 +15,8 @@
 #include "UsbcWake.h"
 #include "BaldurPowerHid.h"
 #include "PackTemperature.h"
+#include "PonLog.h"
+#include <IOKit/IODeviceMemory.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
@@ -266,7 +268,9 @@ static void number(const char *key, uint64_t value, unsigned bits = 32) {
 static void clearMeasurements();
 static void connector(uint64_t now);
 static Facts facts(uint64_t now);
+static void keepAwake(bool want);
 static void reset(uint32_t epoch, uint32_t pd, bool ready) {
+    if (!ready) keepAwake(false);   // charge() ends it otherwise, and does not run without the service
     ChargeModel model = session.model;
     BaldurStandardCharge standard = session.standard;
     // A new charger service generation cleared the firmware's own state; a
@@ -948,6 +952,7 @@ static void worker(void *, wait_result_t) {
             usbcWake.notify();
             IOLockLock(runtime.lock);
         }
+        bool woke = false;
         if (!runtime.count && !runtime.wake) {
             uint64_t deadline;
             unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
@@ -970,6 +975,7 @@ static void worker(void *, wait_result_t) {
             }
             uint64_t wokeAt = uptimeMs();
             if (wokeAt > sleepStart + delay + 1500) {
+                woke = true;
                 // mach_absolute_time advances across s2idle retention; shift active
                 // command timestamps by the suspended interval so neither UCSI nor
                 // battery queries falsely time out or quarantine across sleep.
@@ -994,9 +1000,103 @@ static void worker(void *, wait_result_t) {
         }
         runtime.wake = false;
         IOLockUnlock(runtime.lock);
+        if (woke) baldurpower::wake();
         if (dropped) number("DroppedMessages", dropped);
     }
 }
+// Read-only PMK8850 SDAM (0x7400/0x7500) PON log boot decoder.
+// Uses SPMI v8 observer channels ONLY (kObsv + 0x20 * apid); chnls is never mapped and zero PMIC writes occur.
+static void logPonRing(IOService *service) {
+    using namespace baldur_pon;
+    constexpr uint64_t kCore = 0x0c400000ull, kMap = 0x0c403000ull, kObsv = 0x0c4c0000ull;
+    constexpr uint32_t kMaxPeripherals = 8192u, kCountMask = 0x1fffu, kPpidMask = 0x1fffu;
+    struct RoWin {
+        IOMemoryMap *map = nullptr;
+        volatile uint32_t *va = nullptr;
+        bool open(uint64_t pa, uint64_t len) {
+            IODeviceMemory *m = IODeviceMemory::withRange(pa, len);
+            map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+            OSSafeReleaseNULL(m);
+            va = map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
+            return va != nullptr;
+        }
+        void close() { OSSafeReleaseNULL(map); va = nullptr; }
+        uint32_t rd(uint32_t off) const { return va[off / 4u]; }
+        void wr(uint32_t off, uint32_t v) const { va[off / 4u] = v; __builtin_arm_dsb(0xf); }
+    };
+    auto readObsvByte = [](const RoWin &ch, uint8_t reg, uint8_t *val) -> bool {
+        ch.wr(0x00u, (1u << 27) | (uint32_t(reg) << 4));  // ExtReadL, 1 byte on read-only observer channel
+        for (unsigned i = 0; i < 1000u; ++i) {
+            const uint32_t st = ch.rd(0x08u);
+            if (!(st & 1u)) { IODelay(1); continue; }
+            if (st & 0x7eu) return false;
+            *val = uint8_t(ch.rd(0x18u) & 0xffu);
+            return true;
+        }
+        return false;
+    };
+
+    RoWin core, map, bank[kBanks];
+    int apid[kBanks] = {-1, -1};
+    if (core.open(kCore, 0x1000u) && map.open(kMap, kMaxPeripherals * sizeof(uint32_t)) && (core.rd(0) >> 28) == 8u) {
+        const uint32_t bus0 = core.rd(4) & kCountMask;
+        const uint32_t bus1 = core.rd(8) & kCountMask;
+        if (bus0 > 0u && bus0 + bus1 <= kMaxPeripherals) {
+            for (uint32_t n = 0; n < bus0; ++n) {
+                const uint32_t ppid = map.rd(4u * n) & kPpidMask;
+                if (ppid >= kFirstPpid && ppid < kFirstPpid + kBanks && apid[ppid - kFirstPpid] < 0)
+                    apid[ppid - kFirstPpid] = int(n);
+            }
+        }
+    }
+    core.close();
+    map.close();
+
+    bool ok = true;
+    for (unsigned i = 0; i < kBanks; ++i)
+        if (apid[i] < 0 || !bank[i].open(kObsv + 0x20ull * uint32_t(apid[i]), 0x20u)) ok = false;
+
+    uint8_t ring[kBytes] = {};
+    int cursor = -1;
+    if (ok) {
+        uint8_t banks = 0, reg = 0, in = 0, regAfter = 0, inAfter = 0;
+        ok = readObsvByte(bank[0], kBanksReg, &banks) &&
+             readObsvByte(bank[0], kNextReg, &reg) &&
+             readObsvByte(bank[0], kBankReg, &in);
+        for (unsigned n = 0; ok && n < kBytes; ++n)
+            ok = readObsvByte(bank[n / kBankBytes], uint8_t(kFirst + n % kBankBytes), &ring[n]);
+        if (ok) {
+            ok = readObsvByte(bank[0], kNextReg, &regAfter) &&
+                 readObsvByte(bank[0], kBankReg, &inAfter) &&
+                 reg == regAfter && in == inAfter;
+            if (ok) cursor = baldur_pon::next(banks, reg, in);
+        }
+    }
+    for (RoWin &b : bank) b.close();
+    if (!ok || cursor < 0) {
+        IOLog("BaldurPower: PMK8850 PON log unavailable\n");
+        return;
+    }
+    const Summary s = summary(ring, unsigned(cursor));
+    const char *by = trigger(s.trigger, false);
+    IOLog("BaldurPower: PON start=%s(%#x) reset=%s supplyLost=%u starts=%u used=%u/%u\n",
+          by ? by : "?", s.trigger, s.resetType ? type(s.resetType) : "none",
+          s.supplyLost, s.starts, s.used, kEntries);
+    char line[220] = "";
+    size_t used = 0;
+    for (unsigned back = kEntries; back-- > 0;) {
+        char one[40];
+        word(entry(ring, unsigned(cursor), back), one, sizeof(one), snprintf);
+        const size_t len = strlen(one);
+        if (len && used + len + 2u < sizeof(line))
+            used += size_t(snprintf(line + used, sizeof(line) - used, "%s%s", used ? " " : "", one));
+    }
+    if (used) {
+        IOLog("BaldurPower: PON ring (oldest first): %s\n", line);
+        if (service) service->setProperty("BaldurPonLog", line);
+    }
+}
+
 static bool start(IOService *service) {
     if (runtime.service) return false;
     runtime.lock = IOLockAlloc();
@@ -1017,7 +1117,10 @@ static bool start(IOService *service) {
     session.model.maxInputUA = BALDUR_PD_INPUT_MAX_UA;
     session.model.pumpSourceUA = BALDUR_PUMP_SOURCE_5V_UA;
     session.model.otgBoostMa = BALDUR_OTG_BOOST_MA;
-    if (baldurMode) flag("BaldurBatteryMode", true);
+    if (baldurMode) {
+        flag("BaldurBatteryMode", true);
+        logPonRing(service);
+    }
     flag("ChargerServiceReady", false); flag("TelemetryValid", false); flag("PMICChannelUp", false);
     thread_t th;
     if (kernel_thread_start(worker, nullptr, &th) != KERN_SUCCESS) {

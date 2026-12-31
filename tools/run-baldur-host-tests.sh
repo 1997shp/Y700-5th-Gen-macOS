@@ -252,4 +252,100 @@ if [ -f drivers/soc/thermal/tests/channels.cpp ]; then
   '
 fi
 
+# 12. v0.3.0 Sandboxed Video Service, UFS Coherent DMA, DP Zero-Copy/Clock/Audio, Peripherals & Core Driver Suites
+run_test "baldur-video-service-plist" python3 userland/baldur-video-service/tests/test_video_service.py
+run_test "baldur-video-service-factory" bash -c '
+  "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Wshadow -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    userland/baldur-video-service/tests/service_factory_host.c -o "$OUT/t_video_svc"
+  "$OUT/t_video_svc"
+'
+run_test "ufs-coherent-dma" bash -c '
+  "$CXX" -std=c++17 -O1 -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/soc/ufs \
+    drivers/soc/ufs/tests/coherent_dma_host.cpp -o "$OUT/t_ufs_coh"
+  "$OUT/t_ufs_coh"
+'
+run_test "dp-baldur-engine" bash -c '
+  python3 drivers/soc/dp/dp-phy-tables.py header drivers/soc/dp "$OUT/DpQmpTables.h"
+  "$CXX" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/soc/dp -Idrivers/common/include -I"$OUT" \
+    drivers/soc/dp/tests/baldur_dp_host.cpp drivers/common/smmu/Sm8750SmmuLock.cpp -o "$OUT/t_baldur_dp"
+  "$OUT/t_baldur_dp"
+'
+run_test "dp-direct-smmu" bash -c '
+  python3 drivers/soc/dp/dp-phy-tables.py header drivers/soc/dp "$OUT/DpQmpTables.h"
+  "$CXX" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/soc/dp -Idrivers/common/include -I"$OUT" \
+    drivers/soc/dp/tests/dp_direct_smmu_host.cpp drivers/common/smmu/Sm8750SmmuLock.cpp -o "$OUT/t_dp_direct"
+  "$OUT/t_dp_direct"
+'
+run_test "dp-clock" bash -c '
+  "$CXX" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/soc/dp -Idrivers/common/include \
+    drivers/soc/dp/tests/dp_clock_host.cpp -o "$OUT/t_dp_clock"
+  "$OUT/t_dp_clock"
+'
+run_test "dp-sound" bash -c '
+  "$CXX" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/soc/audio -Idrivers/soc/dp -Idrivers/common/include \
+    drivers/soc/audio/tests/dp_sound_host.cpp -o "$OUT/t_dp_sound"
+  "$OUT/t_dp_sound"
+'
+run_test "baldur-ring" bash -c '
+  "$CXX" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/board/baldur/ring -Idrivers/common/include \
+    drivers/board/baldur/ring/tests/ring_host.cpp -o "$OUT/t_ring"
+  "$OUT/t_ring"
+'
+run_test "baldur-haptics" bash -c '
+  "${CC:-cc}" -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -c drivers/board/baldur/haptics/GeniI2c.c -o "$OUT/geni_i2c.o"
+  "$CXX" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/board/baldur/haptics \
+    drivers/board/baldur/haptics/tests/haptics_host.cpp "$OUT/geni_i2c.o" -o "$OUT/t_haptics"
+  "$OUT/t_haptics"
+'
+run_test "audio-speaker-effect-7biquad" bash -c '
+  "$CXX" -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/soc/audio/hal drivers/soc/audio/tests/speaker_effect_host.cpp -lm -o "$OUT/t_spk"
+  "$OUT/t_spk"
+'
+run_test "power-pon-log" bash -c '
+  "$CXX" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/soc/power drivers/soc/power/tests/pon_log.cpp -o "$OUT/t_pon"
+  "$OUT/t_pon"
+'
+run_test "video-load" bash -c '
+  python3 drivers/soc/video/video-pin.py boards/baldur/board.toml pins/vendor-firmware.lock.toml "$OUT/BaldurVideoBoard.h"
+  "$CXX" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$OUT" -Idrivers/soc/video -Idrivers/soc/video/vt \
+    drivers/soc/video/tests/load_host.cpp -o "$OUT/t_video_load"
+  "$OUT/t_video_load"
+'
+run_test "video-enc" bash -c '
+  set -euo pipefail
+  python3 drivers/soc/video/video-pin.py boards/baldur/board.toml pins/vendor-firmware.lock.toml "$OUT/BaldurVideoBoard.h"
+  "$CXX" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$OUT" -Idrivers/soc/video \
+    drivers/soc/video/tests/enc_host.cpp -o "$OUT/t_video_enc"
+  "$OUT/t_video_enc"
+'
+run_test "power-reserve" bash -c '
+  "$CXX" -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/soc/power \
+    drivers/soc/power/tests/reserve.cpp -o "$OUT/t_power_reserve"
+  "$OUT/t_power_reserve"
+'
+run_test "policy-host" bash -c '
+  "$CXX" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/common/policy/Sm8750Policy -Idrivers/soc/thermal \
+    drivers/common/policy/Sm8750Policy/tests/policy_host.cpp -o "$OUT/t_policy"
+  "$OUT/t_policy"
+'
+run_test "wifi-sae" bash -c '
+  "${CC:-cc}" -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    userland/wifi-services/sm8750-wifi-supplicant/tests/sae_host.c -o "$OUT/t_wifi_sae"
+  "$OUT/t_wifi_sae"
+'
+
 echo "ALL $PASS BALDUR HOST UNIT TESTS PASSED."

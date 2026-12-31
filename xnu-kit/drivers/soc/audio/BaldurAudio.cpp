@@ -16,6 +16,7 @@
 #include "AudioSleepGuard.h"
 #include "AudioIdleGuard.h"
 #include "AudioChannelSwap.h"
+#include "BaldurAudioDp.h"
 #include "AudioPcm.h"
 #include "CapturePipeline.h"
 #include "OutputVolume.h"
@@ -482,6 +483,7 @@ void packet(const Message &m) {
         }
         return;
     }
+    if(baldur_dp_audio_answer_raw(m.bytes,m.size)) return;
     ArAnswer answer={};
     int kind=ar_parse(m.bytes,m.size,&answer);
     if(answer.src_domain!=GPR_DOMAIN_ADSP || answer.dst_domain!=GPR_DOMAIN_APPS) return;
@@ -536,6 +538,12 @@ void worker(void *,wait_result_t) {
     IOLockUnlock(lock);
     IOLog("BaldurAudio: initialization gate released, channel registered=1\n");
     nanoseconds_to_absolutetime(uint64_t(periodFrames)*1000000000ULL/48000ULL,&periodTicks);
+    if(baldur_dp_audio_start(gAudioMode,channel,nullptr)) {
+        uint64_t hz=0;
+        nanoseconds_to_absolutetime(1000000000ULL,&hz);
+        baldur_dp_audio_prepare(mach_absolute_time(),hz);
+        service->setProperty("DpAudioOptIn",kOSBooleanTrue);
+    }
     service->setProperty("PlaybackStartupPhase","waiting for channel up");
     const bool enablePlayback = gAudioMode >= 2u;
     const bool enableCapture = gAudioMode >= 3u;
@@ -575,6 +583,7 @@ void worker(void *,wait_result_t) {
                   seen.up?"up":"down",health.fatal_reports,health.fatal?", fatal now":"");
             tdmClockHeld=false; acquiringHeldClock=releasingHeldClock=false;
             idleGuard.reset();
+            baldur_dp_audio_quiet(true);
             if(started) abortGraph(ArSeqErrDspDown,true);
             if(enableCapture) {
                 baldurcapture::disconnect(true);
@@ -609,6 +618,7 @@ void worker(void *,wait_result_t) {
         }
         if(!dsp.down && !spfAnnounced && probe.state==SpfReady) {
             spfAnnounced=true;
+            baldur_dp_audio_quiet(false);
             if(gAudioMode==1u) {
                 const bool probeOk=ampsProbeReadOnly();
                 ampsReportDiagnostics(service);
@@ -755,6 +765,7 @@ class BaldurAudio : public IOService {
         AudioPmCallbackAction act{};
         switch(messageType) {
             case kIOMessageSystemWillSleep:
+                baldur_dp_audio_quiet(true);
                 IOLockLock(lock);
                 act=sleepGuard.onWillSleep(pmNote?pmNote->powerRef:nullptr,playbackActiveLocked,nowMs());
                 if(act.kickWorker) wake();
@@ -767,6 +778,7 @@ class BaldurAudio : public IOService {
                 act=sleepGuard.onWake(requested);
                 if(act.kickWorker) wake();
                 IOLockUnlock(lock);
+                baldur_dp_audio_quiet(false);
                 break;
             default:
                 return kIOReturnSuccess;
@@ -876,6 +888,21 @@ public:
             const uint32_t deg=uint32_t(reinterpret_cast<uintptr_t>(param1));
             const char *caller=static_cast<const char *>(param2);
             return applyDisplayRotation(deg,caller?caller:"platformFunction")?kIOReturnSuccess:kIOReturnBadArgument;
+        }
+        if(functionName && functionName->isEqualTo("BaldurDpAudioOn")) {
+            const bool ok=baldur_audio_dp_on(
+                static_cast<const char *>(param1),
+                static_cast<const char *>(param2),
+                uint32_t(reinterpret_cast<uintptr_t>(param3)));
+            if(param4) *static_cast<uint32_t *>(param4)=ok?1u:0u;
+            return kIOReturnSuccess;
+        }
+        if(functionName && functionName->isEqualTo("BaldurDpAudioOff")) {
+            const bool ok=baldur_audio_dp_off(
+                reinterpret_cast<uintptr_t>(param1)!=0u,
+                uint32_t(reinterpret_cast<uintptr_t>(param2)));
+            if(param3) *static_cast<uint32_t *>(param3)=ok?1u:0u;
+            return kIOReturnSuccess;
         }
         return IOService::callPlatformFunction(functionName,waitForFunction,param1,param2,param3,param4);
     }

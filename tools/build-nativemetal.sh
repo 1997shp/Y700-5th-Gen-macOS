@@ -13,7 +13,7 @@ W="${NM_WORK:-$ROOT/build/nm-work}"
 PATCH_DIR="$ROOT/patches/nativemetal"
 
 ICELAND_REPO="${ICELAND_REPO:-https://github.com/mzakamin-hub/iceland-gpu-userland.git}"
-ICELAND_COMMIT="${ICELAND_COMMIT:-45cb1b60c3fb9803f789715759528557d4cb6563}"
+ICELAND_COMMIT="${ICELAND_COMMIT:-45cb1b60c373de3d0a68f5daa98062b6843d69bb}"
 NM_REPO="${NM_REPO:-https://github.com/UniXNU/NativeMetal.git}"
 NM_COMMIT="${NM_COMMIT:-e6fc48081f8ccf01c17d11fe4aabb98128549158}"
 TARGET=arm64e-apple-macos27.0

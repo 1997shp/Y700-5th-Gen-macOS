@@ -159,9 +159,11 @@ bool copyFrame(Session *s,const Frame &f,sm8750video::vtsurface::Caller &c) {
   if(!f.memory || f.memory->getLength()<f.length || !f.cpu || !contract::layout(f.layout,f.length) || !contract::surface(c.layout,f.layout.width,f.layout.height,f.layout.format)){failure(s,60,kBadData);return false;}
   const IOReturn prepared=c.memory->prepare();
   if(prepared){failure(s,61,int(prepared));return false;}
-  sm8750video::vtsurface::lock(c,sm8750video::vtsurface::kLockWrite);
-  bool ok=copyToDescriptor(f,c.layout,c.memory,c.offset);
-  sm8750video::vtsurface::unlock(c);
+  bool ok=sm8750video::vtsurface::lock(c,sm8750video::vtsurface::kLockWrite);
+  if(ok){
+    ok=copyToDescriptor(f,c.layout,c.memory,c.offset);
+    sm8750video::vtsurface::unlock(c);
+  }
   const IOReturn completed=c.memory->complete();
   if(completed){failure(s,83,int(completed));ok=false;}
   if(!ok)failure(s,62,kNoMemory);
@@ -325,16 +327,19 @@ void worker(void *arg,wait_result_t){
             uint32_t zcIova=0;int zcSlot=-1;int bindRc=0;
             if(!refusal){
               // The VPU writes the surface from here to the frame's FBD: hold IOSurface's device lock that long.
-              sm8750video::vtsurface::lock(c,sm8750video::vtsurface::kLockWrite);
-              bindRc=sm8750_video_native_zerocopy_bind(s->native,c.memory,plan.offset,l.bytes,&zcIova,&zcSlot);
-              if(bindRc==sm8750video::kErrSmmu){
-                sm8750video::vtsurface::release(c);
-                failure(s,70,bindRc);break;
+              if(!sm8750video::vtsurface::lock(c,sm8750video::vtsurface::kLockWrite)){
+                refusal="lock";
+              }else{
+                bindRc=sm8750_video_native_zerocopy_bind(s->native,c.memory,plan.offset,l.bytes,&zcIova,&zcSlot);
+                if(bindRc==sm8750video::kErrSmmu){
+                  sm8750video::vtsurface::release(c);
+                  failure(s,70,bindRc);break;
+                }
+                if(bindRc==1)refusal="slot-busy";
+                else if(bindRc==sm8750video::kErrNoMemory)refusal="slots-full";
+                else if(bindRc!=0)refusal="memory";
+                if(refusal)sm8750video::vtsurface::unlock(c);
               }
-              if(bindRc==1)refusal="slot-busy";
-              else if(bindRc==sm8750video::kErrNoMemory)refusal="slots-full";
-              else if(bindRc!=0)refusal="memory";
-              if(refusal)sm8750video::vtsurface::unlock(c);
             }
             if(!refusal){
               const int rrc=sm8750_video_native_raw_requeue(s->native,uint32_t(freeIdx),zcIova,zcSlot);

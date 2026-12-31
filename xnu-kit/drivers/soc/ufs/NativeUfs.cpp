@@ -89,6 +89,8 @@ volatile uint32_t native_ufs_hce = 0;
 volatile uint32_t native_ufs_utrl_ready = 0;
 volatile uint32_t native_ufs_uic_status = 0;
 volatile uint32_t native_ufs_uic_result = 0;
+volatile uint32_t native_ufs_coherent = 0;
+volatile int32_t native_ufs_coherent_probe = 0;
 }
 
 
@@ -195,6 +197,9 @@ static void cacheClean (const void *start, size_t length)
   __asm__ volatile ("dsb sy" ::: "memory");
 }
 
+static UfsSmmuState gSmmuState;
+static uint64_t *gSmmuTableVirt = nullptr;
+
 // Origin: https://github.com/xuqian-git/UniXNU-erhai @ c18858bb442308cd6ed5dcf8539fb82e8ecb8fb1, drivers/NativeUfs/NativeUfs.cpp
 // qian, 2026-10-23: NativeUfs: baldur UFS reads work (identity stage-1 SMMU context, Hibern8 exit)
 static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &keep, uint32_t *report,
@@ -220,15 +225,16 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
   // (FSR TF, FSYNR0.PLVL=0): the walk really starts at level 0. Page 0 therefore works as
   // either: entry 0 is a table pointing at page 1 (level 0 reading: 0..512 GiB), entries
   // 1.. are 1 GiB blocks (level 1 reading; DMA never sits in the first GiB). Page 1 holds
-  // the 512 level-1 blocks. Block: AttrIndx 0 (write-back), AP=01, inner shareable, AF.
-  constexpr uint64_t block = 0x741;
+  // the 512 level-1 blocks. Block: nG (bit 11, private ASID), AttrIndx 0 (write-back), AP=01, IS, AF.
+  constexpr uint64_t block = kUfsSmmuBlockWbIs;
   for (unsigned index = 0; index < 512; index++) {
     entry[index] = index ? ((uint64_t (index) << 30) | block) : ((tablePhys + 4096) | 3);
     entry[512 + index] = (uint64_t (index) << 30) | block;
   }
   cacheClean (entry, 8192);
+  gSmmuTableVirt = entry;
 
-  unsigned index = 0, bank = 0;
+  unsigned index = 0, bank = 0, asid = 0;
   uint32_t cbar = 0, sctlr = 0;
   {
     Sm8750AppsSmmuGuard smmuGuard (0x55465330u);
@@ -250,6 +256,7 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
     }
     bank = plan.bank;
     index = plan.slot;
+    const unsigned banks = gRootDiagnostic.smmuId1 & 255U;
     uintptr_t cb = smmu + (plan.pages + bank) * 4096;
     auto readGr = [smmu](unsigned offset) { return read32 (smmu, offset); };
     auto writeGr = [smmu](unsigned offset, uint32_t value) {
@@ -268,6 +275,11 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
       panic ("NATIVE_UFS smmu: %s idx=%u bank=%u cba2r=%x", failure, index, bank,
              gRootDiagnostic.cba2r);
     }
+    // Allocate a private non-zero ASID not held by any other active apps_smmu bank (never alias ASID 0).
+    asid = ufsSmmuFreeAsid (plan.pages, banks, bank, readGr);
+    if (!asid) {
+      panic ("NATIVE_UFS smmu: no free ASID (banks=%u bank=%u)", banks, bank);
+    }
     unsigned ias = ufsSmmuAddressBits (read32 (smmu, 0x28) & 15);
     if (ias < 32 || ias > 39) {
       panic ("NATIVE_UFS smmu: identity map needs 32..39-bit input, idr2=%x", read32 (smmu, 0x28));
@@ -276,28 +288,34 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
       write32 (cb, offset, value);
       __asm__ volatile ("dsb sy" ::: "memory");
     };
+    const uint32_t tcr2 = ((read32 (smmu, 0x28) >> 4) & 7) | (7U << 15);
+    const uint32_t ttbr0Lo = static_cast<uint32_t> (tablePhys);
+    const uint32_t ttbr0Hi = static_cast<uint32_t> (tablePhys >> 32) | (asid << 16);
+    const uint32_t ttbr1Hi = asid << 16;
+    const uint32_t tcr = (64 - ias) | (1U << 8) | (1U << 10) | (3U << 12) | (1U << 23);  // T0SZ, WB walks, IS, 4K, EPD1
     put (0x0, 0);                                         // SCTLR off while programming
     // TCR2: PASize = IDR2.OAS, SEP = upstream (7). Hardware 2026-10-23: with SEP=0 (sign bit 31)
     // the DMA address 0x8c806a000 was taken as a TTBR1 address and faulted at level 0 (EPD1).
-    put (0x10, ((read32 (smmu, 0x28) >> 4) & 7) | (7U << 15));
-    put (0x20, static_cast<uint32_t> (tablePhys));        // TTBR0, ASID 0
-    put (0x24, static_cast<uint32_t> (tablePhys >> 32));
+    put (0x10, tcr2);
+    put (0x20, ttbr0Lo);                                  // TTBR0 with private non-zero ASID
+    put (0x24, ttbr0Hi);
     put (0x28, 0);
-    put (0x2c, 0);
-    uint32_t tcr = (64 - ias) | (1U << 8) | (1U << 10) | (3U << 12) | (1U << 23);  // T0SZ, WB walks, IS, 4K, EPD1
+    put (0x2c, ttbr1Hi);
     put (0x30, tcr);
     put (0x34, 0);
-    put (0x38, 0x0444ff);                                 // MAIR0: attr0 WB, attr1 NC, attr2 device
+    put (0x38, kUfsSmmuMairWb);                           // MAIR0: attr0 WB, attr1 NC, attr2 device
     put (0x3c, 0);
     put (0x58, read32 (cb, 0x58));                        // clear stale FSR
-    put (0x618, ~0U);                                       // TLBIALL
-    put (0x7f0, ~0U);                                       // TLBSYNC
+    put (0x618, ~0U);                                     // TLBIALL
+    put (0x7f0, ~0U);                                     // TLBSYNC
     for (unsigned loops = 0; (read32 (cb, 0x7f4) & 1) && loops < 100000; loops++) IODelay (1);
     if (read32 (cb, 0x7f4) & 1) panic ("NATIVE_UFS: context TLB sync timeout");
-    put (0x0, 0x67);                                      // M | TRE | AFE | CFRE | CFIE, faults terminate
+    put (0x0, kUfsSmmuSctlrIdentity);                     // M | TRE | AFE | CFRE | CFIE, faults terminate
     sctlr = read32 (cb, 0x0);
-    if (sctlr != 0x67 || read32 (cb, 0x30) != tcr) {
-      panic ("NATIVE_UFS smmu: identity context readback sctlr=%x tcr=%x ttbr0=%x", sctlr, read32 (cb, 0x30), read32 (cb, 0x20));
+    if (sctlr != kUfsSmmuSctlrIdentity || read32 (cb, 0x30) != tcr ||
+        read32 (cb, 0x20) != ttbr0Lo || read32 (cb, 0x24) != ttbr0Hi || read32 (cb, 0x2c) != ttbr1Hi) {
+      panic ("NATIVE_UFS smmu: identity context readback sctlr=%x tcr=%x ttbr0=%x/%x ttbr1hi=%x",
+             sctlr, read32 (cb, 0x30), read32 (cb, 0x20), read32 (cb, 0x24), read32 (cb, 0x2c));
     }
     gRootDiagnostic.sctlr = sctlr;
     failure = attachUfsStream (plan, stream, readGr, writeGr);
@@ -312,8 +330,24 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
     }
     gRootDiagnostic.smr = readGr (0x800 + 4 * index);
     gRootDiagnostic.s2cr = readGr (0xc00 + 4 * index);
+    gSmmuState = {};
+    gSmmuState.valid = true;
+    gSmmuState.stream = stream;
+    gSmmuState.slot = index;
+    gSmmuState.bank = bank;
+    gSmmuState.pages = plan.pages;
+    gSmmuState.banks = banks;
+    gSmmuState.asid = asid;
+    gSmmuState.cbar = cbar;
+    gSmmuState.cba2r = 1U;
+    gSmmuState.tcr2 = tcr2;
+    gSmmuState.tcr = tcr;
+    gSmmuState.mair0 = kUfsSmmuMairWb;
+    gSmmuState.sctlr = sctlr;
+    gSmmuState.tablePhys = tablePhys;
   }
-  IOLog ("NativeUfs: stage-1 active SID=%x slot=%u bank=%u sctlr=%x\n", stream, index, bank, sctlr);
+  IOLog ("NativeUfs: stage-1 active SID=%x slot=%u bank=%u asid=%u cbar=%08x sctlr=%x\n",
+         stream, index, bank, asid, cbar, sctlr);
   report[0] = index | (bank << 16);
   report[1] = cbar;
   report[2] = sctlr;
@@ -386,6 +420,16 @@ static void cacheInvalidate (const void *start, size_t length)
   __asm__ volatile ("dsb sy" ::: "memory");
 }
 
+static inline void ufsCoherentRelease (void)
+{
+  __asm__ volatile ("dmb oshst" ::: "memory");
+}
+
+static inline void ufsCoherentAcquire (void)
+{
+  __asm__ volatile ("dmb oshld" ::: "memory");
+}
+
 static void hostWrite (unsigned offset, uint32_t value)
 {
   __asm__ volatile ("dsb sy" ::: "memory");
@@ -449,6 +493,7 @@ static void hostPowerPanic (const char *text)
 static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount);
 static bool hostPowerRestoreClocks (const char **why);
 static bool hostPowerClocksUp (void);
+static bool hostPowerVerifySmmu (const char **why);
 #include "RootPower.h"
 
 // ---- Completion interrupt and async queue --------------------------------------------------------------------------
@@ -554,8 +599,10 @@ struct XnuUfsAsyncPort {
   uint64_t now () { return mach_absolute_time (); }
   uint32_t readOcs (unsigned slotIndex) {
     const UfsSlot &slot = gSlotGeom[slotIndex];
-    if (!gListUncached) {
+    if (!gListUncached && !gUfsCoherent) {
       cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);
+    } else if (gUfsCoherent) {
+      ufsCoherentAcquire ();
     } else {
       __asm__ volatile ("dsb oshld" ::: "memory");
     }
@@ -720,8 +767,12 @@ static bool hostRecoverRun (const char *reason)
   if (gSlotPool.count == 1) {
     memcpy (slot.utrd, saved, 32);
     memcpy (slot.ucd, saved + 32, kUcdStride);
-    if (!gListUncached) cacheCivac (slot.utrd, 32);
-    cacheCivac (slot.ucd, kUcdStride);
+    if (gUfsCoherent) {
+      ufsCoherentRelease ();
+    } else {
+      if (!gListUncached) cacheCivac (slot.utrd, 32);
+      cacheCivac (slot.ucd, kUcdStride);
+    }
   }
   gRecoverOwner = nullptr;
   IOLockUnlock (gHost.lock);
@@ -818,9 +869,21 @@ static void hostDmaCachePhys (const UfsPrd *prd, unsigned prds, unsigned op)
   }
   __asm__ volatile ("dsb sy" ::: "memory");
 }
-static void hostDmaCleanPhys (const UfsPrd *prd, unsigned prds) { hostDmaCachePhys (prd, prds, kDmaCacheClean); }
-static void hostDmaCivacPhys (const UfsPrd *prd, unsigned prds) { hostDmaCachePhys (prd, prds, kDmaCacheCivac); }
-static void hostDmaInvalPhys (const UfsPrd *prd, unsigned prds) { hostDmaCachePhys (prd, prds, kDmaCacheInval); }
+static void hostDmaCleanPhys (const UfsPrd *prd, unsigned prds)
+{
+  if (gUfsCoherent) { ufsCoherentRelease (); return; }
+  hostDmaCachePhys (prd, prds, kDmaCacheClean);
+}
+static void hostDmaCivacPhys (const UfsPrd *prd, unsigned prds)
+{
+  if (gUfsCoherent) { ufsCoherentRelease (); return; }
+  hostDmaCachePhys (prd, prds, kDmaCacheCivac);
+}
+static void hostDmaInvalPhys (const UfsPrd *prd, unsigned prds)
+{
+  if (gUfsCoherent) { ufsCoherentAcquire (); return; }
+  hostDmaCachePhys (prd, prds, kDmaCacheInval);
+}
 extern "C" void native_ufs_set_zero_copy (int on) { gZeroCopy = on != 0; }
 
 static void hostEnableInterrupt (void)
@@ -898,15 +961,20 @@ static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, IOOptionBits ca
   cacheCivac (*virt, bytes);
   return dma;
 }
-static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
+static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide, bool uncached)
 {
   if (gListDma || regionSlots < 2 || entries < regionSlots) return;
   uint8_t *cached = nullptr; uint64_t listPhys = 0;
-  IOBufferMemoryDescriptor *list = hostContiguous (4096, kIOMapWriteCombineCache, wide, &cached, &listPhys);
+  const IOOptionBits cacheMode = uncached ? kIOMapWriteCombineCache : 0;
+  IOBufferMemoryDescriptor *list = hostContiguous (4096, cacheMode, wide, &cached, &listPhys);
   if (!list) return;
-  OSSharedPtr<IOMemoryMap> map (list->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
-  uint8_t *listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
-  if (!listVirt) { list->release (); return; }
+  OSSharedPtr<IOMemoryMap> map;
+  uint8_t *listVirt = cached;
+  if (uncached) {
+    map = OSSharedPtr<IOMemoryMap> (list->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
+    listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
+    if (!listVirt) { list->release (); return; }
+  }
   for (unsigned i = 0; i < 4096; ++i) listVirt[i] = 0;
   __asm__ volatile ("dsb sy" ::: "memory");
   gListDma = list; gListMap = map; gUtrlPhys = listPhys;
@@ -914,7 +982,7 @@ static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
   for (unsigned s = 0; s < regionSlots; ++s)
     hostSlotGeometry (s, listVirt + 32 * s, s, gHost.virt + ufsSlotUcdOffset (s), gHost.phys + ufsSlotUcdOffset (s),
                       gHost.virt + ufsSlotDataOffset (s), gHost.phys + ufsSlotDataOffset (s));
-  gListUncached = true;
+  gListUncached = uncached;
   unsigned total = regionSlots;
   native_ufs_list_mode = 1;
   uint8_t *b = nullptr; uint64_t bPhys = 0;
@@ -927,6 +995,156 @@ static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
   }
   hostSlotsInit (total, gHost.lock);
   native_ufs_slots = gSlotPool.count;
+}
+
+static bool ufsCoherenceWanted (void)
+{
+  static int cached = -1;
+  if (cached < 0) {
+    uint32_t value = 1;
+    const bool present = PE_parse_boot_argn ("native-ufs-coherent", &value, sizeof (value));
+    cached = ufsCoherenceWantedValue (present, value) ? 1 : 0;
+  }
+  return cached != 0;
+}
+
+static bool hostSwitchSmmuCbar (uint32_t newCbar, const char **why)
+{
+  if (!gHost.smmu || !gSmmuState.valid) {
+    if (why) *why = "SMMU state not initialized";
+    return false;
+  }
+  Sm8750AppsSmmuGuard smmuGuard (0x55465332u);
+  if (!smmuGuard.held) {
+    if (why) *why = "apps SMMU lock timeout";
+    return false;
+  }
+  const uintptr_t smmu = gHost.smmu;
+  auto readGr = [smmu] (unsigned offset) { return read32 (smmu, offset); };
+  auto writeGr = [smmu] (unsigned offset, uint32_t value) {
+    write32 (smmu, offset, value);
+    __asm__ volatile ("dsb sy" ::: "memory");
+  };
+  auto syncWait = [smmu] (unsigned statusOffset) -> bool {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline (100, kMillisecondScale, &deadline);
+    while (read32 (smmu, statusOffset) & 1U) {
+      if (mach_absolute_time () >= deadline) return false;
+      IODelay (1);
+    }
+    return true;
+  };
+  const char *err = switchUfsSmmuCbar (gSmmuState, newCbar, readGr, writeGr, syncWait);
+  gRootDiagnostic.cbar = gSmmuState.cbar;
+  if (err) {
+    if (why) *why = err;
+    return false;
+  }
+  return true;
+}
+
+// Mandatory 6-read two-way runtime coherency probe before dropping per-I/O software cache maintenance.
+// Entered with queue running in proven incoherent mode (CBAR=0x10000, Region A); returns false only on a fatal
+// transport/queue error. On any probe failure or CBAR rejection, rolls back cleanly to CBAR=0x10000 + WC UTRL
+// and stays in safe software cache-maintenance mode (gUfsCoherent = false).
+static bool probeUfsCoherence (unsigned regionSlots, unsigned entries, bool wide, const char **why)
+{
+  uint8_t *ref = static_cast<uint8_t *> (IOMallocAligned (4096, 4096));
+  uint8_t *ref0 = static_cast<uint8_t *> (IOMallocAligned (4096, 4096));
+  uint8_t *probeVirt = nullptr;
+  uint64_t probePhys = 0;
+  IOBufferMemoryDescriptor *probeDma = (ref && ref0) ? hostContiguous (4096, 0, wide, &probeVirt, &probePhys) : nullptr;
+  auto cleanupRefs = [&] () {
+    if (ref) { IOFreeAligned (ref, 4096); ref = nullptr; }
+    if (ref0) { IOFreeAligned (ref0, 4096); ref0 = nullptr; }
+    if (probeDma && !gHost.down) { probeDma->release (); probeDma = nullptr; }
+  };
+
+  int prepFail = 0;
+  const char *prepReason = nullptr;
+  if (!ref || !ref0 || !probeDma) {
+    prepFail = -10;
+    prepReason = "probe buffer allocation";
+  } else {
+    bzero (ref, 4096);
+    bzero (ref0, 4096);
+    if (hostRead4k (0, 1, 1, ref) != kIOReturnSuccess || hostRead4k (0, 0, 1, ref0) != kIOReturnSuccess) {
+      prepFail = -10;
+      prepReason = "reference block read failed";
+    } else if (memcmp (ref, ref0, 4096) == 0) {
+      prepFail = -11;
+      prepReason = "LBA 0 and LBA 1 identical";
+    }
+  }
+  if (prepFail) {
+    native_ufs_coherent = 0;
+    native_ufs_coherent_probe = prepFail;
+    IOLog ("NativeUfs: coherency probe skipped (%s, code %d); staying in software cache-maintenance mode\n",
+           prepReason, prepFail);
+    cleanupRefs ();
+    if (gHost.down) {
+      *why = "coherency reference read transport down";
+      return false;
+    }
+    if (!hostStopQueue (why)) return false;
+    hostSlotsUpgrade (regionSlots, entries, wide, /*uncached=*/true);
+    return hostStartQueue (why);
+  }
+
+  if (!hostStopQueue (why)) {
+    cleanupRefs ();
+    return false;
+  }
+  const char *cbarWhy = nullptr;
+  if (!hostSwitchSmmuCbar (kUfsSmmuCbarStage1, &cbarWhy)) {
+    native_ufs_coherent = 0;
+    native_ufs_coherent_probe = -13;
+    IOLog ("NativeUfs: stage-1 coherent CBAR %#x rejected (%s); staying in software cache-maintenance mode\n",
+           kUfsSmmuCbarStage1, cbarWhy ? cbarWhy : "error");
+    cleanupRefs ();
+    hostSlotsUpgrade (regionSlots, entries, wide, /*uncached=*/true);
+    return hostStartQueue (why);
+  }
+  if (!hostStartQueue (why)) {
+    const char *rbWhy = nullptr;
+    (void) hostSwitchSmmuCbar (kUfsSmmuCbarBypass, &rbWhy);
+    cleanupRefs ();
+    return false;
+  }
+
+  int outcome = 0;
+  auto faulted = [] () -> bool { return gHost.cb && (read32 (gHost.cb, 0x58) & kUfsSmmuFaults) != 0; };
+  const bool coherent = hostProbeSnoop (probeVirt, probePhys, ref, ref0, faulted, &outcome);
+  native_ufs_coherent = coherent ? 1U : 0U;
+  native_ufs_coherent_probe = outcome;
+  cleanupRefs ();
+
+  if (gHost.down) {
+    IOLog ("NativeUfs: two-way coherency probe transport failure (code %d)\n", outcome);
+    *why = "coherency probe transport down";
+    return false;
+  }
+  if (coherent) {
+    IOLog ("NativeUfs: two-way coherency probe PASSED (6/6 reads: writes+reads snoop CPU caches); coherent DMA enabled "
+           "(bank=%u asid=%u cbar=%08x)\n", gSmmuState.bank, gSmmuState.asid, gSmmuState.cbar);
+  } else {
+    const int round = (outcome <= -1 && outcome >= -6) ? -outcome : 0;
+    const char *phase = round >= 1 && round <= 3 ? "write-snoop" : round >= 4 && round <= 6 ? "read-snoop" : "setup";
+    IOLog ("NativeUfs: two-way coherency probe FAILED (code %d, round %d/6, %s); rolling back CBAR to %#x and staying in "
+           "software cache-maintenance mode\n", outcome, round, phase, kUfsSmmuCbarBypass);
+  }
+
+  if (!hostStopQueue (why)) return false;
+  if (!coherent) {
+    const char *rbWhy = nullptr;
+    if (!hostSwitchSmmuCbar (kUfsSmmuCbarBypass, &rbWhy)) {
+      IOLog ("NativeUfs: CBAR rollback to %#x FAILED (%s)\n", kUfsSmmuCbarBypass, rbWhy ? rbWhy : "error");
+      *why = rbWhy ? rbWhy : "SMMU CBAR rollback failed";
+      return false;
+    }
+  }
+  hostSlotsUpgrade (regionSlots, entries, wide, /*uncached=*/!coherent);
+  return hostStartQueue (why);
 }
 
 // Bring the live controller up for reading: map, SMMU pass-through for the UFS stream, take over
@@ -1050,7 +1268,8 @@ static bool hostBringUp (const char **why)
     }
     gDmaLimit = limit;
   }
-  hostSlotsUpgrade (regionSlots, entries, wide);
+  const bool wantCoherent = ufsCoherenceWanted ();
+  if (!wantCoherent) hostSlotsUpgrade (regionSlots, entries, wide, /*uncached=*/true);
   if (!hostStartQueue (why)) return false;
   rootStage ("NOP OUT");
   // NOP OUT proves the transport before touching the SCSI layer.
@@ -1085,6 +1304,18 @@ static bool hostBringUp (const char **why)
     uint32_t scsi = 0;
     if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {
       gHost.ready = true;
+      if (!wantCoherent) {
+        native_ufs_coherent = 0;
+        native_ufs_coherent_probe = 0;
+        IOLog ("NativeUfs: coherent DMA disabled by native-ufs-coherent=0 (software cache maintenance active; bank=%u asid=%u)\n",
+               gSmmuState.bank, gSmmuState.asid);
+      } else {
+        rootStage ("coherency probe");
+        if (!probeUfsCoherence (regionSlots, entries, wide, why)) {
+          gHost.ready = false;
+          return false;
+        }
+      }
       // What a host reset restores (UfsReset.h): taken with the link as the boot firmware left it and AHIT 0 (hostWakeLink).
       XnuResetPort port { ufsSlot (0) };
       gLinkSnapshot = ufs_reset::take (port);
@@ -1554,9 +1785,11 @@ static void perfLinkLine (void)
   for (unsigned i = 0; i < sizeof (kAttr) / sizeof (kAttr[0]); ++i)
     if (!native_ufs_dme_get (kAttr[i], 0, &v[i])) v[i] = 0xffffffffU;
   IOLog ("NativeUfs: perf link: tx gear %u lanes %u of %u, rx gear %u lanes %u of %u, pwrmode %02x (rx<<4|tx: 1 fast, 2 slow, 4 fastauto,"
-         " 5 slowauto), hs series %u (1 A, 2 B), termination tx %u rx %u; ahit %08x; slots %u, list mode %u, zero copy %d, dma limit %llx\n",
+         " 5 slowauto), hs series %u (1 A, 2 B), termination tx %u rx %u; ahit %08x; slots %u, list mode %u, zero copy %d, dma limit %llx, "
+         "coherent %u (probe %d, bank %u, asid %u, cbar %08x)\n",
          v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], read32 (gHost.hc, 0x18), native_ufs_slots, native_ufs_list_mode,
-         gZeroCopy ? 1 : 0, static_cast<unsigned long long> (gDmaLimit));
+         gZeroCopy ? 1 : 0, static_cast<unsigned long long> (gDmaLimit),
+         native_ufs_coherent, native_ufs_coherent_probe, gSmmuState.bank, gSmmuState.asid, gSmmuState.cbar);
 }
 
 // ---- System sleep: the power tree (UniXNU-piano, native-ufs-suspend=1; RootPower.h has the sequence) ----------------------------
@@ -1626,6 +1859,44 @@ static bool hostPowerRestoreClocks (const char **why)
 static bool hostPowerClocksUp (void)
 {
   return !gPowerClockState.active && !gPowerClockState.gatedMask && !gPowerClockState.memPhyCollapsed && !gPowerClockState.phyGdscCollapsed;
+}
+static bool hostPowerVerifySmmu (const char **why)
+{
+  if (!gSmmuState.valid || !gHost.smmu) return true;
+  Sm8750AppsSmmuGuard smmuGuard (0x55465331u);
+  if (!smmuGuard.held) {
+    if (why) *why = "apps SMMU lock timeout";
+    return false;
+  }
+  const uintptr_t smmu = gHost.smmu;
+  auto readGr = [smmu] (unsigned offset) { return read32 (smmu, offset); };
+  if (verifyUfsSmmuState (gSmmuState, readGr)) return true;
+  if (gSmmuTableVirt) cacheClean (gSmmuTableVirt, 8192);
+  auto writeGr = [smmu] (unsigned offset, uint32_t value) {
+    write32 (smmu, offset, value);
+    __asm__ volatile ("dsb sy" ::: "memory");
+  };
+  auto syncWait = [smmu] (unsigned statusOffset) -> bool {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline (100, kMillisecondScale, &deadline);
+    while (read32 (smmu, statusOffset) & 1U) {
+      if (mach_absolute_time () >= deadline) return false;
+      IODelay (1);
+    }
+    return true;
+  };
+  const unsigned prevAsid = gSmmuState.asid;
+  const char *err = restoreUfsSmmuState (gSmmuState, readGr, writeGr, syncWait);
+  if (err) {
+    hostPowerLog ("resume: SMMU restore FAILED: %s (bank=%u asid=%u cbar=%08x)",
+                  err, gSmmuState.bank, gSmmuState.asid, gSmmuState.cbar);
+    if (why) *why = err;
+    return false;
+  }
+  gRootDiagnostic.cbar = gSmmuState.cbar;
+  hostPowerLog ("resume: SMMU bank/ASID restored (bank=%u asid=%u->%u cbar=%08x sctlr=%08x)",
+                gSmmuState.bank, prevAsid, gSmmuState.asid, gSmmuState.cbar, gSmmuState.sctlr);
+  return true;
 }
 }
 
