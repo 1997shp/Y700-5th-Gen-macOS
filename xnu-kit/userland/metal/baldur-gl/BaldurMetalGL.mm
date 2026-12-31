@@ -199,6 +199,7 @@ static baldur_metal_gl::LlvmMetadataOps makeLlvmMetadataOps(const GlirCodegenAPI
 // Persistent 16 MiB-stack worker thread for GLIR->AIR LLVM codegen so shader cache misses do not
 // pay per-shader pthread_create / 16 MiB stack mmap / pthread_join / munmap overhead.
 struct GlirLargeStackWorker {
+    pthread_mutex_t callMu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cvReq = PTHREAD_COND_INITIALIZER;
     pthread_cond_t cvDone = PTHREAD_COND_INITIALIZER;
@@ -250,10 +251,9 @@ struct GlirLargeStackWorker {
             body();
             return;
         }
+        // Serialize callers so at most one thread waits on cvDone (prevents lost wakeup with pthread_cond_signal).
+        pthread_mutex_lock(&callMu);
         pthread_mutex_lock(&mu);
-        while (hasWork) {
-            pthread_cond_wait(&cvDone, &mu);
-        }
         pendingBody = body;
         hasWork = true;
         pthread_cond_signal(&cvReq);
@@ -261,6 +261,7 @@ struct GlirLargeStackWorker {
             pthread_cond_wait(&cvDone, &mu);
         }
         pthread_mutex_unlock(&mu);
+        pthread_mutex_unlock(&callMu);
     }
 };
 

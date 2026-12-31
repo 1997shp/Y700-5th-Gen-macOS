@@ -230,8 +230,25 @@ if [ -f "$ROOT/tools/baldur-osk/tests/baldur_osk_core_test.c" ]; then
   run_test "baldur-osk-core" bash -c '
     "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
       -I"$ROOT/tools/baldur-osk" \
-      "$ROOT/tools/baldur-osk/tests/baldur_osk_core_test.c" -o "$OUT/t_osk_core"
+      "$ROOT/tools/baldur-osk/tests/baldur_osk_core_test.c" -lm -o "$OUT/t_osk_core"
     "$OUT/t_osk_core"
+  '
+fi
+if [ -f drivers/soc/thermal/tests/smc_temp.cpp ]; then
+  run_test "smc-temp-bridge" bash -c '
+    "$CXX" -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+      -Idrivers/soc/thermal -Idrivers/common/include \
+      drivers/soc/thermal/tests/smc_temp.cpp -o "$OUT/t_smc_temp"
+    "$OUT/t_smc_temp"
+  '
+fi
+if [ -f drivers/soc/thermal/tests/channels.cpp ]; then
+  run_test "thermal-pmic-adc-channels" bash -c '
+    python3 drivers/soc/thermal/board-header.py boards/baldur/board.toml "$OUT/BaldurThermalConnectors.h"
+    "$CXX" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+      -I"$OUT" -Idrivers/soc/thermal -Idrivers/common/include \
+      drivers/soc/thermal/tests/channels.cpp -o "$OUT/t_thermal_channels"
+    "$OUT/t_thermal_channels"
   '
 fi
 

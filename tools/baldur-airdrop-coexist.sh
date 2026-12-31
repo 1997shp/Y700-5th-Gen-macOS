@@ -176,7 +176,7 @@ probe_awdl_iface() {
 }
 
 is_display_asleep() {
-  ioreg -l -r -c NativeGopDisplay -d 1 2>/dev/null | grep -q '"sm8750-display-power" = 0'
+  ioreg -l -r -c NativeGopDisplay -d 1 2>/dev/null | grep -Eq '"sm8750-display-power" = (No|0)'
 }
 
 # Coordinate /tmp/allow_awdl with local.baldur.power-auto (baldur-power-daemon) so
