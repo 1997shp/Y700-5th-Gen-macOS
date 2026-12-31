@@ -3052,6 +3052,7 @@ void portManager(IOService *self)
   if (gArgs.uor) note("ucsi: SET_UOR disabled: Sm8750Power owns the mailbox");
   stage(41, "port manager: running (event-driven)");
   bool first = true;   // the properties from the start ("waiting for Sm8750Power's DSP channel")
+  bool prevPmSleepWanted = false;
   for (;;) {
     const uint32_t seen = gPortWake.now();
     const uint64_t now = nowMs();
@@ -3176,27 +3177,41 @@ void portManager(IOService *self)
       const HostPmStep pmStep = gBaldurPm.nextStep();
       pmSleepWanted = gBaldurPm.sleepWanted;
       IOLockUnlock(gBaldurPmLock);
-      if (pmStep == HostPmStep::teardown && gLive.active) {
-        const uint64_t t0 = nowMs();
-        note("baldur pm (dual-role): system will sleep -> returning controller to Sm8750Dwc3");
-        const bool stopped = liveDown(gLive);
-        const uint8_t restoreDevPort = (gArgs.usbPort == 1) ? 2u : 1u;
-        if (muxActive) (void)baldurApplyMux(restoreDevPort == 2u);
-        gActiveHostPort = 0;
-        const bool reclaimed = stopped && baldurReclaimToDevice(restoreDevPort);
-        const uint64_t downMs = nowMs() - t0;
-        gLoan.returned(stopped, stopped, reclaimed);
-        if (reclaimed) {
-          gLoan.disconnected();
-          gTrace.end();
+      if (prevPmSleepWanted && !pmSleepWanted && muxActive) {
+        muxResyncPending = true;
+      }
+      prevPmSleepWanted = pmSleepWanted;
+      if (pmStep == HostPmStep::teardown) {
+        if (gLive.active) {
+          const uint64_t t0 = nowMs();
+          note("baldur pm (dual-role): system will sleep -> returning controller to Sm8750Dwc3");
+          const bool stopped = liveDown(gLive);
+          const uint8_t restoreDevPort = (gArgs.usbPort == 1) ? 2u : 1u;
+          if (muxActive) (void)baldurApplyMux(restoreDevPort == 2u);
+          gActiveHostPort = 0;
+          const bool reclaimed = stopped && baldurReclaimToDevice(restoreDevPort);
+          const uint64_t downMs = nowMs() - t0;
+          gLoan.returned(stopped, stopped, reclaimed);
+          if (reclaimed) {
+            gLoan.disconnected();
+            gTrace.end();
+          }
+          rs.done(SwitchAction::toDevice, reclaimed);
+          rs2.done(SwitchAction::toDevice, reclaimed);
+          IOLockLock(gBaldurPmLock);
+          void *ref = gBaldurPm.finishTeardown(stopped && reclaimed, downMs, gNub == nullptr);
+          IOLockUnlock(gBaldurPmLock);
+          publishBaldurPm(self, reclaimed ? "asleep" : "teardown-warn", 0, 0);
+          if (ref) acknowledgeSleepWakeNotification(ref);
+        } else {
+          // Host session already tore down between onWillSleep() and portManager(): finish state
+          // transition and acknowledge IOPM immediately so sleep never hangs or wedges in sleeping.
+          IOLockLock(gBaldurPmLock);
+          void *ref = gBaldurPm.finishTeardown(true, 0, gNub == nullptr);
+          IOLockUnlock(gBaldurPmLock);
+          publishBaldurPm(self, "asleep", 0, 0);
+          if (ref) acknowledgeSleepWakeNotification(ref);
         }
-        rs.done(SwitchAction::toDevice, reclaimed);
-        rs2.done(SwitchAction::toDevice, reclaimed);
-        IOLockLock(gBaldurPmLock);
-        void *ref = gBaldurPm.finishTeardown(stopped && reclaimed, downMs, gNub == nullptr);
-        IOLockUnlock(gBaldurPmLock);
-        publishBaldurPm(self, reclaimed ? "asleep" : "teardown-warn", 0, 0);
-        if (ref) acknowledgeSleepWakeNotification(ref);
       } else if (pmStep == HostPmStep::restore) {
         muxResyncPending = muxActive;
         IOLockLock(gBaldurPmLock);

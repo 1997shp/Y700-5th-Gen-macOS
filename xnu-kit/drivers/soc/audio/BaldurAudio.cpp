@@ -2,6 +2,7 @@
 // One ADSP client services both directions and dispatches their independent graph and data replies.
 // Portable AudioReach encoders, sequencing and completion tracking are from Sm8750Audio.
 #include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread.h>
@@ -50,7 +51,7 @@ DspLink link;
 unsigned volume=100;
 bool wakeup, requested, mute, available, inputAvailable, servicePublished;
 // This predicate is shared with a free worker function, not IOService's PM state.
-bool gChannelRegistrationComplete;
+bool gChannelRegistrationComplete, gWorkerExited;
 ArSpeakerPlan plan;
 ArSeq seq;
 ArPump pump;
@@ -520,19 +521,20 @@ void packet(const Message &m) {
     if(gAudioMode>=3u) baldurcapture::packet(m.bytes,m.size,answer,kind);
 }
 void worker(void *,wait_result_t) {
-    service->setProperty("PlaybackStartupPhase","waiting for channel registration");
     IOLog("BaldurAudio: playback worker entered (mode=%u)\n",gAudioMode);
     IOLockLock(lock);
     while (!gChannelRegistrationComplete)
         IOLockSleep(lock,&gChannelRegistrationComplete,THREAD_UNINT);
     bool registered = channel != nullptr;
-    IOLockUnlock(lock);
-    IOLog("BaldurAudio: initialization gate released, channel registered=%d\n",registered);
     if (!registered) {
-        IOLockFree(lock);
-        lock = nullptr;
+        gWorkerExited = true;
+        IOLockWakeup(lock,&gWorkerExited,true);
+        IOLockUnlock(lock);
+        IOLog("BaldurAudio: initialization gate released, channel registered=0\n");
         return;
     }
+    IOLockUnlock(lock);
+    IOLog("BaldurAudio: initialization gate released, channel registered=1\n");
     nanoseconds_to_absolutetime(uint64_t(periodFrames)*1000000000ULL/48000ULL,&periodTicks);
     service->setProperty("PlaybackStartupPhase","waiting for channel up");
     const bool enablePlayback = gAudioMode >= 2u;
@@ -627,6 +629,30 @@ void worker(void *,wait_result_t) {
             }
         }
         const bool ready=!dsp.down && spfAnnounced && enablePlayback;
+        // Evaluate idle-quiesce wake BEFORE beginGraph(epoch) so attemptedEpoch is never clobbered
+        // after a start attempt or while a graph is already running.
+        bool preIdleResumed=false;
+        uint32_t preIdleResumeCount=0;
+        IOLockLock(lock);
+        const bool preCaptureActive=enableCapture && baldurcapture::active();
+        const bool preCaptureWanted=enableCapture && baldurcapture::wantsCaptureLocked();
+        const bool preClientActive=started || requested || preCaptureActive || preCaptureWanted;
+        const bool preSleepingOrWaiting=sleepGuard.sleeping || sleepGuard.waitingQuiesce;
+        if(preClientActive && !preSleepingOrWaiting) {
+            AudioIdleGuard::Decision preDec=idleGuard.evaluate(
+                !dsp.down && spfAnnounced && gAudioMode>=2u,true,false,nowMs());
+            if(preDec.action==AudioIdleGuard::Action::Resume) {
+                preIdleResumed=true;
+                preIdleResumeCount=idleGuard.resumes;
+                if(!started) attemptedEpoch=~0u;
+            }
+        }
+        IOLockUnlock(lock);
+        if(preIdleResumed) {
+            service->setProperty("AudioIdleQuiesced",kOSBooleanFalse);
+            service->setProperty("AudioIdleResumes",preIdleResumeCount,32);
+            IOLog("BaldurAudio: runtime idle quiesce resumed on client demand (resumes=%u)\n",preIdleResumeCount);
+        }
         if(started && now>=nextTouchRotSyncMs) {
             syncTouchRotation();
             nextTouchRotSyncMs=now+500u;
@@ -662,7 +688,6 @@ void worker(void *,wait_result_t) {
         const bool idleQuiesceNow=(idleDecision.action==AudioIdleGuard::Action::Quiesce);
         const uint32_t idleQuiesceCount=idleGuard.quiesces;
         const uint32_t idleResumeCount=idleGuard.resumes;
-        if(idleResumed) attemptedEpoch=~0u;
         IOLockUnlock(lock);
         if(idleResumed) {
             service->setProperty("AudioIdleQuiesced",kOSBooleanFalse);
@@ -787,7 +812,7 @@ public:
         service=this;
         setProperty("BaldurAudioMode",uint64_t(gAudioMode),32);
         setProperty("PlaybackAtten",uint64_t(ampsAttenuation()),32);
-        setProperty("PlaybackStartupPhase","starting worker");
+        setProperty("PlaybackStartupPhase","waiting for channel registration");
         setProperty("PlaybackTransportReady",kOSBooleanFalse);
         setProperty("CaptureTransportReady",kOSBooleanFalse);
         setProperty("PlaybackGainQ15",uint64_t(baldur_output_volume_q15(int(volume))),32);
@@ -809,13 +834,24 @@ public:
         IOLockLock(lock);
         channel=registered; gChannelRegistrationComplete=true;
         IOLockWakeup(lock,&gChannelRegistrationComplete,true);
+        if(!registered) {
+            while(!gWorkerExited) IOLockSleep(lock,&gWorkerExited,THREAD_UNINT);
+            IOLockUnlock(lock);
+            service=nullptr;
+            IOLockFree(lock);
+            lock=nullptr;
+            return false;
+        }
         IOLockUnlock(lock);
-        if(!registered) return false;
         sleepNotifier=registerSleepWakeInterest(&BaldurAudio::sleepWakeEntry,this);
         setProperty("AudioSleepGuard",sleepNotifier?"armed":"unavailable");
         return true;
     }
     IOReturn setProperties(OSObject *properties) override {
+        if(IOUserClient::clientHasPrivilege(current_task(),kIOClientPrivilegeAdministrator)!=kIOReturnSuccess &&
+           IOUserClient::clientHasPrivilege(current_task(),"console")!=kIOReturnSuccess) {
+            return kIOReturnNotPrivileged;
+        }
         OSDictionary *dict=OSDynamicCast(OSDictionary,properties);
         if(!dict) return kIOReturnBadArgument;
         bool handled=false;
