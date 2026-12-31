@@ -146,12 +146,16 @@ adb push baldur-set-tries1 baldur-arm-once.sh /data/local/tmp/ && adb shell "su 
 
 ```bat
 :: 16GB 机型示例（12GB 机型请将文件名替换为 baldur-macos-esp-12gb.img.gz）
-adb push baldur-macos-esp-16gb.img.gz /data/local/tmp/baldur-macos-esp.img.gz && adb shell "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp'"
+adb shell -T "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp-stdin'" < baldur-macos-esp-16gb.img.gz
 ```
 
-脚本先检查当前槽位、B 槽固件和 ESP 容量。写入前会完整解压一次，确认 gzip 校验通过且镜像恰好为 1 GiB，然后再解压写入 `macos_esp` 并同步。写完后重新检查固件并解析本次启动盘。到这一步为止，任何失败都不会请求切槽。
+保留 `-T` 和 `<`，用 Windows CMD 直接传入压缩包。新版脚本不再读取公共上传路径。请确保 `/data` 有足够空间暂存一份压缩包。
 
-随后脚本在同一个进程里请求切 B、刷新缓存、干跑检查 GPT 和活动槽，再正式写入 `tries=1, successful=0`。工具写入前还会复查固件和启动盘。只有写入、同步和最后一次刷新全部通过才会输出 `ARMED_OK`。**仅当上一条命令退出码为 0 且看到该标记，才单独执行以下命令。**
+手动更新、KernelSU 自动预置和菜单部署时的 ESP 挂载共用 `/data/adb/baldur-arm-once.lock` 目录锁。脚本取得锁后先检查当前槽位和 B 槽固件，再将本次输入存入私有目录。校验与写入使用同一份已打开的镜像，另一份上传不会替换它。脚本确认 ESP 容量、gzip 完整性和 1 GiB 镜像长度后才写入 `macos_esp` 并同步。写完后重新检查固件并解析本次启动盘。到这一步为止，任何失败都不会请求切槽。
+
+若出现 `Cannot acquire`，请停止操作，检查是否有其他更新或菜单预置正在运行。正常退出和可处理的错误都会释放锁。若断电或进程被强制终止后锁仍存在，请先核实所有更新进程均已结束、下一次启动槽位安全，再检查残留目录，切勿在运行中强行解锁。
+
+预检通过后，脚本在同一个进程里请求切 B、刷新缓存、干跑检查 GPT 和活动槽，再正式写入 `tries=1, successful=0`。工具写入前还会复查固件和启动盘。只有写入、同步和最后一次刷新全部通过才会输出 `ARMED_OK`。**仅当上一条命令退出码为 0 且看到该标记，才单独执行以下命令。**
 
 ```bat
 adb reboot

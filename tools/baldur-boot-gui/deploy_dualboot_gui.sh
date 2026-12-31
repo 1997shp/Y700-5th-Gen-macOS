@@ -45,6 +45,9 @@ uninstall_gui() {
   echo "Uninstalling dualboot_bootmenu module and reverting to Slot A..."
   adb shell "su -c '
     set -e
+    umask 077
+    mkdir /data/adb/baldur-arm-once.lock
+    trap \"rmdir /data/adb/baldur-arm-once.lock\" EXIT
     rm -rf /data/adb/modules/dualboot_bootmenu /data/adb/dualboot_bootmenu.log /data/adb/dualboot_bootmenu_disable
     service call android.hardware.boot.IBootControl/default 9 i32 0
   '"

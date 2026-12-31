@@ -39,7 +39,7 @@
    - 划分 macOS 分区一律在已 Root 的 Android 下使用本仓库的 **`baldur-partition.sh`**（先只读预览确认 `DRY-RUN OK`，经我同意后再带 `--apply` 执行并拉回 `sda-gpt-backup.bin`）。
    - 所有 ADB 镜像写入与读取命令一律使用 `/dev/block/by-name/<分区名>`。
 5. **严禁 12GB / 16GB 混刷，严禁覆盖 `boot_a`**：先向我确认本机内存版本（12GB 刷 `-12gb` 版 `boot_b` 与 `macos_esp`，16GB 刷 `-16gb` 版，严禁混刷）。`boot_a` 保留原厂 Android；UEFI 镜像只能写入 `/dev/block/by-name/boot_b`，且写入 `boot_b` 之前必须先把本机 `boot_a` 完整备份到 Windows 本地目录。
-6. **强制双槽单次启动安全回退**。只用配套的 `baldur-arm-once.sh --update-esp` 完成更新和预置，禁止拆开执行切槽与设置 `tries=1` 的命令。仅在退出码为 0 且最终输出 `ARMED_OK` 时允许重启。
+6. **强制双槽单次启动安全回退**。只用配套的 `baldur-arm-once.sh --update-esp-stdin` 完成更新和预置，禁止拆开执行切槽与设置 `tries=1` 的命令。仅在退出码为 0 且最终输出 `ARMED_OK` 时允许重启。
 7. **检查失败即停止**：遇到设备不是 `TB-323FU` / `baldur`、当前不在 `_a` 槽位、分区缺失、分区容量不足或任何命令返回非零退出码时，必须立即停止并向我报告完整错误，禁止跳过检查或自行降级重试。
 
 ---
@@ -148,11 +148,11 @@ adb shell "su -c 'for p in macos_esp macos_nvram macos; do echo -n \"$p: \"; blo
    ```bat
    adb push baldur-set-tries1 baldur-arm-once.sh /data/local/tmp/ && adb shell "su -c 'chmod 755 /data/local/tmp/baldur-set-tries1 && /data/local/tmp/baldur-set-tries1 --check-b-slot --require-sync'"
    ```
-2. **步骤 4.2：更新 ESP 并设置单次启动**。征得我最后一次确认后，将文件名中的 `<RAM>` 替换为 `12gb` 或 `16gb` 执行。保持供电和 USB 连接。
+2. **步骤 4.2：更新 ESP 并设置单次启动**。征得我最后一次确认后，用 Windows CMD 的输入重定向 `<` 传输压缩包。下例适用于 16GB 机型，12GB 机型必须将文件名改为 `baldur-macos-esp-12gb.img.gz`。保持供电和 USB 连接。
    ```bat
-   adb push baldur-macos-esp-<RAM>.img.gz /data/local/tmp/baldur-macos-esp.img.gz && adb shell "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp'"
+   adb shell -T "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp-stdin'" < baldur-macos-esp-16gb.img.gz
    ```
-   - 脚本会在写入前检查 ESP 容量、gzip 完整性和 1 GiB 镜像长度，并在写入前后分别预检固件，全部通过才请求切 B。干跑、正式写入和同步在同一次调用内完成。
+   - 脚本会在写入前检查 ESP 容量、gzip 完整性和 1 GiB 镜像长度，并在写入前后分别预检固件，全部通过才请求切 B。干跑、正式写入和同步在同一次调用内完成。遇到 `Cannot acquire` 时停止并报告，禁止删除更新锁或并发重试。
    - 核对 `AFTER : boot_a ... succ=1`、`boot_b ... act=1 tries=1 succ=0`、`DRY RUN OK`、`SET_TRIES1_OK!` 和最终的 `ARMED_OK`。
    - 任何报错、断连或缺少成功标记时都**禁止重启**。切槽后出错会尝试切回 A。保留完整日志并报告回退结果，只有 `ROLLBACK_CONFIRMED` 表示下一次启动已确认为 A。`ROLLBACK_FAILED`、`ROLLBACK_UNVERIFIED` 或中断后没有结果时，留在 Android 排查。不要用当前槽位代替下一次启动槽位。
 3. **步骤 4.3：重启**。仅在步骤 4.2 退出码为 0 且上述成功标记齐全时单独执行。

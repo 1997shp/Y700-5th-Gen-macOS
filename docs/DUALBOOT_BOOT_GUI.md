@@ -93,7 +93,7 @@ chmod +x tools/baldur-boot-gui/deploy_dualboot_gui.sh
 ```bash
 adb shell "su -c 'cat /data/adb/dualboot_bootmenu.log'"
 ```
-正常输出末尾为：`ARMED_OK: Next reboot/power-on will launch BaldurBootGui.efi (Android / macOS).`
+若看到 `Cannot acquire`，请按[刷机指南](FLASHING_AND_DUALBOOT.md)检查是否已有 ESP 更新或菜单预置正在执行，切勿强行删除锁。正常输出末尾为 `ARMED_OK: Next reboot/power-on will launch BaldurBootGui.efi (Android / macOS).`
 
 ### 3. 临时停用 Android 端自动预置（不卸载）
 在安卓端执行：

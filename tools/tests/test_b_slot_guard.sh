@@ -40,11 +40,22 @@ case "${0##*/}" in
   getprop) if [ "$FAULT" = slot ]; then echo _b; else echo _a; fi ;;
   service)
     if [ "$1" = check ]; then echo "IBootControl: found"; exit 0; fi
+    [ -d baldur-arm-once.lock ] || exit 1
     echo "$*" >> calls
     [ "$5" != 1 ] || [ "$FAULT" != hal ] || exit 1
     [ "$5" != 0 ] || [ "$VERIFY" != reject ] || exit 1 ;;
   blockdev)
     if [ "$1" = --getsize64 ]; then
+      if [ "$FAULT" = concurrent ]; then
+        # Run real contenders while the first update owns the image and lock.
+        for mode in --update-esp-stdin --menu; do
+          if FAULT=none bash ./baldur-arm-once.sh "$mode" < rival.gz > contender 2>&1 ||
+             ! grep -q 'Cannot acquire' contender || [ ! -d baldur-arm-once.lock ]; then
+            exit 1
+          fi
+          echo "blocked $mode" >> calls
+        done
+      fi
       if [ "$FAULT" = capacity ]; then echo 3; else echo 8; fi
       exit 0
     fi
@@ -57,6 +68,7 @@ case "${0##*/}" in
     if [ "$FAULT" = sync ] && [ -e flushed ] && ! grep -q 'i32 0' calls; then exit 1; fi
     if [ "$VERIFY" = sync ] && grep -q 'i32 0' calls; then exit 1; fi ;;
   bootctl)
+    [ -d baldur-arm-once.lock ] || exit 1
     [ "$1" = get-active-boot-slot ] || exit 1
     case "$VERIFY" in
       unsupported) echo 0; exit 1 ;;
@@ -107,7 +119,7 @@ echo "PASS: populated B, resolved boot LUN and dry-run before write"
 manual() {
   rm -f esp flushed
   : > calls
-  image=baldur-macos-esp.img.gz
+  image=upload.gz
   printf test | gzip > "$image"
   case "$FAULT" in
     gzip) echo corrupt > "$image" ;;
@@ -122,10 +134,21 @@ manual() {
         if [ "$1" = --flushbufs ]; then kill -TERM "$$"; fi
         command blockdev "$@"
       }
-      . ./baldur-arm-once.sh --update-esp
-    ' > log 2>&1
+      . ./baldur-arm-once.sh --update-esp-stdin
+    ' < "$image" > log 2>&1
+  elif [ "$FAULT" = replace ]; then
+    # After the first gzip pass, replace the public upload and the old
+    # fixed path with a shorter, valid stream before the writer starts.
+    bash -c '
+      wc() {
+        command wc "$@" || return 1
+        printf x | gzip > upload.gz
+        cp upload.gz baldur-macos-esp.img.gz
+      }
+      . ./baldur-arm-once.sh --update-esp-stdin
+    ' < "$image" > log 2>&1
   else
-    bash ./baldur-arm-once.sh --update-esp > log 2>&1
+    bash ./baldur-arm-once.sh --update-esp-stdin < "$image" > log 2>&1
   fi
 }
 for FAULT in slot blank old-tool bad-lun capacity gzip empty truncated oversized dd esp-sync recheck; do
@@ -173,3 +196,21 @@ grep -q '^ARMED_OK:' log
 [ "$(cat esp)" = test ]
 if grep -Eq 'i32 0|reboot' calls; then exit 1; fi
 echo "PASS: manual ESP update armed without rebooting"
+
+FAULT=replace
+manual
+grep -q '^ARMED_OK:' log
+[ "$(gzip -dc baldur-macos-esp.img.gz)" = x ]
+[ "$(cat esp)" = test ]
+echo "PASS: replacing the uploaded gzip after validation cannot change the ESP write"
+
+FAULT=concurrent
+printf next | gzip > rival.gz
+manual
+grep -q '^blocked --update-esp-stdin$' calls
+grep -q '^blocked --menu$' calls
+[ "$(grep -c 'i32' calls)" = 1 ]
+[ "$(cat esp)" = test ]
+grep -q '^ARMED_OK:' log
+[ ! -e baldur-arm-once.lock ]
+echo "PASS: concurrent ESP and menu requests blocked without disturbing the owner"

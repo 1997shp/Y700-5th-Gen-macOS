@@ -152,7 +152,7 @@ adb shell "su -c 'gzip -dc /data/local/tmp/baldur-macos-disk.img.gz | dd of=/dev
 
 ```bat
 :: 16GB 机型示例（12GB 机型请将文件名替换为 baldur-macos-esp-12gb.img.gz）
-adb push baldur-macos-esp-16gb.img.gz /data/local/tmp/baldur-macos-esp.img.gz && adb shell "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp'"
+adb shell -T "su -c 'sh /data/local/tmp/baldur-arm-once.sh --update-esp-stdin'" < baldur-macos-esp-16gb.img.gz
 ```
 
 只有命令退出码为 0 且最后看到 `ARMED_OK`，才单独执行 `adb reboot` 进入 macOS。报错、断连或没有成功标记时**不要重启**，请按[回退说明](docs/FLASHING_AND_DUALBOOT.md#切槽失败时的处理)核对下一次启动槽位。

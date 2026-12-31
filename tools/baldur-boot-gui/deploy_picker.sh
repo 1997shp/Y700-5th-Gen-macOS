@@ -69,6 +69,8 @@ if [ "$remember" = 1 ]; then
 fi
 
 mnt=$(mktemp -d /mnt/baldur-picker.XXXXXXXX)
+lock=/data/adb/baldur-arm-once.lock
+locked=0
 mounted=0
 work=
 changed=
@@ -88,8 +90,12 @@ cleanup() {
   cd /
   if [ "$mounted" = 1 ]; then umount "$mnt"; fi
   rmdir "$mnt"
+  if [ "$locked" = 1 ]; then rmdir "$lock"; fi
 }
 trap cleanup EXIT
+# Never mount a filesystem underneath a concurrent raw ESP update.
+(umask 077; mkdir "$lock") || fail "Cannot acquire $lock. Check for an update in progress."
+locked=1
 access=rw
 if [ "$action" = read ]; then access=ro; fi
 mount -t vfat -o "$access" /dev/block/by-name/macos_esp "$mnt"
