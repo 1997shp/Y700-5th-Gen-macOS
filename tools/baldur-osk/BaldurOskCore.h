@@ -786,42 +786,42 @@ typedef struct {
     bool touchUnlockEnabled;
     bool touchUnlockConfigured;
     bool lockOnWake;
-    bool touchLockShown;
+    bool touchLockPending;
     bool nativeSystemScreenLocked;
     bool nativeScreenLockImmediateOnSleep;
-    bool justUnlockedNativeScreen;
+    bool justUnlocked;
 } BaldurLockArbitrationInput;
 
-// Decide whether to pre-arm the user-space Touch Lock Screen right before display/system sleep.
-// Skips arming when macOS native screen lock is already active or guaranteed to fire immediately
-// on display sleep, preventing a double-unlock sequence (macOS password -> PIN).
-static inline bool baldur_should_arm_touch_lock_on_sleep(const BaldurLockArbitrationInput *in) {
-    if (!in) return false;
-    if (!baldur_touch_unlock_wants_native_screenlock_off(in->touchUnlockEnabled,
-                                                         in->touchUnlockConfigured,
-                                                         in->lockOnWake)) {
-        return false;
-    }
-    if (in->touchLockShown || in->nativeSystemScreenLocked || in->nativeScreenLockImmediateOnSleep) {
-        return false;
-    }
-    return true;
-}
+typedef enum {
+    kBaldurDisplaySleep,
+    kBaldurDisplayWake,
+    kBaldurSessionUnlocked,
+} BaldurLockEvent;
 
-// Decide whether to arm the user-space Touch Lock Screen upon display/system wake.
-// Never arms if macOS native lock screen is active or was just unlocked (single-unlock guarantee).
-static inline bool baldur_should_arm_touch_lock_on_wake(const BaldurLockArbitrationInput *in) {
-    if (!in) return false;
-    if (!baldur_touch_unlock_wants_native_screenlock_off(in->touchUnlockEnabled,
-                                                         in->touchUnlockConfigured,
-                                                         in->lockOnWake)) {
-        return false;
+typedef enum {
+    kBaldurTouchLockNone,
+    kBaldurTouchLockArm,
+    kBaldurTouchLockRestore,
+} BaldurTouchLockAction;
+
+// loginwindow can post screenIsLocked / screenIsUnlocked even with screenLock off.
+// These events decide which UI is in front. They cannot satisfy a pending challenge.
+static inline BaldurTouchLockAction baldur_touch_lock_action(const BaldurLockArbitrationInput *in,
+                                                            BaldurLockEvent event) {
+    if (!in || in->nativeSystemScreenLocked) return kBaldurTouchLockNone;
+    if (in->touchLockPending) {
+        return event == kBaldurDisplaySleep ? kBaldurTouchLockNone : kBaldurTouchLockRestore;
     }
-    if (in->touchLockShown || in->nativeSystemScreenLocked ||
-        in->justUnlockedNativeScreen || in->nativeScreenLockImmediateOnSleep) {
-        return false;
+    // A standalone native unlock (e.g. Ctrl+Cmd+Q) must never create a new challenge.
+    if (event == kBaldurSessionUnlocked || in->nativeScreenLockImmediateOnSleep ||
+        !baldur_touch_unlock_wants_native_screenlock_off(in->touchUnlockEnabled,
+                                                        in->touchUnlockConfigured,
+                                                        in->lockOnWake)) {
+        return kBaldurTouchLockNone;
     }
-    return true;
+    // Suppress trailing wake notifications, but always protect a new sleep cycle.
+    if (event == kBaldurDisplayWake && in->justUnlocked) return kBaldurTouchLockNone;
+    return kBaldurTouchLockArm;
 }
 
 #ifdef __cplusplus
