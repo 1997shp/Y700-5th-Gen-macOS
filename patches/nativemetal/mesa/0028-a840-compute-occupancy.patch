@@ -1,0 +1,565 @@
+Subject: [PATCH] ir3: tighten register targets for unconstrained A8xx compute
+
+SPDX-License-Identifier: MIT
+
+Adapt the A8xx more-waves heuristic from joonhoekim/mesa-a8xx.
+Use twice the hardware wave count as the allocator target when current
+register pressure, branch stack, shared memory and round-robin limits
+permit it. Keep the hardware occupancy calculation and use the baseline
+target when a shared access cannot be bounded by the static allocation
+or when a variable workgroup makes a limit unknown.
+
+Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
+---
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -7,6 +7,7 @@
+ 
+ #include <assert.h>
+ #include <errno.h>
++#include <limits.h>
+ #include <stdbool.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -252,17 +253,18 @@ ir3_should_double_threadsize(struct ir3_shader_variant *v, unsigned regs_count)
+  */
+ unsigned
+ ir3_get_reg_independent_max_waves(struct ir3_shader_variant *v,
+-                                  bool double_threadsize)
++                                  bool double_threadsize,
++                                  struct ir3_wave_caps *caps)
+ {
+    const struct ir3_compiler *compiler = v->compiler;
+    unsigned max_waves = compiler->info->max_waves;
++   struct ir3_wave_caps limits = {UINT_MAX, UINT_MAX, UINT_MAX};
+ 
+    /* Compute the limit based on branchstack */
+    if (v->branchstack > 0) {
+       unsigned branchstack = ir3_shader_branchstack_hw(v);
+-      unsigned branchstack_max_waves = compiler->branchstack_size /
+-                                       branchstack;
+-      max_waves = MIN2(max_waves, branchstack_max_waves);
++      limits.branchstack = compiler->branchstack_size / branchstack;
++      max_waves = MIN2(max_waves, limits.branchstack);
+    }
+ 
+    /* If this is a compute shader, compute the limit based on shared size */
+@@ -274,7 +276,8 @@ ir3_get_reg_independent_max_waves(struct ir3_shader_variant *v,
+       if (shared_per_wg > 0 && !v->local_size_variable) {
+          unsigned wgs_per_core = compiler->info->cs_shared_mem_size / shared_per_wg;
+ 
+-         max_waves = MIN2(max_waves, waves_per_wg * wgs_per_core);
++         limits.shared = waves_per_wg * wgs_per_core;
++         max_waves = MIN2(max_waves, limits.shared);
+       }
+ 
+       /* If we have a compute shader that has a big workgroup, a barrier, and
+@@ -304,10 +307,14 @@ ir3_get_reg_independent_max_waves(struct ir3_shader_variant *v,
+                v->name);
+             exit(1);
+          }
+-         max_waves = MIN2(max_waves, 8);
++         limits.round_robin = 8;
++         max_waves = MIN2(max_waves, limits.round_robin);
+       }
+    }
+ 
++   if (caps)
++      *caps = limits;
++
+    return max_waves;
+ }
+ 
+@@ -639,7 +646,7 @@ ir3_collect_info(struct ir3_shader_variant *v)
+                          (info->double_threadsize ? 2 : 1);
+ 
+    unsigned reg_independent_max_waves =
+-      ir3_get_reg_independent_max_waves(v, info->double_threadsize);
++      ir3_get_reg_independent_max_waves(v, info->double_threadsize, NULL);
+    unsigned reg_dependent_max_waves = ir3_get_reg_dependent_max_waves(
+       compiler, v->type, regs_count, info->double_threadsize);
+    info->max_waves = MIN2(reg_independent_max_waves, reg_dependent_max_waves);
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -1087,8 +1087,14 @@ unsigned ir3_get_reg_dependent_max_waves(const struct ir3_compiler *compiler,
+                                          unsigned reg_count,
+                                          bool double_threadsize);
+ 
++struct ir3_wave_caps {
++   /* Raw wave limits, with UINT_MAX for an inapplicable cap. */
++   unsigned branchstack, shared, round_robin;
++};
++
+ unsigned ir3_get_reg_independent_max_waves(struct ir3_shader_variant *v,
+-                                           bool double_threadsize);
++                                           bool double_threadsize,
++                                           struct ir3_wave_caps *caps);
+ 
+ unsigned ir3_get_min_reg_count(const struct ir3_shader_variant *v,
+                                bool double_threadsize);
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -1507,6 +1507,25 @@ emit_intrinsic_ssbo_size(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+    ir3_split_dest(b, dst, resinfo, 0, 1);
+ }
+ 
++static void
++track_shared_access(struct ir3_context *ctx, nir_intrinsic_instr *intr,
++                    nir_src offset, unsigned bytes)
++{
++   struct ir3_shader_variant *v = ctx->so;
++   if (v->type != MESA_SHADER_COMPUTE || v->compiler->gen != 8)
++      return;
++
++   /* Dynamic threadgroup memory can start at shared_size even when its
++    * address folds to a constant. Require a constant address and check
++    * that the full access fits in the declared static allocation,
++    * including any folded intrinsic base.
++    */
++   uint64_t end = (uint64_t)nir_intrinsic_base(intr) + bytes;
++   if (end > v->shared_size || !nir_src_is_const(offset) ||
++       nir_src_as_uint(offset) > v->shared_size - end)
++      v->unbounded_shared_access = true;
++}
++
+ /* src[] = { offset }. const_index[] = { base } */
+ static void
+ emit_intrinsic_load_shared(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+@@ -1516,6 +1535,8 @@ emit_intrinsic_load_shared(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+    struct ir3_instruction *ldl, *offset;
+    unsigned base;
+ 
++   track_shared_access(ctx, intr, intr->src[0],
++                       intr->num_components * intr->def.bit_size / 8);
+    offset = ir3_get_src(ctx, &intr->src[0])[0];
+    base = nir_intrinsic_base(intr);
+ 
+@@ -1548,6 +1569,8 @@ emit_intrinsic_store_shared(struct ir3_context *ctx, nir_intrinsic_instr *intr)
+    ncomp = ffs(~wrmask) - 1;
+ 
+    assert(wrmask == BITFIELD_MASK(intr->num_components));
++   track_shared_access(ctx, intr, intr->src[1],
++                       ncomp * intr->src[0].ssa->bit_size / 8);
+ 
+    stl = ir3_STL(b, offset, 0, ir3_create_collect(b, value, ncomp), 0,
+                  create_immed(b, ncomp), 0);
+@@ -1640,6 +1663,7 @@ emit_intrinsic_atomic_shared(struct ir3_context *ctx, nir_intrinsic_instr *intr)
+    struct ir3_instruction *atomic, *src0, *src1;
+    type_t type = TYPE_U32;
+ 
++   track_shared_access(ctx, intr, intr->src[0], 4);
+    src0 = ir3_get_src(ctx, &intr->src[0])[0]; /* offset */
+    src1 = ir3_get_src(ctx, &intr->src[1])[0]; /* value */
+ 
+@@ -3563,9 +3587,13 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
+       break;
+    }
+    case nir_intrinsic_load_shared_ir3:
++      if (ctx->so->type == MESA_SHADER_COMPUTE)
++         ctx->so->unbounded_shared_access = true;
+       emit_intrinsic_load_shared_ir3(ctx, intr, dst);
+       break;
+    case nir_intrinsic_store_shared_ir3:
++      if (ctx->so->type == MESA_SHADER_COMPUTE)
++         ctx->so->unbounded_shared_access = true;
+       emit_intrinsic_store_shared_ir3(ctx, intr);
+       break;
+    case nir_intrinsic_bindless_resource_ir3:
+diff --git a/src/freedreno/ir3/ir3_ra.c b/src/freedreno/ir3/ir3_ra.c
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -2539,9 +2539,9 @@ handle_block(struct ra_ctx *ctx, struct ir3_block *block)
+    ctx->blocks[block->index].visited = true;
+ }
+ 
+-static unsigned
+-calc_target_full_pressure(struct ir3_shader_variant *v, unsigned pressure,
+-                          unsigned limit)
++unsigned
++ir3_ra_calc_target_full_pressure(struct ir3_shader_variant *v,
++                                 unsigned pressure, unsigned limit)
+ {
+    /* Registers are allocated in units of vec4, so switch from units of
+     * half-regs to vec4.
+@@ -2552,13 +2552,28 @@ calc_target_full_pressure(struct ir3_shader_variant *v, unsigned pressure,
+    bool double_threadsize = ir3_should_double_threadsize(v, reg_count);
+ 
+    unsigned target = reg_count;
++   struct ir3_wave_caps caps;
+    unsigned reg_independent_max_waves =
+-      ir3_get_reg_independent_max_waves(v, double_threadsize);
++      ir3_get_reg_independent_max_waves(v, double_threadsize, &caps);
+    unsigned reg_dependent_max_waves = ir3_get_reg_dependent_max_waves(
+       v->compiler, v->type, reg_count, double_threadsize);
+    unsigned target_waves =
+       MIN2(reg_independent_max_waves, reg_dependent_max_waves);
+ 
++   /* On A8xx compute, trim the allocator's register budget when pressure can
++    * fit in twice the device wave limit. Any lower cap retains the baseline
++    * target. Hardware occupancy is still collected using the device limit.
++    */
++   unsigned higher_target = 2 * v->compiler->info->max_waves;
++   bool variable_workgroup_cap =
++      v->local_size_variable && (v->shared_size || v->has_barrier);
++   if (v->compiler->gen == 8 && v->type == MESA_SHADER_COMPUTE &&
++       !v->unbounded_shared_access && !variable_workgroup_cap &&
++       higher_target <= reg_dependent_max_waves &&
++       higher_target <= caps.branchstack && higher_target <= caps.shared &&
++       higher_target <= caps.round_robin)
++      target_waves = higher_target;
++
+    while (target <= limit / (2 * 4) &&
+           ir3_should_double_threadsize(v, target) == double_threadsize &&
+           ir3_get_reg_dependent_max_waves(v->compiler, v->type, target,
+@@ -2718,7 +2733,7 @@ calc_min_limit_pressure(struct ir3_shader_variant *v,
+ 
+    /* The full register footprint is allocated in vec4 units, so round up to
+     * that.  Otherwise, without merged regs the file size chosen by
+-    * calc_target_full_pressure() rounds down below what we spilled to.
++    * ir3_ra_calc_target_full_pressure() rounds down below what we spilled to.
+     */
+    limit->full = ALIGN_POT(limit->full, 2 * 4);
+ 
+@@ -2914,7 +2929,8 @@ ir3_ra(struct ir3_shader_variant *v)
+ 
+    unsigned full_limit = v->mergedregs ? RA_FULL_SIZE : limit_pressure.full;
+ 
+-   ctx->full.size = calc_target_full_pressure(v, max_pressure.full, full_limit);
++   ctx->full.size =
++      ir3_ra_calc_target_full_pressure(v, max_pressure.full, full_limit);
+    assert(ctx->full.size <= full_limit);
+    assert(ctx->full.size >= max_pressure.full);
+    d("full size: %u", ctx->full.size);
+diff --git a/src/freedreno/ir3/ir3_ra.h b/src/freedreno/ir3/ir3_ra.h
+--- a/src/freedreno/ir3/ir3_ra.h
++++ b/src/freedreno/ir3/ir3_ra.h
+@@ -182,6 +182,9 @@ struct ir3_pressure {
+ 
+ struct ir3_pressure ir3_ra_get_reg_file_limits(struct ir3_shader_variant *so);
+ 
++unsigned ir3_ra_calc_target_full_pressure(struct ir3_shader_variant *v,
++                                          unsigned pressure, unsigned limit);
++
+ void ir3_calc_pressure(struct ir3_shader_variant *v, struct ir3_liveness *live,
+                        struct ir3_pressure *max_pressure);
+ 
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -932,6 +932,9 @@ struct ir3_shader_variant {
+    /* Important for compute shader to determine max reg footprint */
+    bool has_barrier;
+ 
++   /* A shared access could not be placed in the declared static allocation. */
++   bool unbounded_shared_access;
++
+    /* The offset where images start in the UAV array. */
+    unsigned num_ssbos;
+ 
+diff --git a/src/freedreno/ir3/meson.build b/src/freedreno/ir3/meson.build
+--- a/src/freedreno/ir3/meson.build
++++ b/src/freedreno/ir3/meson.build
+@@ -175,4 +175,16 @@ if with_tests
+     ),
+     suite: ['freedreno'],
+   )
++
++  test('ir3_baldur_occupancy',
++    executable(
++      'ir3_baldur_occupancy',
++      'tests/baldur_occupancy.c',
++      link_with: libfreedreno_ir3,
++      link_args: ld_args_build_id,
++      dependencies: [idep_mesautil, idep_nir],
++      include_directories: [inc_freedreno, inc_include, inc_src],
++    ),
++    suite: ['freedreno'],
++  )
+ endif
+diff --git a/src/freedreno/ir3/tests/baldur_occupancy.c b/src/freedreno/ir3/tests/baldur_occupancy.c
+new file mode 100644
+--- /dev/null
++++ b/src/freedreno/ir3/tests/baldur_occupancy.c
+@@ -0,0 +1,279 @@
++/* SPDX-License-Identifier: MIT */
++
++#include <stdio.h>
++
++#include "compiler/nir/nir_builder.h"
++#include "ir3_ra.h"
++#include "ir3_shader.h"
++
++static unsigned failures;
++
++static void
++check(const char *name, unsigned expected, unsigned actual)
++{
++   if (actual != expected) {
++      fprintf(stderr, "%s: expected %u, got %u\n", name, expected, actual);
++      failures++;
++   }
++}
++
++static void
++check_pressure(const char *name, struct ir3_shader_variant *v,
++               unsigned pressure, unsigned expected)
++{
++   check(name, expected,
++         ir3_ra_calc_target_full_pressure(v, pressure, RA_FULL_SIZE));
++}
++
++static void
++check_branchstack(struct ir3_shader_variant v)
++{
++   const struct {
++      const char *name;
++      unsigned branchstack;
++      unsigned expected;
++   } cases[] = {
++      /* With 512 entries, round the per-wave depth up to an even number. */
++      {"branch cap below device maximum (21)", 23, 88},
++      {"branch cap tied with device maximum (32)", 15, 64},
++      {"branch cap between device and higher target (42)", 11, 64},
++      {"branch cap at higher target (64)", 7, 32},
++      {"branch cap above higher target (85)", 5, 32},
++   };
++
++   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
++      v.branchstack = cases[i].branchstack;
++      check_pressure(cases[i].name, &v, 8, cases[i].expected);
++   }
++}
++
++static void
++check_shared(struct ir3_shader_variant v)
++{
++   const struct {
++      const char *name;
++      unsigned threads;
++      unsigned shared;
++      unsigned expected;
++   } cases[] = {
++      /* Round workgroups to wave pairs, and shared memory to 1 KiB. */
++      {"shared cap below device maximum (20)", 128, 2049, 96},
++      {"shared cap tied with device maximum (32)", 128, 1025, 64},
++      {"shared cap between device and higher target (40)", 129, 2049, 64},
++      {"shared cap at higher target (64)", 128, 1, 32},
++      {"shared cap above higher target (128)", 129, 1, 32},
++   };
++
++   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
++      v.local_size[0] = cases[i].threads;
++      v.shared_size = cases[i].shared;
++      check_pressure(cases[i].name, &v, 8, cases[i].expected);
++   }
++
++   v.shared_size = 1025;
++   v.local_size[0] = 129;
++   v.shader_options.real_wavesize = IR3_DOUBLE_ONLY;
++   check_pressure("double threadsize lowers shared cap to 32", &v, 8, 32);
++}
++
++static void
++check_lowered_shared(struct ir3_compiler *compiler)
++{
++   enum shared_op {
++      NO_SHARED,
++      STORE,
++      LOAD,
++      ATOMIC,
++      ATOMIC_SWAP,
++      RUNTIME_STORE,
++   };
++   const struct {
++      const char *name;
++      enum shared_op op;
++      unsigned shared_size;
++      unsigned offset;
++      bool variable;
++      unsigned expected;
++   } cases[] = {
++      {"variable size without shared memory", NO_SHARED, 0, 0, true, 32},
++      {"known static store at end of allocation", STORE, 16, 12, false, 32},
++      {"dynamic store without barrier, fixed size", STORE, 0, 0, false, 64},
++      {"dynamic store without barrier, variable size", STORE, 0, 0, true, 64},
++      {"mixed static store and dynamic load", LOAD, 16, 16, false, 64},
++      {"mixed static and indirect stores", RUNTIME_STORE, 16, 16, false, 64},
++      {"load crossing end of static allocation", LOAD, 16, 12, false, 64},
++      {"known static atomic", ATOMIC, 16, 12, false, 32},
++      {"dynamic atomic without barrier", ATOMIC, 0, 0, false, 64},
++      {"mixed static and dynamic atomic swap", ATOMIC_SWAP, 16, 16, false, 64},
++   };
++
++   const struct ir3_shader_options opts = {
++      .api_wavesize = IR3_SINGLE_ONLY,
++      .real_wavesize = IR3_SINGLE_ONLY,
++   };
++   const struct ir3_shader_key key = {0};
++
++   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
++      nir_builder b =
++         nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
++                                        ir3_get_compiler_options(compiler),
++                                        "%s", cases[i].name);
++      b.shader->info.shared_size = cases[i].shared_size;
++      b.shader->info.workgroup_size_variable = cases[i].variable;
++      b.shader->info.workgroup_size[0] = 128;
++      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
++
++      nir_def *offset = nir_imm_int(&b, cases[i].offset);
++      nir_def *zero = nir_imm_int(&b, 0);
++      nir_def *one = nir_imm_int(&b, 1);
++      switch (cases[i].op) {
++      case NO_SHARED:
++         break;
++      case STORE:
++         nir_store_shared(&b, one, offset, .align_mul = 4, .write_mask = 1);
++         break;
++      case LOAD: {
++         nir_def *value = nir_load_shared(&b, 2, 32, offset, .align_mul = 4);
++         nir_store_shared(&b, value, zero, .align_mul = 4, .write_mask = 3);
++         break;
++      }
++      case ATOMIC:
++         nir_shared_atomic(&b, 32, offset, one,
++                           .atomic_op = nir_atomic_op_iadd);
++         break;
++      case ATOMIC_SWAP:
++         nir_store_shared(&b, one, zero, .align_mul = 4, .write_mask = 1);
++         nir_shared_atomic_swap(&b, 32, offset, zero, one,
++                                .atomic_op = nir_atomic_op_cmpxchg);
++         break;
++      case RUNTIME_STORE: {
++         nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
++         nir_def *address = nir_iadd(&b, offset, nir_imul_imm(&b, id, 4));
++         nir_store_shared(&b, one, zero, .align_mul = 4, .write_mask = 1);
++         nir_store_shared(&b, one, address, .align_mul = 4, .write_mask = 1);
++         break;
++      }
++      }
++
++      struct ir3_shader *shader =
++         ir3_shader_from_nir(compiler, b.shader, &opts);
++      struct ir3_shader_variant *v =
++         ir3_shader_create_variant(shader, &key, false);
++      if (v) {
++         check("compiled without a barrier", 0, v->has_barrier);
++         check_pressure(cases[i].name, v, 8, cases[i].expected);
++         ralloc_free(v);
++      } else {
++         fprintf(stderr, "%s: shader compilation failed\n", cases[i].name);
++         failures++;
++      }
++      ir3_shader_destroy(shader);
++   }
++}
++
++static void
++check_round_robin(struct ir3_shader_variant v)
++{
++   const struct {
++      const char *name;
++      unsigned device_max;
++      unsigned expected;
++   } cases[] = {
++      {"round-robin cap below device maximum", 32, 48},
++      {"round-robin cap tied with device maximum", 8, 48},
++      {"round-robin cap between device and higher target", 6, 64},
++      {"round-robin cap at higher target", 4, 48},
++      {"round-robin cap above higher target", 2, 96},
++   };
++
++   /* Use synthetic device limits: the erratum's cap is fixed at 8 waves. */
++   struct fd_dev_info info = *v.compiler->info;
++   info.props.round_robin_errata = true;
++   struct ir3_compiler compiler = *v.compiler;
++   compiler.info = &info;
++   compiler.reg_size_vec4 = 24;
++   v.compiler = &compiler;
++   v.cs.round_robin_mode = true;
++
++   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
++      info.max_waves = cases[i].device_max;
++      check_pressure(cases[i].name, &v, 8, cases[i].expected);
++   }
++
++   info.max_waves = 32;
++   info.props.round_robin_errata = false;
++   compiler.reg_size_vec4 = 128;
++   check_pressure("round-robin mode without erratum", &v, 8, 32);
++}
++
++int
++main(void)
++{
++   struct fd_dev_id id = {.chip_id = 0x44050a31};
++   const struct fd_dev_info *info = fd_dev_info_raw(&id);
++   if (!info) {
++      fprintf(stderr, "missing Adreno 840 device info\n");
++      return 1;
++   }
++
++   struct ir3_compiler *compiler =
++      ir3_compiler_create(NULL, &id, info, &(struct ir3_compiler_options){0});
++   struct ir3_shader_variant *v = rzalloc(NULL, struct ir3_shader_variant);
++   v->compiler = compiler;
++   v->type = MESA_SHADER_COMPUTE;
++   v->local_size[0] = 128;
++   v->local_size[1] = v->local_size[2] = 1;
++   v->shader_options.real_wavesize = IR3_SINGLE_ONLY;
++
++   check_pressure("unconstrained A840 compute", v, 8, 32);
++   check_pressure("pressure at higher target", v, 32, 32);
++   check_pressure("pressure just above higher target", v, 33, 64);
++   check_pressure("pressure below device wave occupancy", v, 65, 72);
++   check("allocator register limit", 24,
++         ir3_ra_calc_target_full_pressure(v, 8, 24));
++
++   v->shader_options.real_wavesize = IR3_DOUBLE_ONLY;
++   check_pressure("double threadsize permits higher target", v, 16, 16);
++   check_pressure("double threadsize register cap", v, 17, 32);
++   v->shader_options.real_wavesize = IR3_SINGLE_ONLY;
++
++   check_branchstack(*v);
++   check_shared(*v);
++   check_lowered_shared(compiler);
++   check_round_robin(*v);
++
++   v->local_size_variable = true;
++   check_pressure("variable size with known caps", v, 8, 32);
++   v->shared_size = 1024;
++   check_pressure("variable size with unknown shared cap", v, 8, 64);
++   v->shared_size = 0;
++   v->has_barrier = true;
++   check_pressure("variable size with barrier", v, 8, 64);
++   v->has_barrier = false;
++   v->local_size_variable = false;
++
++   v->type = MESA_SHADER_VERTEX;
++   check_pressure("vertex", v, 8, 64);
++   v->type = MESA_SHADER_FRAGMENT;
++   check_pressure("fragment", v, 8, 64);
++   v->type = MESA_SHADER_KERNEL;
++   check_pressure("kernel", v, 8, 64);
++   v->type = MESA_SHADER_COMPUTE;
++
++   compiler->gen = 7;
++   check_pressure("gen7 compute", v, 8, 64);
++   compiler->gen = 8;
++
++   /* An allocated full register allows more than 32 waves before the hardware
++    * limit is applied. Check the actual published occupancy calculation.
++    */
++   v->ir = ir3_create(compiler, v);
++   v->inputs_count = 1;
++   v->inputs[0].compmask = 1;
++   ir3_collect_info(v);
++   check("published A840 occupancy", 32, v->info.max_waves);
++
++   ralloc_free(v);
++   ralloc_free(compiler);
++   return failures ? 1 : 0;
++}
