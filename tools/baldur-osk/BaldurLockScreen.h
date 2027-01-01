@@ -114,6 +114,7 @@ static const uint32_t kBaldurPbkdf2Iterations = 100000u;
 - (BOOL)verifyPin:(NSString *)pin decisionOut:(BaldurLockoutDecision *)dOut;
 - (BOOL)verifyPatternString:(NSString *)pattern decisionOut:(BaldurLockoutDecision *)dOut;
 - (void)verifySystemPassword:(NSString *)password completion:(void (^)(BOOL ok, NSString *errMsg))completion;
+- (void)cancelSystemPasswordVerification;
 @end
 
 @implementation BaldurUnlockStore {
@@ -122,6 +123,7 @@ static const uint32_t kBaldurPbkdf2Iterations = 100000u;
     NSString *_patternSaltHex;
     NSString *_patternHashHex;
     BaldurLockoutState _lockout;
+    uint64_t _verificationSequence;
 }
 
 - (instancetype)init {
@@ -359,6 +361,7 @@ static const uint32_t kBaldurPbkdf2Iterations = 100000u;
 }
 
 - (void)verifySystemPassword:(NSString *)password completion:(void (^)(BOOL ok, NSString *errMsg))completion {
+    uint64_t request = ++_verificationSequence;
     NSString *pwCopy = [password copy] ?: @"";
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -366,13 +369,18 @@ static const uint32_t kBaldurPbkdf2Iterations = 100000u;
         BOOL ok = baldurVerifySystemPasswordSync(pwCopy, &err);
         dispatch_async(dispatch_get_main_queue(), ^{
             BaldurUnlockStore *s = weakSelf;
-            if (ok && s) {
+            if (!s || request != s->_verificationSequence) return;
+            if (ok) {
                 baldur_lockout_record_success(&s->_lockout);
                 [s save];
             }
             if (completion) completion(ok, err);
         });
     });
+}
+
+- (void)cancelSystemPasswordVerification {
+    ++_verificationSequence;
 }
 @end
 
@@ -1050,6 +1058,7 @@ typedef struct {
 - (BOOL)hasActiveTouch { return _activeTouchId != nil; }
 
 - (void)clearBuffer {
+    _revealText = NO;
     [_buffer setString:@""];
     _errorHighlight = NO;
     [self setNeedsDisplay:YES];
@@ -1644,7 +1653,8 @@ typedef struct {
 @property (nonatomic, copy) void (^onLockStateChanged)(BOOL locked);
 - (instancetype)initWithStore:(BaldurUnlockStore *)store;
 - (void)lockNow;
-- (void)dismissImmediately;
+- (void)resetPendingInput;
+- (void)restoreAfterWake;
 - (void)relayoutForScreenChange;
 @end
 
@@ -1669,7 +1679,8 @@ typedef struct {
     return self;
 }
 
-- (BOOL)locked { return _win != nil && _win.isVisible; }
+// The native lock space can hide our window without authenticating the user.
+- (BOOL)locked { return _win != nil; }
 
 - (NSString *)initialModeForStore {
     BaldurLockoutDecision d = [_store currentLockoutDecision];
@@ -1790,43 +1801,50 @@ typedef struct {
     [self layoutSubviewsForBounds:_win.contentView.bounds];
 }
 
-- (void)dismissImmediately {
-    if (!_win && !_clockTimer) return;
-    oskLog("BaldurLockScreen: dismissed immediately");
-    [_clockTimer invalidate];
-    _clockTimer = nil;
+- (void)resetPendingInput {
+    if (!_win) return;
+    [_store cancelSystemPasswordVerification];
     [_pinBuffer setString:@""];
+    _pinView.enteredLength = 0;
+    [_pinView setNeedsDisplay:YES];
+    [_patternView resetVisuals];
+    _sysPassView.verifying = NO;
+    _sysPassView.statusText = nil;
     [_sysPassView clearBuffer];
-    [_win orderOut:nil];
-    _pinView = nil;
-    _patternView = nil;
-    _sysPassView = nil;
-    _barView = nil;
-    _backdrop = nil;
-    _win = nil;
+}
+
+- (void)restoreAfterWake {
+    if (!_win) return;
+    [self relayoutForScreenChange];
+    // A fade started just before display sleep may not have completed.
+    _win.alphaValue = 1.0;
+    [NSApp activateIgnoringOtherApps:YES];
+    [_win makeKeyAndOrderFront:nil];
 }
 
 - (void)unlockSuccess {
     oskLog("BaldurLockScreen: unlocked cleanly");
     [_clockTimer invalidate];
     _clockTimer = nil;
-    [_pinBuffer setString:@""];
-    [_sysPassView clearBuffer];
+    [self resetPendingInput];
 
+    // Detach the old window now. Its fade must never tear down a new lock.
     BaldurLockWindow *w = _win;
+    w.ignoresMouseEvents = YES;
+    w.onKeyDown = nil;
+    _win = nil;
+    _pinView = nil;
+    _patternView = nil;
+    _sysPassView = nil;
+    _barView = nil;
+    _backdrop = nil;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
         ctx.duration = 0.18;
         w.animator.alphaValue = 0.0;
     } completionHandler:^{
         [w orderOut:nil];
-        self->_pinView = nil;
-        self->_patternView = nil;
-        self->_sysPassView = nil;
-        self->_barView = nil;
-        self->_backdrop = nil;
-        self->_win = nil; // Torn down completely -> 0% idle CPU & RAM when unlocked
-        if (self.onLockStateChanged) self.onLockStateChanged(NO);
     }];
+    if (self.onLockStateChanged) self.onLockStateChanged(NO);
 }
 
 - (void)handlePinDigit:(NSString *)digit {

@@ -1409,7 +1409,7 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
     BOOL _systemScreenLocked;
     BOOL _wasSecureInput;
     NSTimeInterval _lastWakeTime;
-    NSTimeInterval _lastSystemUnlockTime;
+    NSTimeInterval _lastUnlockTime;
     BaldurNativeScreenLockState _nativeScreenLockState;
     BOOL _nativeScreenLockImmediate;
     dispatch_queue_t _screenLockQueue;
@@ -1967,19 +1967,24 @@ static BOOL baldurRunSysadminctlScreenLockWithPassword(uid_t targetUid,
     [cmd writeToFile:@"/tmp/baldur-power-req" atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
-- (BaldurLockArbitrationInput)currentLockArbitrationInput {
+- (BaldurTouchLockAction)updateTouchLockForEvent:(BaldurLockEvent)event {
     BaldurLockArbitrationInput in;
     memset(&in, 0, sizeof(in));
     in.touchUnlockEnabled = _unlockStore.enabled ? true : false;
     in.touchUnlockConfigured = _unlockStore.hasConfiguredUnlock ? true : false;
     in.lockOnWake = _unlockStore.lockOnWake ? true : false;
-    in.touchLockShown = _lockScreen.locked ? true : false;
-    in.nativeSystemScreenLocked = (_systemScreenLocked || baldurIsSystemScreenLocked()) ? true : false;
+    in.touchLockPending = _lockScreen.locked;
+    in.nativeSystemScreenLocked = _systemScreenLocked ||
+        (event != kBaldurSessionUnlocked && baldurIsSystemScreenLocked());
     in.nativeScreenLockImmediateOnSleep =
         (_nativeScreenLockState == kBaldurNativeScreenLockOn && _nativeScreenLockImmediate) ? true : false;
-    in.justUnlockedNativeScreen =
-        (_lastSystemUnlockTime > 0.0 && ([NSDate timeIntervalSinceReferenceDate] - _lastSystemUnlockTime) < 3.0) ? true : false;
-    return in;
+    in.justUnlocked = _lastUnlockTime > 0.0 && NSProcessInfo.processInfo.systemUptime - _lastUnlockTime < 3.0;
+
+    if (event == kBaldurDisplaySleep && in.touchLockPending) [_lockScreen resetPendingInput];
+    BaldurTouchLockAction action = baldur_touch_lock_action(&in, event);
+    if (action == kBaldurTouchLockArm) [self ccTriggerLockNow];
+    if (action == kBaldurTouchLockRestore) [_lockScreen restoreAfterWake];
+    return action;
 }
 
 - (void)writeUserScreensaverPasswordPref:(BOOL)askForPassword {
@@ -2498,12 +2503,9 @@ static BOOL baldurRestartMenuEnabled(void) {
     _systemScreenLocked = locked;
     oskLog("baldur-osk: systemScreenLocked=%d source=%s", (int)locked, src ? src : "?");
     if (locked) {
-        // Native macOS Lock Screen took over: dismiss any pre-armed Touch Lock Screen so the user
-        // is NEVER forced to unlock twice (system password AND then PIN).
-        if (_lockScreen.locked) {
-            oskLog("baldur-osk: dismissing touch lock screen because native system lock screen took over");
-            [_lockScreen dismissImmediately];
-        }
+        // Keep any armed touch lock behind the native UI. Display sleep alone
+        // can trigger this notification even when no password will be required.
+        [_lockScreen resetPendingInput];
         if (_trackpadOverlay.visible) [_trackpadOverlay hide];
         [_controlCenter hide];
         [_unlockSetup close];
@@ -2517,17 +2519,12 @@ static BOOL baldurRestartMenuEnabled(void) {
         [self positionPanels];
         [self showKeyboard];
     } else {
-        // User just unlocked macOS native Lock Screen with their system password; suppress any
-        // trailing wake-lock re-trigger and guarantee Touch Lock Screen is dismissed.
-        _lastSystemUnlockTime = [NSDate timeIntervalSinceReferenceDate];
-        if (_lockScreen.locked) {
-            oskLog("baldur-osk: dismissing touch lock screen after native system unlock");
-            [_lockScreen dismissImmediately];
-        }
+        if (!_lockScreen.locked) _lastUnlockTime = NSProcessInfo.processInfo.systemUptime;
+        [self updateTouchLockForEvent:kBaldurSessionUnlocked];
         [self buildPanels];
         _visible = NO;
         [self positionPanels];
-        if (_trackpadMode) [_trackpadOverlay show];
+        if (_trackpadMode && !_lockScreen.locked) [_trackpadOverlay show];
         [_extKbdMonitor scheduleRescan];
         [self applyExternalKeyboardPolicy:NO];
     }
@@ -2806,9 +2803,7 @@ static BOOL baldurRestartMenuEnabled(void) {
                                                                             reason:@"follow the power key"];
     }
     if (kScreenOffSleepSec > 0) _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + kScreenOffSleepSec;
-    BaldurLockArbitrationInput arb = [self currentLockArbitrationInput];
-    BOOL lock = baldur_should_arm_touch_lock_on_sleep(&arb) ? YES : NO;
-    if (lock) [self ccTriggerLockNow];
+    BOOL lock = [self updateTouchLockForEvent:kBaldurDisplaySleep] == kBaldurTouchLockArm;
     // The lock window's 0.16 s fade ends before the display sleeps, so the desktop does not show at the next press.
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((lock ? 250 : 0) * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
@@ -3116,6 +3111,7 @@ static BOOL baldurRestartMenuEnabled(void) {
     _lockScreen.onLockStateChanged = ^(BOOL locked) {
         BaldurOskApp *s = weakSelf;
         if (!s) return;
+        if (!locked) s->_lastUnlockTime = NSProcessInfo.processInfo.systemUptime;
         if (!locked && !s->_systemScreenLocked) {
             [s positionPanels];
             if (s->_trackpadMode) [s->_trackpadOverlay show];
@@ -3241,10 +3237,7 @@ static BOOL baldurRestartMenuEnabled(void) {
         s->_displayAsleep = YES;
         oskLog("baldur-osk: sleep event=%s", n.name.UTF8String);
         // Pre-lock BEFORE sleep when Touch Lock Screen owns wake -> zero desktop flash on wake!
-        BaldurLockArbitrationInput arb = [s currentLockArbitrationInput];
-        if (baldur_should_arm_touch_lock_on_sleep(&arb)) {
-            [s ccTriggerLockNow];
-        }
+        [s updateTouchLockForEvent:kBaldurDisplaySleep];
     };
     void (^onWakeEvent)(NSNotification *) = ^(NSNotification *n) {
         BaldurOskApp *s = weakSelf;
@@ -3256,10 +3249,7 @@ static BOOL baldurRestartMenuEnabled(void) {
             [s handleSystemScreenLockChanged:YES source:"wake_locked"];
             [s showKeyboard];
         } else {
-            BaldurLockArbitrationInput arb = [s currentLockArbitrationInput];
-            if (baldur_should_arm_touch_lock_on_wake(&arb)) {
-                [s ccTriggerLockNow];
-            }
+            [s updateTouchLockForEvent:kBaldurDisplayWake];
         }
         // Re-verify external USB keyboard presence after S2idle wake
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC)),

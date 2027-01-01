@@ -321,35 +321,64 @@ static void testScreenLockSyncAndArbitration(void) {
     assert(!baldur_touch_unlock_wants_native_screenlock_off(true, false, true));
     assert(!baldur_touch_unlock_wants_native_screenlock_off(true, true, false));
 
-    BaldurLockArbitrationInput base = {
+    BaldurLockArbitrationInput in = {
         .touchUnlockEnabled = true,
         .touchUnlockConfigured = true,
         .lockOnWake = true,
-        .touchLockShown = false,
-        .nativeSystemScreenLocked = false,
-        .nativeScreenLockImmediateOnSleep = false,
-        .justUnlockedNativeScreen = false,
     };
-    // Normal PIN mode (native screenLock is off): arm on sleep & wake
-    assert(baldur_should_arm_touch_lock_on_sleep(&base));
-    assert(baldur_should_arm_touch_lock_on_wake(&base));
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockArm);
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockArm);
 
-    // Native screenLock still immediate (e.g. custom password user didn't disable yet): NEVER double-lock!
-    BaldurLockArbitrationInput nativeImm = base;
-    nativeImm.nativeScreenLockImmediateOnSleep = true;
-    assert(!baldur_should_arm_touch_lock_on_sleep(&nativeImm));
-    assert(!baldur_should_arm_touch_lock_on_wake(&nativeImm));
+    // Native immediate password or a manual native lock owns the whole cycle.
+    in.nativeScreenLockImmediateOnSleep = true;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockNone);
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
+    in.nativeScreenLockImmediateOnSleep = false;
+    in.nativeSystemScreenLocked = true;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockNone);
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
+    in.nativeSystemScreenLocked = false;
+    assert(baldur_touch_lock_action(&in, kBaldurSessionUnlocked) == kBaldurTouchLockNone);
+    in.justUnlocked = true;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
+}
 
-    // Native lock screen already active: NEVER arm PIN underneath it
-    BaldurLockArbitrationInput nativeLocked = base;
-    nativeLocked.nativeSystemScreenLocked = true;
-    assert(!baldur_should_arm_touch_lock_on_sleep(&nativeLocked));
-    assert(!baldur_should_arm_touch_lock_on_wake(&nativeLocked));
+static void testTouchLockSurvivesSessionNotifications(void) {
+    BaldurLockArbitrationInput in = {
+        .touchUnlockEnabled = true,
+        .touchUnlockConfigured = true,
+        .lockOnWake = true,
+    };
+    // Y700: power key -> display sleep -> screenIsLocked -> S2idle ->
+    // wake -> screenIsUnlocked. loginwindow never asked for a password.
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockArm);
+    in.touchLockPending = true;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockNone);
+    in.nativeSystemScreenLocked = true;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockNone);
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
+    in.nativeSystemScreenLocked = false;
+    assert(baldur_touch_lock_action(&in, kBaldurSessionUnlocked) == kBaldurTouchLockRestore);
 
-    // Just unlocked macOS native lock screen: NEVER pop PIN on trailing wake notification
-    BaldurLockArbitrationInput justUnlocked = base;
-    justUnlocked.justUnlockedNativeScreen = true;
-    assert(!baldur_should_arm_touch_lock_on_wake(&justUnlocked));
+    // A wake can arrive after screenIsUnlocked, or another lock/unlock pair can
+    // arrive from CGSession polling. Restore the same challenge every time.
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockRestore);
+    in.nativeSystemScreenLocked = true;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
+    in.nativeSystemScreenLocked = false;
+    in.justUnlocked = true;
+    assert(baldur_touch_lock_action(&in, kBaldurSessionUnlocked) == kBaldurTouchLockRestore);
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockRestore);
+
+    // Only successful verification ends the challenge. A trailing wake is
+    // harmless, but another power press during the unlock fade must re-arm.
+    in.touchLockPending = false;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockArm);
+    in.justUnlocked = false;
+    in.lockOnWake = false;
+    assert(baldur_touch_lock_action(&in, kBaldurDisplaySleep) == kBaldurTouchLockNone);
+    assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
 }
 
 int main(void) {
@@ -361,6 +390,7 @@ int main(void) {
     testControlCenterPanelFrame();
     testControlCenterScrollAndPan();
     testScreenLockSyncAndArbitration();
+    testTouchLockSurvivesSessionNotifications();
     printf("baldur_osk_core_test: all checks passed\n");
     return 0;
 }
