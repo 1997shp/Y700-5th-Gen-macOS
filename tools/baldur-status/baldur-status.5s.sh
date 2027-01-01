@@ -16,12 +16,13 @@ LC_ALL=C
 
 BALDUR_SET_HZ="${BALDUR_SET_HZ:-/usr/local/bin/baldur-set-hz}"
 NET_STATE="${BALDUR_STATUS_NET_STATE:-/tmp/baldur_status_net.state}"
-HZ_CACHE="${BALDUR_STATUS_HZ_CACHE:-/tmp/baldur_status_hz.cache}"
 MANUAL_FLAG="${BALDUR_POWER_MANUAL_FLAG:-/tmp/baldur_power_manual}"
 
 # Skip heavy 5 s polling (ioreg/ps/vm_stat/netstat) while the built-in display is asleep.
+HZ_STATUS=""
 if [ -x "$BALDUR_SET_HZ" ]; then
-  case "$("$BALDUR_SET_HZ" --status 2>/dev/null || true)" in
+  HZ_STATUS="$("$BALDUR_SET_HZ" --status 2>/dev/null || true)"
+  case "$HZ_STATUS" in
     "STATE ASLEEP"*|*"DISPLAY_ASLEEP=1"*)
       echo "Baldur | 息屏"
       echo "---"
@@ -170,25 +171,17 @@ echo "$NOW_S $RX_B $TX_B" > "$NET_STATE"
 EN0_IP="$(ipconfig getifaddr en0 2>/dev/null || echo '未连接')"
 EN0_IP="${EN0_IP:-未连接}"
 
-# --- 6. Display Hz (cached for 30s to stay ultra-light) ---
-REFRESH_HZ=0
-if [ ! -f "$HZ_CACHE" ]; then
-  REFRESH_HZ=1
-else
-  CACHE_MTIME="$(stat -f '%m' "$HZ_CACHE" 2>/dev/null || echo 0)"
-  CACHE_AGE=$(( NOW_S - ${CACHE_MTIME:-0} ))
-  [ "$CACHE_AGE" -ge 30 ] && REFRESH_HZ=1
-fi
-if [ "$REFRESH_HZ" = "1" ]; then
-  HZ_LINE="$("$BALDUR_SET_HZ" 2>/dev/null || echo 'CURRENT 1520x952 (px 3040x1904) @ 120.0Hz')"
-  echo "$HZ_LINE" > "$HZ_CACHE"
-else
-  HZ_LINE="$(cat "$HZ_CACHE")"
-fi
+# Reuse the JXA status query. Native helpers may only print pixel dimensions without --status.
+case "$HZ_STATUS" in
+  *CURRENT_HZ=*MODE=*)
+    RATE=${HZ_STATUS#*CURRENT_HZ=}
+    HZ_LINE="CURRENT ${HZ_STATUS##*MODE=} @ ${RATE%%$'\n'*}Hz" ;;
+  *) HZ_LINE="$("$BALDUR_SET_HZ" 2>/dev/null || true)" ;;
+esac
 DISP_PX="$(echo "$HZ_LINE" | sed -n 's/.*px \([0-9]*x[0-9]*\).*/\1/p')"
 DISP_HZ="$(echo "$HZ_LINE" | sed -n 's/.*@ \([0-9]*\)\..*/\1/p')"
-[ -z "$DISP_PX" ] && DISP_PX="3040x1904"
-[ -z "$DISP_HZ" ] && DISP_HZ="120"
+[ -z "$DISP_PX" ] && DISP_PX="?"
+[ -z "$DISP_HZ" ] && DISP_HZ="?"
 
 # --- 7. Disk, OS & Uptime ---
 OS_VER="$(sw_vers -productVersion 2>/dev/null || echo 'macOS')"

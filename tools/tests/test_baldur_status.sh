@@ -79,7 +79,7 @@ EOF
 }
 
 run_sleep_test "sleep_objc" "STATE ASLEEP CURRENT 1520x952 @ 120.0Hz IDLE 15.00s AC=No LPM=0"
-run_sleep_test "sleep_jxa" "$(printf 'DISPLAY_ASLEEP=1\nCURRENT_HZ=120.0\nMODE=1520x952 (px 3040x1904)')"
+run_sleep_test "sleep_jxa" "$(printf 'DISPLAY_ASLEEP=1\nCURRENT_HZ=90.0\nMODE=1520x952 (px 3040x1904)')"
 
 # 3. Test awake telemetry parsing + shell-injection resistance (no eval)
 run_awake_test() {
@@ -204,11 +204,11 @@ EOF
     assert_contains "$out" "电池供电 · 82%" "$name battery label"
   fi
   assert_contains "$out" "Adreno 840v2 · 680 MHz · 占用 37% · 51°C" "$name GPU telemetry"
-  assert_contains "$out" "3040x1904@120Hz" "$name display mode"
+  assert_contains "$out" "3040x1904@${4:-120}Hz" "$name display mode"
   assert_contains "$out" "温控限频" "$name non-nominal throttle state"
 }
 
-run_awake_test "awake_jxa_battery" "$(printf 'DISPLAY_ASLEEP=0\nCURRENT_HZ=120.0\nMODE=1520x952 (px 3040x1904)')" "No"
+run_awake_test "awake_jxa_battery" "$(printf 'DISPLAY_ASLEEP=0\nCURRENT_HZ=90.0\nMODE=1520x952 (px 3040x1904)')" "No" 90
 run_awake_test "awake_objc_ac" "STATE AWAKE CURRENT 1520x952 @ 120.0Hz IDLE 0.50s AC=Yes LPM=0" "Yes"
 
 # 4. Degraded / empty telemetry under set -u (no unbound variable crashes)
@@ -225,6 +225,8 @@ DEGRADED_OUT="$(BALDUR_STATUS_PATH="$DEGRADED_DIR/bin" \
   BALDUR_POWER_MANUAL_FLAG="$DEGRADED_DIR/manual" \
   bash "$STATUS_SCRIPT")"
 assert_contains "$DEGRADED_OUT" "⚡ 0.0W · 0°C · 0%" "degraded telemetry defaults"
+
+assert_contains "$DEGRADED_OUT" "?@?Hz" "missing helper must not fabricate a 120 Hz reading"
 
 # 5. baldur-hz-click.sh validates missing/empty argument
 set +e
