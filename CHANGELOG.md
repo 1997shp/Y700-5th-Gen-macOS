@@ -1,5 +1,31 @@
 # 更新日志 (Changelog)
 
+## [v0.3.4] - 2027-01-01
+
+> `v0.3.4` 彻底修复 **外接 DisplayPort `kPrepare` `why=smmu-walk-cfg` 无画面问题（#80）**，合入 **12 项社区与核心 PR**，涵盖 **NativeMetal 渲染修复（#77 / #81，重编签名 `NMAdrenoMetal.bundle`）**、**触控 PIN/手势锁屏息屏唤醒防失效（#92，重编 `baldur-osk`）**、**BaldurStatus HiDPI 刷新率切换修复（#93）**、**完整 ESP 沙盒视频解码插件与 TrustCache 打包修复（#79）**、**VideoVT / Wi-Fi 驱动稳定性修复（#84 / #85）**、**16 GB 默认 UEFI 防误重打包保护（#78）** 及 **诊断 / 基准 / 回归测试增强（#82 / #83 / #86 / #87）**。全量 52 项 ASan/UBSan 宿主机单元测试与 `check-repo.sh` 已通过；日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### 外接 DisplayPort 修复（#80）
+- **修复 SM8850 apps-SMMU `CB_TCR2.PASize` 硬编码 40-bit 导致 `why=smmu-walk-cfg`（`BaldurDpSmmu.h`、`Sm8750Dp.cpp`、`dp_direct_smmu_host.cpp`）**：
+  - SM8850 `apps-smmu@0x15000000` 的 `IDR2.OAS = 1`（36-bit），`BaldurDpSmmu` 原先硬编码写入 `PASize = 2`（40-bit），导致 `BaldurDpMapping::readWalk()` 因 `output (2) > maximumOutput (1)` 拒绝 `kPrepare`；
+  - `BaldurDpSmmu::look()` 现读取并校验 `IDR2`（要求 S1TS、4 KiB 颗粒与 `OAS >= 1`），按 `IDR2.OAS` 动态生成并校验 `CB_TCR2`（SM8850 为 `0x38001`）与页表/表面物理地址上限，在 `BaldurDpDirect` 与拒绝日志中补充 `pa` / `idr2` / `tcr2` 诊断字段，并更新 `dp_direct_smmu_host.cpp` 实机 `IDR2 = 0x5211` 回归用例。
+
+### NativeMetal 渲染修复（#77 / #81）
+- **修复小型 slab 线性纹理遗漏记录实际硬件采样数（PR #77，`0022-record-slab-hardware-sample-count.patch`）**：移植 `UniXNU/NativeMetal#73`，解决 Adreno 840 降采样 MSAA 下 64 KiB 以内纹理与模板附件组合被误拒及原版 QQ 头像/列表异常。
+- **修复 BC1/BC3/BC7 末级 mip 整块 4×4 复制越界误判（PR #81，`0023-fix-bc-tail-mip-copy.patch`）**：对 2D 压缩纹理 `mip > 0` 单块（1×1/2×2 等）完整 4×4 块复制按逻辑尺寸校验，避免命令缓冲区失败引起背景与图像缺失。
+- 已使用两项补丁重编并 4 KiB 签名 `NMAdrenoMetal.bundle`（`sha256=00a37692...`，构建标记 `5f8612638cf6`，0 个残余 `x30` PAC 分支），同步更新 `baldur.trustcache`。
+
+### 触控锁屏与状态栏修复（#92 / #93）
+- **修复息屏唤醒时系统通知导致 PIN / 手势触控锁屏失效（PR #92，`tools/baldur-osk/`）**：系统发送 `screenIsLocked`/`screenIsUnlocked` 时不再误毁尚未通过验证的触控锁屏，唤醒后自动恢复原锁屏与焦点，再次息屏清零未完成输入并取消过期异步密码验证；已重编 `baldur-osk` 并更新 `baldur.trustcache`。
+- **修复 `BaldurStatus` HiDPI 下刷新率切换失效及菜单读数错误（PR #93，`tools/baldur-status/`）**：改用 `ObjC.castRefToObject($.kCGDisplayShowDuplicateLowResolutionModes)` 与 CoreGraphics getter 枚举模式，新增 `--check`、切换后回读校验与失败通知，移除假定 120 Hz 占位读数。
+
+### 驱动、打包与工具修复（#78 / #79 / #82 / #83 / #84 / #85 / #86 / #87）
+- **完整 ESP 沙盒视频解码插件与 TrustCache 打包修复（PR #79）**：构建完整 ESP 时自动编译 `utilities` 并将 `BaldurVideoService.bundle` 的 CDHash 写入 `baldur.trustcache`，修复 `xnu-kit/tools/build-support/darwin-ld` 可执行权限，`--xnu-output` 严格绑定本次构建产物。
+- **VideoVT 与 Wi-Fi 驱动修复（PR #84 / #85）**：
+  - `Sm8750VideoVTHost` 保证 copy fallback `Dbuf` 请求严格归属原帧并修复 `dfrm` 序号为 0 时的完成认领（#84）；
+  - `Sm8750Wifi` 仅在 WMI 提交成功后更新站点省电（PS）模式状态并正确重置 VDEV 省电状态（#85）。
+- **UEFI 重打包防混刷保护（PR #78）**：`tools/repack-baldur-boot.py` 拦截将默认 16 GB 文件名产物（`baldur-uefi-kernel.img` / `boot-baldur-uefi-v4.img`）误用于 `--ram-gb 12` 或 `24` 的重打包请求。
+- **诊断、基准与回归测试增强（PR #82 / #83 / #86 / #87）**：`baldur-doctor` 仅导出经类型校验的脱敏健康字段（#82）；`baldur-bench` 修正 Darwin 电池温度 10× 换算错误与 GPU 遥测采样校验（#83）；补充 VideoToolbox 真帧回调测试（#86）与 Thermal SCMI 突发降频相位扫描回归套件（#87）。
+
 ## [v0.3.3] - 2027-01-01
 
 > `v0.3.3` 修复 **外接 DisplayPort `kPrepare` stage 1 失败（#80）**，补齐 **DP / USB-C Host / UCSI 重启与关机清理链路（关联 #91）**，同步 **PR #41 AirPlay 4:2:0 接收端默认设置**，默认开启除摄像头外全部已验证硬件与功耗特性（UFS 自动休眠、面板真休眠、DP 10-bit RGB / 音频、GPU MINBW、自动亮度、microSD 读写、音频空闲静默、双马达触觉与后置 RGB 灯环），并新增可选 **NT36536 双击亮屏（`--with touch-dt2w`）**。全量 52 项 ASan/UBSan 宿主机单元测试与 `check-repo.sh` 已通过；日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
