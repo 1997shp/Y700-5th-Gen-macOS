@@ -111,10 +111,12 @@ static bool ufsTransferReady (UfsAhit &ahit, Read read, Write write, CaptureUecd
   const bool paInit = captureUecdl (is);
   const uint32_t after = read (0x30);
   const bool busy = ufsUicPower (before) == 3 || ufsUicPower (after) == 3;
-  const bool timer = mismatch || (ahit.pending & kUfsHibern8) || (active && busy);
+  // With AHIT active, transient PWR_BUSY or !UCRDY without IS/power errors
+  // reflects normal autonomous Auto-Hibernate entry/exit (JESD223 7.2.4).
+  const bool timer = mismatch || (ahit.pending & kUfsHibern8);
   const bool powerError = ufsUicPowerError (ufsUicPower (before)) || ufsUicPowerError (ufsUicPower (after));
   if (!ufsTransferListReady (before) || !ufsTransferListReady (after) || paInit || powerError ||
-      (!timer && (!ufsUicIdle (before) || !ufsUicIdle (after)))) ahit.reject (UfsFault::Link);
+      (!active && !timer && (!ufsUicIdle (before) || !ufsUicIdle (after) || busy))) ahit.reject (UfsFault::Link);
   else if (timer || (ahit.pending & ~kUfsUicError)) ahit.reject (UfsFault::Timer);
   else ahit.forgetUecdl ();
   return !ahit.unsafe ();

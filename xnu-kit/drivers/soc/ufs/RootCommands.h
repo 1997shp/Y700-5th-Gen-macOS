@@ -593,20 +593,31 @@ static UfsSlotWaiter *gSlotWaitHead = nullptr, *gSlotWaitTail = nullptr;
 static bool gHostHeld = false;
 static uint64_t gHoldWaits = 0;
 
-static void hostFailLocked ()
+static UfsSlotWaiter *hostFailStateLocked ()
 {
-  if (gHost.down) return;
+  if (gHost.down) return nullptr;
   gHost.down = true;
   gHost.ready = false;
   gHostHeld = true;
   UfsSlotWaiter *waiter = gSlotWaitHead;
   gSlotWaitHead = gSlotWaitTail = nullptr;
+  return waiter;
+}
+
+static void hostFailWakeLocked (UfsSlotWaiter *waiter)
+{
   if (!gSlotLock) return;
   IOLockWakeup (gSlotLock, &gHostHeld, false);
   while (waiter) {
     IOLockWakeup (gSlotLock, waiter, true);
     waiter = waiter->next;
   }
+}
+
+static void hostFailLocked ()
+{
+  if (gHost.down) return;
+  hostFailWakeLocked (hostFailStateLocked ());
 }
 
 static void hostSlotsInit (unsigned count, IOLock *lock)

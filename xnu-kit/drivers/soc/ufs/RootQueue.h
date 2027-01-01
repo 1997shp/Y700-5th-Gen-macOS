@@ -50,10 +50,31 @@ static inline bool hostUicTimerOnly (uint32_t is)
 static bool hostSetAhit (uint32_t requested)
 {
   UfsAhit &a = hostAhit ();
+  uint32_t disarmedBefore = 0;
+  // Clearing our own active runtime AHIT stops future entries but does not
+  // abort an in-flight Auto-Hibernate transition (JESD223 7.2.4). Settle
+  // outside gIrqLock while keeping a.active() armed so any UHES/UHXS error
+  // still routes to IRQ.
+  if (!requested && a.active () && !a.awaitingList && !gHost.down && !hostAsyncRecovering () &&
+      !a.unsafe () && !hostRecoverOwner ()) {
+    const uint32_t cur = read32 (gHost.hc, 0x18);
+    if (cur && cur != ~0U) {
+      disarmedBefore = cur;
+      hostWrite (0x18, 0);
+      const uint32_t settleMask = a.fatalMask (true) | kUfsUicError;
+      for (unsigned polls = 0; polls < 250; ++polls) {
+        const uint32_t hcs = read32 (gHost.hc, 0x30);
+        if (ufsUicIdle (hcs) || ufsUicPowerError (ufsUicPower (hcs)) || read32 (gHost.hc, 0x18) ||
+            (read32 (gHost.hc, 0x20) & settleMask) || gHost.down || hostAsyncRecovering () || a.unsafe ()) break;
+        IODelay (2);
+      }
+    }
+  }
   hostAhitLock ();
   if (gHost.down || ((hostAsyncRecovering () || a.unsafe ()) && !hostRecoverOwner ())) { hostAhitUnlock (); return false; }
   const uint32_t cap = read32 (gHost.hc, 0);
-  a.before = read32 (gHost.hc, 0x18);
+  const uint32_t hwBefore = read32 (gHost.hc, 0x18);
+  a.before = hwBefore ? hwBefore : disarmedBefore;
   const bool arm = requested && (cap & (1U << 23)) && cap != ~0U;
   const uint32_t beforeHcs = arm ? read32 (gHost.hc, 0x30) : 0;
   const bool ready = !arm || ufsUicIdle (beforeHcs);
@@ -65,7 +86,7 @@ static bool hostSetAhit (uint32_t requested)
   a.pending = firstIs & mask;
   const bool firstPaInit = hostCaptureUecdl (firstIs, true);
   const uint32_t target = arm && ready && !firstPaInit ? requested : 0;
-  if (target || a.before) hostWrite (0x18, (a.pending & mask) || a.before == ~0U ? 0 : target);
+  if (target || hwBefore) hostWrite (0x18, (a.pending & mask) || a.before == ~0U ? 0 : target);
   a.observed = read32 (gHost.hc, 0x18);
   a.cleared = 0;
   const uint32_t afterHcs = read32 (gHost.hc, 0x30);

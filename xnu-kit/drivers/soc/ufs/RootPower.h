@@ -225,8 +225,13 @@ static bool hostReleaseRestoredSleepHoldLocked ()
   const bool recovering = hostAsyncRecovering ();
   if (ready && !recovering) {
     gPower.state = UfsPower::On;
-    hostReleaseHoldLocked (UfsHoldOwner::Sleep);
+    const bool releaseHold = gPower.holdOwner == UfsHoldOwner::Sleep;
+    if (releaseHold) {
+      gPower.holdOwner = UfsHoldOwner::None;
+      if (hostPowerUsableLocked ()) gHostHeld = false;
+    }
     hostAhitUnlock ();
+    if (releaseHold && !gHostHeld) IOLockWakeup (gSlotLock, &gHostHeld, false);
     return true;
   }
   gPower.timerFailed = clocksUp && hostAhit ().fault == UfsFault::Timer;
@@ -234,9 +239,10 @@ static bool hostReleaseRestoredSleepHoldLocked ()
   gPower.lastWhy = !clocksUp ? "controller clocks are gated" :
     !ready ? "controller fault before queue release" : "IRQ recovery owns the controller";
   gPower.state = UfsPower::Failed;
-  hostFailLocked ();
+  UfsSlotWaiter *waiters = hostFailStateLocked ();
   hostFailDrainedIrqLocked (clocksUp);
   hostAhitUnlock ();
+  hostFailWakeLocked (waiters);
   if (clocksUp) recordTransport (kIOReturnIOError, 15);
   hostPowerLog ("queue release: %s: %s", gPower.lastStep, gPower.lastWhy);
   return false;
@@ -269,15 +275,21 @@ static int hostFaultTest ()
   uint32_t waited = 0;
   const bool drained = hostDrain (kDrainMs, &waited);
   bool ok = false;
+  bool synced = true;
   if (drained) {
-    hostPowerLog ("fault test: queue drained in %u ms; host reset (machdep.native_ufs_fault_test, native-ufs-fault-test=1)", waited);
-    ok = hostRecoverFault ("test");
+    if (storeMode () == 2 && gStoreRegionBlocks) {
+      synced = hostSyncOn (ufsSlot (0)) == kIOReturnSuccess;
+    }
+    if (synced) {
+      hostPowerLog ("fault test: queue drained in %u ms; host reset (machdep.native_ufs_fault_test, native-ufs-fault-test=1)", waited);
+      ok = hostRecoverFault ("test");
+    }
   }
   IOLockLock (gHost.lock);
   const bool usable = hostPowerUsableLocked ();
   hostReleaseHoldLocked (UfsHoldOwner::FaultTest);
   IOLockUnlock (gHost.lock);
-  if (!usable || (drained && !ok)) return EIO;
+  if (!usable || (drained && (!synced || !ok))) return EIO;
   return drained ? 0 : EBUSY;
 }
 
@@ -549,7 +561,7 @@ static bool hostSuspend (UfsSuspendAbort *attempt = nullptr, unsigned abortTest 
   gPower.utrlbauSaved = read32 (gHost.hc, 0x54); gPower.utrlrsrSaved = read32 (gHost.hc, 0x60);
   step = "clock gate";
   hostPauseIrq (true);
-  if (hostUicPending (&why)) goto relink;
+  if (hostUicPending (&why, 0, UfsUicHandoff::Runtime)) goto relink;
   if (!hostPowerGateClocks (&why, &gPower.clocksGated)) {
     if (!hostPowerClocksUp ()) {
       hostFailLocked ();
@@ -585,6 +597,12 @@ release:
   IOLockLock (gHost.lock);
 releaseLocked:
   if (restored) {
+    if (!gHost.down && !hostAsyncDown () && hostPowerClocksUp () && hostInterruptMode () &&
+        hostAsyncRecovering ()) {
+      IOLockUnlock (gHost.lock);
+      (void) hostRecoverRun ("late fault before sleep hold release");
+      IOLockLock (gHost.lock);
+    }
     if (!hostReleaseRestoredSleepHoldLocked ()) goto lostLocked;
   } else if (gHost.down || hostAsyncDown ()) goto failedLocked;
   hostCpuQosResume ();
@@ -698,6 +716,12 @@ static bool hostResume (void)
     restored = hostLinkRestoreLocked (number, "resume");
   }
   IOLockLock (gHost.lock);
+  if (restored && !gHost.down && !hostAsyncDown () && hostPowerClocksUp () && hostInterruptMode () &&
+      hostAsyncRecovering ()) {
+    IOLockUnlock (gHost.lock);
+    restored = hostRecoverRun ("late fault before resume hold release");
+    IOLockLock (gHost.lock);
+  }
   if (!restored || !hostReleaseRestoredSleepHoldLocked ()) {
     hostLinkLostLocked (number, "resume", true);
     return false;

@@ -1647,6 +1647,7 @@ void testReleaseFailureStopsIrqAdmission ()
     uint32_t priorIs = 0, priorIe = 0;
     std::vector<uint32_t> priorAcks;
     controller.duringAhitArm = [&] {
+      if (recoverOwner) return;  // Do not re-inject the event while the recovery resets the controller.
       assert (hostLock.held && !beforeHostLock);
       beforeHostLock = [&] {
         assert (!hostLock.held && gHostHeld && !holdWakes);
@@ -1657,7 +1658,10 @@ void testReleaseFailureStopsIrqAdmission ()
         priorAcks = controller.written (kIs);
         controller.reg[kIs / 4] |= event;
         controller.clocksUp = clocksUp;
-        if (interruptFirst) assert (!engine.handleInterrupt () && engine.isRecovering () && port.scheduled == 1);
+        if (interruptFirst) {
+          controller.hceSticks = true;  // Make the in-progress recovery fail at the controller stop.
+          assert (!engine.handleInterrupt () && engine.isRecovering () && port.scheduled == 1);
+        }
       };
     };
 
@@ -1665,15 +1669,27 @@ void testReleaseFailureStopsIrqAdmission ()
     assert (gPower.state == UfsPower::Failed && gHostHeld && gHost.down && !gHost.ready && !holdWakes);
     assert (terminalFailures == 1 && gPower.timerFailed == clocksUp && panics == unsigned (!clocksUp));
     assert (controller.reg[kIe / 4] == (clocksUp ? 0 : priorIe));
-    assert (engine.isDown () && !engine.isRecovering () && queue.paused && !engine.outstandingMask ());
+    assert (engine.isDown () && !engine.isRecovering () && !engine.outstandingMask ());
+    assert (queue.paused == !interruptFirst);
 
     const auto ieWrites = controller.written (kIe);
     assert (!engine.handleInterrupt () && !hostRecoverRun ("delayed release IRQ"));
-    assert (!resetRuns && !stops && !resetNops && !lastRung);
-    assert (engine.recoveries == unsigned (interruptFirst) && port.scheduled == unsigned (interruptFirst));
-    assert (controller.written (kIe) == ieWrites && controller.written (kIs) == priorAcks);
+    assert (resetRuns == unsigned (interruptFirst) && !stops && !resetNops && !lastRung);
+    assert (engine.recoveries == unsigned (interruptFirst) && !engine.recovered);
+    assert (port.scheduled == unsigned (interruptFirst));
+    assert (controller.written (kIs) == priorAcks);
+    if (interruptFirst) {
+      // hostRecoverRun ran before the sleep hold release and failed. The transport is
+      // down and IRQ admission stays stopped: a late handler only re-masks IE.
+      assert (!controller.read32 (kIe));
+      const auto ieAfter = controller.written (kIe);
+      assert (ieAfter.size () == ieWrites.size () + 1 && ieAfter.back () == 0);
+      assert (!timer.pending);
+    } else {
+      assert (controller.written (kIe) == ieWrites);
+      if (clocksUp) assert (timer.fault == UfsFault::Timer && (timer.pending & kUfsHibern8) == event);
+    }
     assert (controller.reg[kIs / 4] == (priorIs | event));
-    if (clocksUp) assert (timer.fault == UfsFault::Timer && (timer.pending & kUfsHibern8) == event);
     assertOnlyProbe ();
     assertReadRefused ();
   };
@@ -2821,7 +2837,7 @@ void testRecoveryTimer ()
 
   struct LateFault { uint32_t status, power; bool timerOnly; };
   for (const auto late : { LateFault { kExit, 0, true }, LateFault { 0x80, 0, false }, LateFault { 0x80 | kEnter, 0, false },
-                           LateFault { 0, kPwrBusy, true }, LateFault { 0, kPwrError, false },
+                           LateFault { 0, kPwrError, false },
                            LateFault { 0, kPwrFatalError, false }, LateFault { kExit, kPwrError, false } }) {
     boot ();
     assert (hostAutoHibernateStart (5));
