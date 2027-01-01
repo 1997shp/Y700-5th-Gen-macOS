@@ -307,20 +307,34 @@ static void prepare_nbody(float *bodies, float *reference) {
     }
 }
 
-static void prepare_fma(float *reference) {
+static float unfused_madf(float a, float b, float c) {
+    // Force an IEEE-754 FP32 rounding boundary between multiply and add so Clang/GCC
+    // cannot contract (a * b) + c back into hardware fmadd; matches Adreno mad.f32.
+    volatile float prod = a * b;
+    return prod + c;
+}
+
+static void prepare_fma_model(float *reference, BOOL unfused) {
     float patterns[FmaPatterns][Float4];
     const float b[Float4] = {0.9999f, 0.9998f, 0.9997f, 0.9996f};
     const float c[Float4] = {0.0001f, 0.0002f, 0.0003f, 0.0004f};
     for (size_t pattern = 0; pattern < FmaPatterns; pattern++) {
         float a[Float4] = {1.0001f + (float)pattern * 0.0001f, 1.0002f, 1.0003f, 1.0004f};
         for (size_t lane = 0; lane < Float4; lane++) {
-            for (size_t i = 0; i < FmaLoops * 4; i++) a[lane] = fmaf(a[lane], b[lane], c[lane]);
+            for (size_t i = 0; i < FmaLoops * 4; i++) {
+                a[lane] = unfused ? unfused_madf(a[lane], b[lane], c[lane])
+                                  : fmaf(a[lane], b[lane], c[lane]);
+            }
             patterns[pattern][lane] = a[lane];
         }
     }
     for (size_t i = 0; i < FmaCount; i += FmaPatterns) {
         memcpy(reference + i * Float4, patterns, sizeof patterns);
     }
+}
+
+static void prepare_fma(float *reference) {
+    prepare_fma_model(reference, NO);
 }
 
 static BOOL prepare_inputs(Workload workload, id<MTLDevice> device, float *reference,
@@ -537,15 +551,17 @@ static int run_checked(const CheckedOptions *options) {
 
     NSUInteger output_bytes = output_count * sizeof(float);
     NSMutableData *expected = [NSMutableData dataWithLength:output_bytes];
+    NSMutableData *expected_unfused = workload == Fma ? [NSMutableData dataWithLength:output_bytes] : nil;
     id<MTLBuffer> output = [device newBufferWithLength:output_bytes options:MTLResourceStorageModeShared];
     id<MTLBuffer> inputs[2] = {nil, nil};
     id<MTLCommandQueue> queue = [device newCommandQueue];
     dispatch_queue_t submit_queue = dispatch_queue_create("baldur.gpu-bench.submit", DISPATCH_QUEUE_SERIAL);
-    if (!expected || !output.contents || !queue || !submit_queue ||
+    if (!expected || (workload == Fma && !expected_unfused) || !output.contents || !queue || !submit_queue ||
         !prepare_inputs(workload, device, expected.mutableBytes, inputs)) {
         fprintf(stderr, "Checked workload buffer or queue allocation failed\n");
         return finish_checked(metadata, &run, &(CheckedFailure){.stage = "setup", .rc = 3});
     }
+    if (expected_unfused) prepare_fma_model(expected_unfused.mutableBytes, YES);
 
     for (unsigned i = 0; i < CheckedDispatches; i++) {
         @autoreleasepool {
@@ -580,6 +596,14 @@ static int run_checked(const CheckedOptions *options) {
 
             size_t first;
             size_t invalid = invalid_outputs(output.contents, expected.bytes, output_count, &first);
+            if (invalid && expected_unfused) {
+                size_t unfused_first;
+                size_t unfused_invalid = invalid_outputs(output.contents, expected_unfused.bytes, output_count, &unfused_first);
+                if (unfused_invalid < invalid) {
+                    invalid = unfused_invalid;
+                    first = unfused_first;
+                }
+            }
             if (invalid) {
                 fprintf(stderr, "GPU dispatch %u: %zu/%lu invalid outputs (first index %zu)\n",
                         i + 1, invalid, (unsigned long)output_count, first);
