@@ -329,9 +329,9 @@ void readArgs()
   // +8 s and +20 s the services whose shutdown is not acknowledged yet and those with a power change in progress: macOS's own
   // "Halt/Restart Timed Out" (30 s, every reboot of the 27.3 line, with or without this driver) names nothing.
   gArgs.haltWatch = bootArg("sm8750-wifi-haltwatch", 0);
-  // For daily use on battery (boot 10q): sm8750-wifi-ps=1 turns the station's power save on once the port is open (it dozes
-  // between beacons after sm8750-wifi-psidle=MS without traffic, default 200); the root-only sysctl machdep.sm8750_wifi_ps
-  // turns it on (1) or off (0) at run time, each change logged.
+  // For daily use on battery (boot 10q): sm8750-wifi-ps=1 requests station power save once the port is open, with
+  // sm8750-wifi-psidle=MS of inactivity before dozing (default 200). The root-only sysctl machdep.sm8750_wifi_ps
+  // requests on (1) or off (0) at run time.
   gArgs.ps = bootArg("sm8750-wifi-ps", 0) ? 1 : 0;
   gArgs.psIdleMs = bootArg("sm8750-wifi-psidle", 200);
   if (!gArgs.psIdleMs || gArgs.psIdleMs > 10000) gArgs.psIdleMs = 200;
@@ -3505,8 +3505,8 @@ int sysctlCurrentJoin(struct sysctl_oid *, void *, int, struct sysctl_req *);
 extern volatile uint32_t gPsWanted;   // (level 8's, below)
 volatile uint32_t gPhyWanted, gPhyRejoinAsked;   // boot 10r: machdep.sm8750_wifi_phy (read at each join)
 volatile uint32_t gRxbaWanted, gRxbaRejoinAsked; // boot 10s: machdep.sm8750_wifi_rxba (read at each request)
-// machdep.sm8750_wifi_ps (boot 10q): the station's power save at run time, 0 off or 1 on; read by anyone, written by root. The
-// ladder's thread tells the firmware at its next turn while the port is open (psTurn), and logs the change.
+// machdep.sm8750_wifi_ps (boot 10q): the requested station power save, 0 off or 1 on. The ladder's thread considers the
+// request in psTurn while the port is open.
 int sysctlPs(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   int value = int(__atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE));
@@ -3518,8 +3518,7 @@ int sysctlPs(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   if (err) return err;
   if (incoming != 0 && incoming != 1) return EINVAL;
   __atomic_store_n(&gPsWanted, uint32_t(incoming), __ATOMIC_RELEASE);
-  IOLog("Sm8750Wifi: machdep.sm8750_wifi_ps=%d: power save %s at the ladder's next turn while the port is open\n", incoming,
-        incoming ? "on" : "off");
+  IOLog("Sm8750Wifi: machdep.sm8750_wifi_ps=%d: power save %s requested\n", incoming, incoming ? "on" : "off");
   return 0;
 }
 struct sysctl_oid gOidPs;
@@ -3819,7 +3818,7 @@ void registerPsSysctl()
   gOidPs.oid_name = "sm8750_wifi_ps";
   gOidPs.oid_handler = sysctlPs;
   gOidPs.oid_fmt = "I";
-  gOidPs.oid_descr = "Sm8750Wifi's station power save: 0 off, 1 on (root writes; the change is logged)";
+  gOidPs.oid_descr = "Sm8750Wifi's requested station power save: 0 off, 1 on (root writes)";
   gOidPs.oid_version = SYSCTL_OID_VERSION;
   gOidPs.oid_refcnt = 0;
   sysctl_register_oid(&gOidPs);
@@ -4458,13 +4457,6 @@ struct Level8 {
 Level8 gL8;
 uint8_t gL8Out[kStaOutBytes + 64];   // a command of level 8's own (a key is 25 words and its bytes)
 
-bool stationLinkLive()
-{
-  return gSta.assocAnswered && gSta.assocStatus == kDot11StatusSuccess && !gSta.disconnect &&
-         (gSta.step == kStaPeerAssoc || gSta.step == kStaVdevUp || gSta.step == kStaAuthorize ||
-          gSta.step == kStaAssociated);
-}
-
 int sysctlCurrentJoin(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   uint64_t generation = 0;
@@ -4477,7 +4469,7 @@ int sysctlCurrentJoin(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     // Sample the same worker state as the Apple80211 snapshot. The pending
     // request may be waiting for old-station teardown, so it need not yet be allowed().
     const bool active = !staFinished(gSta) && !gSta.disconnect && staAppleAssociateResult(gSta) <= 1;
-    const bool authorized = gUserControl.allowed(user) && stationLinkLive() && gSta.vdevUp && gSta.authorized;
+    const bool authorized = gUserControl.allowed(user) && staLinkLive(gSta) && gSta.vdevUp && gSta.authorized;
     generation = gJoinRequest.currentReceipt(nowMs(), __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE),
                                              gStaProfileGeneration, active, authorized);
   }
@@ -4524,7 +4516,7 @@ extern "C" int sm8750_wifi_assoc_snapshot(struct sm8750_wifi_assoc_snapshot *out
   // ASSOCIATE_RESULT is a public progress/result code: 0 while the station or
   // its WPA2 port is still running, 1 only after authorization, 9 for a
   // timeout/no-answer, and 2 for every other completed failure.
-  const bool live = gUserControl.allowed(gUserControl.read()) && stationLinkLive();
+  const bool live = gUserControl.allowed(gUserControl.read()) && staLinkLive(gSta);
   out->associated = live && gSta.vdevUp;
   out->authorized = out->associated && gSta.authorized && (!request.nativeOwner || nativeResult == 1);
   if (out->associate_result == 1 && !out->authorized) out->associate_result = 2;
@@ -4627,13 +4619,9 @@ extern "C" uint32_t sm8750_wifi_scan_done(int *result, uint32_t *published)
   return serial;
 }
 
-// Boot 10q: the station's power save (wanted: the boot argument, then the sysctl; applied: what the firmware was told for the
-// association of `generation`), the firmware's device counters (the last answer) and the rates over a status interval.
+// Boot 10q: the station's requested power save (the boot argument, then the sysctl) and the ladder's submission state.
 volatile uint32_t gPsWanted;
-struct PsState {
-  uint32_t applied = 0, generation = 0, step = 0, changes = 0;
-};
-PsState gPs;
+StaPsState gPs;
 // The PCIe link's rest: wanted (the boot argument, then the sysctl), asked and in force since the association of `generation`.
 volatile uint32_t gLinkRestWanted;
 struct LinkRestState {
@@ -5620,8 +5608,17 @@ void level8Releases(const char *why, bool records)
   }
 }
 
-// Boot 10q: the rates over the interval since the last status (this host's own counts of the data path) and the firmware's device
-// counters of its last answer, with the power save's state. Not inlined into level8Status.
+const char *psModeName(StaPsMode mode)
+{
+  switch (mode) {
+  case StaPsMode::Off: return "off";
+  case StaPsMode::On: return "on";
+  default: return "none";
+  }
+}
+
+// Boot 10q: the rates over the interval since the last status (this host's own counts of the data path), the last submitted
+// power-save mode and the firmware's device counters from its last answer.
 __attribute__((noinline)) void level8Rates(uint64_t now, const char *why)
 {
   const DpStats &st = gDp.st;
@@ -5631,10 +5628,10 @@ __attribute__((noinline)) void level8Rates(uint64_t now, const char *why)
   auto kbps = [ms](uint32_t bytes) -> uint32_t { return ms ? uint32_t(uint64_t(bytes) * 8 / ms) : 0; };
   if (ms)
     note("level 8 %s: over the last %llu ms: in %u kbit/s (%u frames), out %u kbit/s (%u frames, %u acked, %u not); power "
-         "save %s (%u change(s))",
+         "save last submitted mode %s (%u change(s))",
          why, (unsigned long long)ms, kbps(st.rxBytes - gRates.rxBytes), st.rxFrames - gRates.rxFrames,
          kbps(st.txBytes - gRates.txBytes), st.txFrames - gRates.txFrames, st.txAcked - gRates.txAcked,
-         st.txNotAcked - gRates.txNotAcked, gPs.applied ? "on" : "off", gPs.changes);
+         st.txNotAcked - gRates.txNotAcked, psModeName(gPs.submitted), gPs.changes);
   gRates.at = now;
   gRates.rxBytes = st.rxBytes;
   gRates.txBytes = st.txBytes;
@@ -5717,42 +5714,22 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
   return true;
 }
 
-// The station's power save (boot 10q): once the port is open, the firmware is told what is wanted (the boot argument, then the
-// sysctl), each change logged; level 7 turns it off at every join, so a new association starts from off. One command per turn.
+// Once the port is open, the ladder handles the requested power save one command per turn. AWDL makes the effective request OFF.
 __attribute__((noinline)) void psTurn()
 {
-  if (gPs.generation != gNetLink.generation) {
-    gPs.generation = gNetLink.generation;
-    gPs.applied = 0;
-    gPs.step = 0;
-  }
   const bool awdlActive = awdlInUse();
-  const uint32_t want = (!awdlActive && __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE)) ? 1u : 0u;
-  if (want == gPs.applied && gPs.step == 0) return;
-  WmiWriter w;
-  uint32_t n = 0;
-  if (want && gPs.step == 0)
-    n = assocBuildStaPsParam(w, gL8Out, sizeof gL8Out, gLink.options.vdevId, kWmiStaPsParamInactivityTime, gArgs.psIdleMs);
-  else
-    n = assocBuildPowersaveMode(w, gL8Out, sizeof gL8Out, gLink.options.vdevId, want ? kWmiStaPsOn : kWmiStaPsOff);
-  const int rc = n ? linkSendWmi(gLink, gL8Out, n) : -1;
-  if (rc == 0) return;   // the transport is busy: the next turn
-  if (rc < 0) {
-    note("level 8: power save %s: the command could not be sent (it stays %s)", want ? "on" : "off", gPs.applied ? "on" : "off");
-    gPs.step = 0;
-    gPs.applied = want;   // not tried again until the next change
-    return;
+  const bool requested = __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE) != 0;
+  const auto result = gPs.turn(gNetLink.generation, requested, awdlActive, gLink.options.vdevId, gArgs.psIdleMs, gL8Out, sizeof gL8Out,
+                              [](const uint8_t *message, uint32_t length) { return linkSendWmi(gLink, message, length); });
+  if (result == StaPsResult::Rejected) {
+    const bool wantOn = requested && !awdlActive;
+    note("level 8: power save %s request rejected (%s), last submitted mode %s, association generation %u",
+         wantOn ? "on" : "off", wantOn && !gPs.modePending ? "inactivity parameter" : "mode",
+         psModeName(gPs.submitted), gPs.generation);
+  } else if (result == StaPsResult::Submitted) {
+    note("level 8: power save mode %s submitted, association generation %u, change %u (%s)", psModeName(gPs.submitted),
+         gPs.generation, gPs.changes, awdlActive ? "AWDL active" : "machdep.sm8750_wifi_ps");
   }
-  if (want && gPs.step == 0) {
-    gPs.step = 1;   // the inactivity time first, then the mode
-    return;
-  }
-  gPs.step = 0;
-  gPs.applied = want;
-  ++gPs.changes;
-  note("level 8: power save %s (the station's mode %u%s), association generation %u, change %u (%s)",
-       want ? "on" : "off", want, want ? ", dozing after the inactivity time" : "", gPs.generation, gPs.changes,
-       awdlActive ? "AWDL active" : "machdep.sm8750_wifi_ps");
 }
 
 // The PCIe link's rest (WifiLinkRest.h), once the port is open: the firmware's loader does not stand a sleeping link, and a restart
@@ -5957,7 +5934,7 @@ void level8Follow(uint64_t now)
   // Live from the association's answer on: the access point sends message 1 of the handshake right after it, before the
   // peer's association and the station's up have gone out, and the port must have the association's generation by then. The
   // transmit side waits for the station's up (a frame before it is the firmware's to drop): EAPOL_TX frames wait in the queue.
-  const bool live = matchesRequest && gUserControl.allowed(gUserControl.read()) && stationLinkLive();
+  const bool live = matchesRequest && gUserControl.allowed(gUserControl.read()) && staLinkLive(gSta);
   const bool up = live && gSta.vdevUp;
   if (live && !gL8.live) {
     gL8.live = true;
@@ -6346,7 +6323,7 @@ bool level8Turn(uint64_t now)
 {
   if (!gL8.on) return false;
   stackMark();
-  level8Selection();
+  if (!staService(gLink, level8Selection)) return false;
   level8Follow(now);   // the association's answer of this turn first: message 1 may be in the same turn's frames
   {
     bool attached = false;
@@ -6396,8 +6373,8 @@ bool level8Turn(uint64_t now)
     if (gDp.st.txCompletions != txCompBefore) gLastTrafficUs = nowUs();
   }
   level8Follow(now);
-  level8Requests(now);
-  awdlTurn(gLevel7Owner, now);
+  if (!staService(gLink, [now] { level8Requests(now); })) return false;
+  if (!staService(gLink, [now] { awdlTurn(gLevel7Owner, now); })) return false;
   const bool blocked = level8Transmit();
   if (gL8.live && gL8.nextPointers && now >= gL8.nextPointers) {
     level8Pointers(now, "after the association");
@@ -6405,7 +6382,7 @@ bool level8Turn(uint64_t now)
   }
   if (gL8.live && !gRelRecordsLogged && gDp.st.relRecorded >= kDpRelRecords) level8Releases("after 16 releases", true);
   if (gL8.live && gSta.authorized) {
-    psTurn();
+    if (staLinkLive(gSta) && !staService(gLink, psTurn)) return blocked;
     linkRestTurn();
   }
   if (gArgs.l8status && gL8.live && now >= gL8.lastStatus + gArgs.l8status) {
@@ -6481,7 +6458,10 @@ bool level8Event(uint32_t id, const uint8_t *payload, uint32_t length)
 
 // The join machine's two entries, not inlined into level7: their own temporaries (a choice, a frame's parts) stay out of
 // level7's frame (the ladder's 16 KiB stack).
-__attribute__((noinline)) void staBeginOnce(const StaOptions &o, const StaEnv &env, uint64_t now) { staBegin(gSta, o, env, now); }
+__attribute__((noinline)) void staBeginOnce(const StaOptions &o, const StaEnv &env, uint64_t now)
+{
+  staBegin(gSta, o, env, now, &gPs);
+}
 __attribute__((noinline)) void staRunOnce(uint64_t now) { staRun(gSta, now); }
 
 // The wait for the 802.1X client (sm8750-wifi-clientwait, level 8): true while a WPA2 profile is ready for the join but no
@@ -6977,6 +6957,7 @@ __attribute__((noinline)) void ladderReset()
   renew(gDp);
   gDpPlanned = false;
   linkReset(gLink);
+  gPs.resetVdev();
   gLinkRunning = false;
   staPmfReset(gSta);
   saeRelayReset(gSta.sae);
@@ -7027,6 +7008,7 @@ __attribute__((noinline)) const char *rejoinWait(IOService *owner, uint32_t wait
     countryTurn(owner, now, false);
     liveScanTurn(owner, now, false);   // (between joins: an ask ends at once)
     if (gArgs.level >= 8) level8Turn(now);
+    if (gLink.step == kLinkStopped) return linkErrorName(gLink.error);
     if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {
       gChipDead = true;
       return "the chip died";
@@ -7049,6 +7031,7 @@ int stopScan(uint32_t id)
   int rc = 0;
   const uint64_t until = nowMs() + 300;
   do {
+    if (gLink.step == kLinkStopped) return -1;
     rc = n ? linkSendWmi(gLink, command, n) : -1;
     if (rc) break;
     linkRun(gLink, nowMs());
@@ -7278,6 +7261,7 @@ int level7(IOService *owner)
     linkRun(gLink, now);
     countryTurn(owner, now, false);
     if (gArgs.level >= 8) level8Turn(now);
+    if (gLink.step == kLinkStopped) { why = "the idle firmware stopped"; break; }
     if ((request.nativeOwner && __atomic_load_n(&gBgScanWanted, __ATOMIC_ACQUIRE)) || gLive.bgRide)
       bgScanTurn(owner, now, 0, false, true);
     liveScanTurn(owner, now, true);
@@ -7431,6 +7415,10 @@ int level7(IOService *owner)
     if (generation == request.generation && !stopping)
       recordAppleJoin(generation, staAppleAssociateResult(gSta), nowMs());
     const bool txBlocked = gArgs.level >= 8 && level8Turn(now);
+    if (gLink.step == kLinkStopped) {
+      why = linkErrorName(gLink.error);
+      break;
+    }
     // The root-only profile file, read by the kext itself while the join waits (a RAM probe's Data may have no helper): when
     // there is one, it is the profile's source (§13.2); the sysctl is the way in without one.
     if (!gSta.profileSet && gArgs.l7file && gSta.step == kStaProfileWait && now >= nextFileTry && gProfileLock) {
@@ -7455,7 +7443,7 @@ int level7(IOService *owner)
     staRunOnce(now);
     if (gSta.outLength) {
       const int rc = linkSendWmi(gLink, gSta.out, gSta.outLength);
-      if (rc == 1) staSent(gSta, now);
+      if (rc == 1) staSent(gSta, now, &gPs);
       else if (rc == 0) ++sendWaits;
       else {
         why = "the copy engine refused a command";
@@ -7509,14 +7497,16 @@ int level7(IOService *owner)
     note("Sm8750WifiPowerLifecycleV1 station stopped serial %u: down %u, peer %u, stop %u",
          WifiUserControl::serial(userStop), gSta.downSent ? 1u : 0u, gSta.peerDeleted ? 1u : 0u,
          gSta.vdevStopped ? 1u : 0u);
-    if (!stoppedOnRequest) {
+    if (!stoppedOnRequest && gLink.step != kLinkStopped) {
       if (!joinRequest().canStart(nowMs())) note("Sm8750WifiAppleJoinV1 station idle: waiting for another SET20");
       continue;
     }
   }
   // Keep AWDL WMI event delivery active across rejoinWait() and awdlShutdownBounded() without touching finished gSta.
   gLink.hook = gArgs.level >= 8 ? awdlOnlyHook : nullptr;
-  if (!why && !stoppedOnRequest && joinRequest().nativeOwner) {
+  // Even when cancelling the scan stops the link, rearm an eligible native request for the next pass.
+  const StaJoinEnd joinEnd = staJoinEnd(gLink, why, stoppedOnRequest);
+  if (joinEnd.naturalEnd && joinRequest().nativeOwner) {
     bool rearmed = false;
     if (notOurs && gArgs.level >= 8 && gArgs.rejoin && rejoinStep < 3 && gProfileLock) {
       IOLockLock(gProfileLock);
@@ -7527,14 +7517,14 @@ int level7(IOService *owner)
       }
       IOLockUnlock(gProfileLock);
     }
-    if (!rearmed) {
+    if (!rearmed && joinEnd.canResume) {
       note("Sm8750WifiAppleJoinV1 station idle: waiting for another SET20");
       continue;
     }
   }
   // ---- the rejoin's decision: only an association that ended or a join that failed, never a stop, a dead chip, a dead link
   // or a missing profile
-  const bool joinEndedByItself = !why && !stoppedOnRequest && gSta.error != kStaErrNoProfile;
+  const bool joinEndedByItself = joinEnd.canResume && gSta.error != kStaErrNoProfile;
   if (gArgs.level >= 8 && gPass.fast && !firstOpenAt && joinEndedByItself) {
     // a fast join that did not open the port: the pass ends, and the restart that follows scans (the network may have moved)
     note("level 7: the fast restart's join did not open the port (%s): the pass ends; the next restart scans as the boot does",
@@ -7558,6 +7548,8 @@ int level7(IOService *owner)
   break;
   }   // the rejoin's loop
   nameScanStop(ENXIO, "level 7 ends");
+  const bool linkStopped = gLink.step == kLinkStopped;
+  if (!why && linkStopped) why = linkErrorName(gLink.error);
   if (why) note("level 7: the loop ended early: %s (step %d: %s)", why, gSta.step, staStepName(gSta.step));
   const bool done = gSta.step == kStaDone;
   const int at = done ? gSta.step : gSta.failedStep;
@@ -7616,7 +7608,7 @@ int level7(IOService *owner)
   // A stop that a suspend or a shutdown asked for is the level's normal end, not its failure (boot 10i's "FAILED at stage
   // 718" was the restart that ended the run).
   gL7EndedOnRequest = stoppedOnRequest && !gChipDead;
-  return done || gL7EndedOnRequest ? 0 : -1;
+  return staPassResult(done, gL7EndedOnRequest, linkStopped);
 }
 }  // namespace
 
