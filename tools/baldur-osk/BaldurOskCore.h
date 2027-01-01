@@ -824,6 +824,23 @@ static inline BaldurTouchLockAction baldur_touch_lock_action(const BaldurLockArb
     return kBaldurTouchLockArm;
 }
 
+typedef enum {
+    kBaldurNativeKeyboardHidden,
+    kBaldurNativeKeyboardManual,
+    kBaldurNativeKeyboardAuto,
+} BaldurNativeKeyboardMode;
+
+// loginwindow briefly reports a lock even on passwordless wake. The touch
+// challenge has its own keys. If the native UI persists, offer the summon
+// button for an unexpected password prompt without ever auto-opening TouchKeys.
+static inline BaldurNativeKeyboardMode baldur_native_keyboard_mode(
+    bool touchLockPending, BaldurNativeScreenLockState policy, bool awake, double now, double *awakeSince) {
+    if (!awake) *awakeSince = 0;
+    else if (!*awakeSince) *awakeSince = now;
+    if (!touchLockPending || policy != kBaldurNativeScreenLockOff) return kBaldurNativeKeyboardAuto;
+    return awake && now - *awakeSince >= 1.0 ? kBaldurNativeKeyboardManual : kBaldurNativeKeyboardHidden;
+}
+
 #ifdef __cplusplus
 }
 #endif

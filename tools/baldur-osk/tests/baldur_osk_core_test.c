@@ -260,6 +260,28 @@ static void testControlCenterScrollAndPan(void) {
     assert(fabs((thumbBotY + thumbBotH) - 480.0) < 1e-6);
 }
 
+static void testNativeKeyboardOnTouchWake(void) {
+    const BaldurNativeScreenLockState off = kBaldurNativeScreenLockOff;
+    double since = 0;
+    // The notification may arrive while dark or first be observed on wake.
+    // Neither time asleep nor repeated polls should reveal the keyboard.
+    assert(baldur_native_keyboard_mode(true, off, false, 10.0, &since) == kBaldurNativeKeyboardHidden);
+    assert(baldur_native_keyboard_mode(true, off, true, 80.0, &since) == kBaldurNativeKeyboardHidden);
+    assert(baldur_native_keyboard_mode(true, off, true, 80.4, &since) == kBaldurNativeKeyboardHidden);
+    assert(baldur_native_keyboard_mode(true, off, true, 81.0, &since) == kBaldurNativeKeyboardManual);
+    assert(baldur_native_keyboard_mode(true, off, true, 90.0, &since) == kBaldurNativeKeyboardManual);
+    // Sleeping again without a session unlock restarts the button delay.
+    assert(baldur_native_keyboard_mode(true, off, false, 91.0, &since) == kBaldurNativeKeyboardHidden);
+    assert(since == 0);
+    assert(baldur_native_keyboard_mode(true, off, true, 95.0, &since) == kBaldurNativeKeyboardHidden);
+    // A standalone native lock or an enabled/unknown password policy needs keys immediately.
+    assert(baldur_native_keyboard_mode(false, off, true, 95.1, &since) == kBaldurNativeKeyboardAuto);
+    assert(baldur_native_keyboard_mode(true, kBaldurNativeScreenLockOn, true, 95.2, &since)
+           == kBaldurNativeKeyboardAuto);
+    assert(baldur_native_keyboard_mode(true, kBaldurNativeScreenLockUnknown, true, 95.3, &since)
+           == kBaldurNativeKeyboardAuto);
+}
+
 static void testScreenLockSyncAndArbitration(void) {
     // 1. kcpassword decode round-trip against Apple's 11-byte XOR key (matching build-baldur-project.py)
     const uint8_t key[11] = {
@@ -389,6 +411,7 @@ int main(void) {
     testDisplayModeSelectionPreservesRefreshRate();
     testControlCenterPanelFrame();
     testControlCenterScrollAndPan();
+    testNativeKeyboardOnTouchWake();
     testScreenLockSyncAndArbitration();
     testTouchLockSurvivesSessionNotifications();
     printf("baldur_osk_core_test: all checks passed\n");
