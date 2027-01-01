@@ -191,6 +191,7 @@ class BaldurButtons : public IOService {
   ScreenKey fScreen;
   sm8750display::Follow fDisplay;   // WindowServer's display power
   bool fVolumeSwap = false;
+  volatile uint32_t fExternalWake = 0;
   IOService *fBaldurBacklight = nullptr;
   IOService *fBaldurTouch = nullptr;
   // the power key with Sm8750Policy (PowerKey.h)
@@ -218,6 +219,7 @@ public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
   IOReturn setProperties(OSObject *properties) override;
+  IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
 };
 
@@ -567,6 +569,12 @@ void BaldurButtons::poll()
   if (gArgs.baldur) {
     constexpr uint64_t kBaldurLongMs = 1200;
     if (!gArgs.sleepTrigger) screen(fScreen.display(fDisplay.state(), at));
+    if (__atomic_exchange_n(&fExternalWake, 0u, __ATOMIC_ACQ_REL) != 0u && !gArgs.sleepTrigger) {
+      if (fScreen.off() || fDisplay.state() == 0) {
+        (void)fScreen.wake();
+        screen(ScreenStep::turnOn);
+      }
+    }
     if (power) {
       if (!fBaldurPwrSince) {
         fBaldurPwrSince = at ? at : 1;
@@ -730,6 +738,15 @@ IOReturn BaldurButtons::setProperties(OSObject *properties)
   __atomic_store_n(&fVolumeSwap, swap, __ATOMIC_RELEASE);
   setProperty("baldur-volume-swap", swap);
   return kIOReturnSuccess;
+}
+
+IOReturn BaldurButtons::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+  if (name && name->isEqualTo("BaldurButtonsWakeScreen")) {
+    __atomic_store_n(&fExternalWake, 1u, __ATOMIC_RELEASE);
+    return kIOReturnSuccess;
+  }
+  return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
 
 void BaldurButtons::send(uint8_t keys)

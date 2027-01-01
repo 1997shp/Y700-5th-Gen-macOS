@@ -32,6 +32,7 @@
 #include <sys/proc.h>
 #include <libkern/crypto/sha2.h>
 #include "BaldurBoard.h"
+#include "BaldurTouchDt2w.h"
 #include "BaldurTouchWake.h"
 #include "TouchRotation.h"
 #include "TouchScreenHid.h"
@@ -44,6 +45,8 @@ using namespace baldurtouch;
 
 extern "C" void sm8750_cpu_input_boost(void);
 extern "C" void sm8750_gpu_input_boost(void);
+extern "C" void baldur_s2idle_touch_set_armed(bool armed);
+extern "C" void iopmRootDomainReportUserInput(IOPMrootDomain *self) __asm__("__ZN14IOPMrootDomain15reportUserInputEv");
 
 static_assert(baldur::width == baldurtouchboard::panel_width && baldur::height == baldurtouchboard::panel_height,
               "NT36536 sensor axes must match board.toml panel active size");
@@ -386,10 +389,14 @@ class BaldurTouchHID : public IOService {
     volatile uint32_t stopping = 0, running = 0;
     volatile uint32_t displayDark = 0, systemAsleep = 0, baldurMuted = 0, muteCancelPending = 0;
     volatile uint32_t panelAsleep = 0;   // NativeGopDisplay's request: the glass is about to sleep
+    volatile uint32_t dt2wWanted = 0;    // baldur-touch-dt2w=1 or BaldurTouchDt2w property
     bool parked = false;                 // screenLock: the worker has answered it
     bool configured = false, wide = false, recoveryPending = false;
     uint8_t bootFwVer = 0;
     baldurtouch::TouchWakeMachine wakeState{};
+    baldurtouch::SoftDoubleTap softDt2w{};
+    uint32_t dt2wWakes = 0, dt2wIgnored = 0;
+    bool publishedDt2wActive = false;
     uint32_t publishedWakes = ~0u, publishedReloads = ~0u, publishedSkips = ~0u;
     bool publishedAsleep = false;
     static void irqThread(void *context, wait_result_t);
@@ -405,7 +412,10 @@ class BaldurTouchHID : public IOService {
     }
     bool irqHwArmed() const { return interrupt.regs && (interrupt.regs[2] & sm8750irq::tlmm::kCfgEnable) != 0; }
     void ackPendingSleep();
-    void ackPanelSleep();
+    void ackPanelSleep(bool sendDeepSleepCmd = true);
+    bool armGestureMode();
+    void readGestureFrame();
+    void wakeSystemFromTouch(bool softMuted);
     IOReturn panelSleep(bool asleep);
     bool checkFirmwareAlive();
     bool reloadCascadeFirmware();
@@ -809,6 +819,7 @@ void BaldurTouchHID::nativeStatus(char *out, size_t size) {
              "uuid=%s uuidservice=%d deferred=%u reports=%u sent=%u errors=%u dropped=%u "
              "downs=%u ups=%u cancels=%u palms=%u full=%u maxfingers=%u "
              "phase=%u wakes=%u reloads=%u skips=%u drained=%u "
+             "dt2w=%u dt2warmed=%u dt2wwakes=%u dt2wign=%u "
              "irqlive=%u irqarmed=%u irqlatched=%u gpiolvl=%u intrcfg=%#x edges=%llu badcsum=%u "
              "pentype=%u penframes=%llu penrel=%u penf0=%u penbad=%u",
              published ? 1u : 0u, nativeDriver, nativeDispInt, nativeBuiltIn, nativeCollection,
@@ -819,6 +830,8 @@ void BaldurTouchHID::nativeStatus(char *out, size_t size) {
              nativeRouter.cancels, nativeRouter.palms, nativeRouter.full, nativeRouter.maxFingers,
              unsigned(wakeState.phase), wakeState.wakes, wakeState.reloads,
              wakeState.aliveSkips, wakeState.drainedFrames,
+             __atomic_load_n(&dt2wWanted, __ATOMIC_RELAXED) ? 1u : 0u, wakeState.dt2wActive ? 1u : 0u,
+             dt2wWakes, dt2wIgnored,
              irqPin.live() ? 1u : 0u, irqHwArmed() ? 1u : 0u,
              (irqPin.ok && irqPin.latched()) ? 1u : 0u,
              interrupt.regs ? (interrupt.regs[1] & 1u) : 0u,
@@ -891,7 +904,18 @@ void BaldurTouchHID::cancelAllTouches() {
 }
 
 void BaldurTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
-    if (__atomic_load_n(&baldurMuted, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&baldurMuted, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&dt2wWanted, __ATOMIC_ACQUIRE)) {
+            const uint8_t id = (count > 0 && pts) ? pts[0].id : 0u;
+            const bool palm = (count > 0 && pts) ? pts[0].palm : false;
+            const int x = (count > 0 && pts) ? pts[0].px : 0;
+            const int y = (count > 0 && pts) ? pts[0].py : 0;
+            if (softDt2w.feed(count, id, palm, x, y, nowMs())) {
+                wakeSystemFromTouch(true);
+            }
+        }
+        return;
+    }
     unsigned mask = 0;
     NativeContact nc[10];
     unsigned outCount = 0;
@@ -995,6 +1019,22 @@ IOReturn BaldurTouchHID::setProperties(OSObject *properties) {
         if(v>baldurtouch::stylus::kPenTypeMax)return kIOReturnBadArgument;
         if(callerPrivilege(current_task())==CallerPrivilege::None)return kIOReturnNotPrivileged;
         __atomic_store_n(&penWanted,uint32_t(v),__ATOMIC_RELEASE);
+        kickWorker();
+        return kIOReturnSuccess;
+    }
+    if (dict && dict->getObject("BaldurTouchDt2w")) {
+        if (dict->getCount() != 1) return kIOReturnBadArgument;
+        if (callerPrivilege(current_task()) == CallerPrivilege::None) return kIOReturnNotPrivileged;
+        bool enable = false;
+        if (auto *num = OSDynamicCast(OSNumber, dict->getObject("BaldurTouchDt2w"))) {
+            enable = num->unsigned64BitValue() != 0;
+        } else if (auto *b = OSDynamicCast(OSBoolean, dict->getObject("BaldurTouchDt2w"))) {
+            enable = b->getValue();
+        } else {
+            return kIOReturnBadArgument;
+        }
+        __atomic_store_n(&dt2wWanted, enable ? 1u : 0u, __ATOMIC_RELEASE);
+        setProperty("BaldurTouchDt2wEnabled", enable);
         kickWorker();
         return kIOReturnSuccess;
     }
@@ -1227,18 +1267,62 @@ void BaldurTouchHID::ackPendingSleep() {
     if (ref) acknowledgeSleepWakeNotification(ref);
 }
 
-// The worker's side of panelSleep: the last word on the bus is the vendor's "deep sleep" host command.
-void BaldurTouchHID::ackPanelSleep() {
+// The worker's side of panelSleep: the last word on the bus is the vendor's "deep sleep" host command
+// unless DT2W already placed the NT36536 into wakeup gesture mode (0x13).
+void BaldurTouchHID::ackPanelSleep(bool sendDeepSleepCmd) {
     if (!screenLock || !__atomic_load_n(&panelAsleep, __ATOMIC_ACQUIRE)) return;
     IOLockLock(screenLock);
     const bool first = !parked;
     IOLockUnlock(screenLock);
     if (!first) return;
-    word(0x130950, 0x11);
+    if (sendDeepSleepCmd) word(baldurtouch::kHostCmdAddr, baldurtouch::kHostCmdDeepSleep);
     IOLockLock(screenLock);
     parked = true;
     IOLockWakeup(screenLock, &parked, false);
     IOLockUnlock(screenLock);
+}
+
+bool BaldurTouchHID::armGestureMode() {
+    if (!configured || !interrupt.regs) return false;
+    releasePen();
+    cancelAllTouches();
+    softDt2w.reset();
+    // Send NT36536 wakeup gesture host command (0x13) while DSI video clock is still active.
+    word(baldurtouch::kHostCmdAddr, baldurtouch::kHostCmdWakeupGesture);
+    if (irqPin.ok) irqPin.clear();
+    return true;
+}
+
+void BaldurTouchHID::wakeSystemFromTouch(bool softMuted) {
+    ++dt2wWakes;
+    setProperty("BaldurTouchDt2wWakes", uint64_t(dt2wWakes), 32);
+    IOLog("BaldurTouch: double-tap wake #%u (%s)\n", dt2wWakes, softMuted ? "muted" : "gesture");
+    if (softMuted) {
+        if (OSDictionary *match = IOService::serviceMatching("BaldurButtons")) {
+            if (IOService *btns = IOService::copyMatchingService(match)) {
+                btns->callPlatformFunction("BaldurButtonsWakeScreen", false, nullptr, nullptr, nullptr, nullptr);
+                btns->release();
+            }
+            match->release();
+        }
+    }
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+        iopmRootDomainReportUserInput(root);
+        root->requestUserActive(this, "BaldurTouchDT2W");
+    }
+}
+
+void BaldurTouchHID::readGestureFrame() {
+    uint8_t frame[baldurtouch::kGestureFrameBytes]{};
+    read(baldurtouch::kEventBufAddr, frame, sizeof(frame));
+    uint8_t gid = 0;
+    const auto kind = baldurtouch::classifyGestureFrame(frame, sizeof(frame), &gid);
+    if (kind == baldurtouch::GestureKind::DoubleTap) {
+        wakeSystemFromTouch(false);
+    } else {
+        ++dt2wIgnored;
+        setProperty("BaldurTouchDt2wIgnored", uint64_t(dt2wIgnored), 32);
+    }
 }
 
 // The glass and this controller are one chip: nothing may be on its bus while the glass goes to sleep and starts from its reset. The
@@ -1294,11 +1378,47 @@ uint32_t BaldurTouchHID::serviceStep() {
     struct Ops {
         BaldurTouchHID *self;
         void onSleep() {
+            baldur_s2idle_touch_set_armed(false);
             if (self->irqPin.ok) self->irqPin.mask();
             self->releasePen();
             self->cancelAllTouches();
-            self->ackPanelSleep();
+            self->softDt2w.reset();
+            self->ackPanelSleep(true);
             self->ackPendingSleep();
+        }
+        bool armGestureSleep() {
+            return self->armGestureMode();
+        }
+        void disarmGestureToDeepSleep() {
+            baldur_s2idle_touch_set_armed(false);
+            if (self->irqPin.ok) self->irqPin.mask();
+            self->word(baldurtouch::kHostCmdAddr, baldurtouch::kHostCmdDeepSleep);
+            self->ackPanelSleep(false);
+            self->ackPendingSleep();
+        }
+        void handoffGestureToS2idle() {
+            // Mask TLMM summary IRQ so SPI 208 stays silent during s2idle freeze;
+            // sm8750_pm.c arms PDC pin 104 (INTID 647) and reads gesture packets in place.
+            if (self->irqPin.ok) {
+                self->irqPin.mask();
+                self->irqPin.clear();
+            }
+            baldur_s2idle_touch_set_armed(true);
+            self->ackPanelSleep(false);
+            self->ackPendingSleep();
+        }
+        void ackPanelSleepWhileGestureArmed() {
+            baldur_s2idle_touch_set_armed(false);
+            self->ackPanelSleep(false);
+            self->ackPendingSleep();
+        }
+        void onWakeFromSleep() {
+            baldur_s2idle_touch_set_armed(false);
+            self->softDt2w.reset();
+        }
+        void readGestureFrame() {
+            ++self->edges;
+            self->readGestureFrame();
         }
         void syncPenAndUuid() {
             if (self->nativeDeferredStartMs) self->nativeDeferred(nowMs());
@@ -1330,18 +1450,24 @@ uint32_t BaldurTouchHID::serviceStep() {
 
     if (__atomic_exchange_n(&muteCancelPending, 0u, __ATOMIC_ACQ_REL)) {
         cancelAllTouches();
+        softDt2w.reset();
     }
     if (recoveryPending) wakeState.requestRecovery();
-    const uint32_t waitMs = wakeState.step(ops, shouldSleep(), irqPin.live(), nativeDeferredStartMs != 0);
+    const bool sysAsleep = __atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE) != 0u;
+    const bool dt2wOn = __atomic_load_n(&dt2wWanted, __ATOMIC_ACQUIRE) != 0u;
+    const uint32_t waitMs = wakeState.stepDt2w(ops, shouldSleep(), sysAsleep, dt2wOn, irqPin.live(), nativeDeferredStartMs != 0);
     recoveryPending = wakeState.forceReload;
     const bool asleepNow = wakeState.asleep();
-    if (asleepNow != publishedAsleep || wakeState.wakes != publishedWakes ||
-        wakeState.reloads != publishedReloads || wakeState.aliveSkips != publishedSkips) {
+    if (asleepNow != publishedAsleep || wakeState.dt2wActive != publishedDt2wActive ||
+        wakeState.wakes != publishedWakes || wakeState.reloads != publishedReloads ||
+        wakeState.aliveSkips != publishedSkips) {
         publishedAsleep = asleepNow;
+        publishedDt2wActive = wakeState.dt2wActive;
         publishedWakes = wakeState.wakes;
         publishedReloads = wakeState.reloads;
         publishedSkips = wakeState.aliveSkips;
         setProperty("TouchDisplayAsleep", asleepNow);
+        setProperty("BaldurTouchDt2wArmed", wakeState.dt2wActive);
         setProperty("TouchWakeCount", uint64_t(wakeState.wakes), 32);
         setProperty("TouchWakeReloads", uint64_t(wakeState.reloads), 32);
         setProperty("TouchWakeAliveSkips", uint64_t(wakeState.aliveSkips), 32);
@@ -1355,16 +1481,20 @@ void BaldurTouchHID::pollTick(OSObject *owner, IOTimerEventSource *timer) {
     auto *dev = static_cast<BaldurTouchHID *>(owner);
     if (__atomic_load_n(&dev->stopping, __ATOMIC_ACQUIRE)) return;
     const uint32_t waitMs = dev->serviceStep();
-    if (!__atomic_load_n(&dev->stopping, __ATOMIC_ACQUIRE) && !dev->shouldSleep()) {
-        const uint32_t nextMs = dev->wakeState.forceReload ? waitMs : baldurtouch::kDrainYieldMs;
+    const bool keepPolling = !dev->shouldSleep() ||
+                             (dev->wakeState.dt2wActive && __atomic_load_n(&dev->systemAsleep, __ATOMIC_ACQUIRE) == 0u);
+    if (!__atomic_load_n(&dev->stopping, __ATOMIC_ACQUIRE) && keepPolling) {
+        const uint32_t nextMs = (dev->wakeState.forceReload || dev->wakeState.dt2wActive) ? waitMs : baldurtouch::kDrainYieldMs;
         timer->setTimeoutMS(nextMs ? nextMs : baldurtouch::kDrainYieldMs);
     }
 }
 
 void BaldurTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t waitMs) {
+    const bool irqWatchActive = !shouldSleep() ||
+                                (wakeState.dt2wActive && __atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE) == 0u);
     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
         sm8750irq::generation(event) != seen ||
-        (!shouldSleep() && irqHwArmed() && irqPin.latched()) ||
+        (irqWatchActive && irqHwArmed() && irqPin.latched()) ||
         (injectEnabled && __atomic_load_n(&injectPending, __ATOMIC_ACQUIRE)))
         return;
     const uint32_t clampedMs = waitMs ? waitMs : 1u;
@@ -1379,7 +1509,7 @@ void BaldurTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_
                                      mach_absolute_time() + waitAbs, leewayAbs);
     if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
         sm8750irq::generation(event) != seen ||
-        (!shouldSleep() && irqHwArmed() && irqPin.latched()) ||
+        (irqWatchActive && irqHwArmed() && irqPin.latched()) ||
         (injectEnabled && __atomic_load_n(&injectPending, __ATOMIC_ACQUIRE))) {
         clear_wait(current_thread(), THREAD_AWAKENED);
         return;
@@ -1407,6 +1537,7 @@ void BaldurTouchHID::irqThread(void *context, wait_result_t) {
 }
 
 void BaldurTouchHID::releaseBus() {
+    baldur_s2idle_touch_set_armed(false);
     unregisterTouchSysctls();
     __atomic_store_n(&stopping, 1u, __ATOMIC_RELEASE);
     if (sleepNotifier) {
@@ -1473,6 +1604,9 @@ void BaldurTouchHID::releaseBus() {
 bool BaldurTouchHID::start(IOService *provider) {
     if (bootArgU32("baldur-skip-legacy", 0) && !bootArgU32("baldur-touch", 0)) return false;
     injectEnabled = bootArgU32("baldur-touch-inject", 0) != 0;
+    const bool dt2wBoot = bootArgU32("baldur-touch-dt2w", 0) != 0;
+    __atomic_store_n(&dt2wWanted, dt2wBoot ? 1u : 0u, __ATOMIC_RELEASE);
+    baldur_s2idle_touch_set_armed(false);
     uint64_t cntfrq = 0;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
     halfCycleTicks = cntfrq ? (cntfrq * halfCycleNs + 999999999ULL) / 1000000000ULL + 1 : 2;
@@ -1516,6 +1650,10 @@ bool BaldurTouchHID::start(IOService *provider) {
     nativeReset(nativeRouter);
     setProperty(PAT_PROPERTY, 0ULL, 32);
     setProperty("Built-In",true);
+    setProperty("BaldurTouchDt2wEnabled", dt2wBoot);
+    setProperty("BaldurTouchDt2wArmed", false);
+    setProperty("BaldurTouchDt2wWakes", 0ULL, 32);
+    setProperty("BaldurTouchDt2wIgnored", 0ULL, 32);
     if (!IOService::start(provider)) { releaseBus(); return false; }
     pen=new BaldurStylusHID;
     if(!pen || !pen->init()){OSSafeReleaseNULL(pen);releaseBus();IOService::stop(provider);return false;}

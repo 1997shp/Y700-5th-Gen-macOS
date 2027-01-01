@@ -365,5 +365,38 @@ run_test "ramblock-data-unmap" bash -c '
     drivers/common/ramblock/tests/data-unmap.cpp -o "$OUT/t_ramblock_unmap"
   "$OUT/t_ramblock_unmap"
 '
+run_test "baldur-touch-wake" bash -c '
+  "$CXX" -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/board/baldur/touch \
+    drivers/board/baldur/touch/tests/wake.cpp -o "$OUT/t_touch_wake"
+  "$OUT/t_touch_wake"
+'
+run_test "baldur-touch-dt2w" bash -c '
+  "$CXX" -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Idrivers/board/baldur/touch \
+    drivers/board/baldur/touch/tests/dt2w_host.cpp -o "$OUT/t_touch_dt2w"
+  "$OUT/t_touch_dt2w"
+'
+run_test "baldur-s2idle-touch-pdc" bash -c '
+  python3 - kernel/patches/xnu-12377.121.6/local/baldur-s2idle-touch-dt2w.patch "$OUT/baldur_touch_dt2w.h" <<"PY"
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+out, taking = [], False
+for line in src:
+    if line.startswith("+++ b/osfmk/arm64/baldur_touch_dt2w.h"):
+        taking = True
+        continue
+    if taking and line.startswith("diff --git "):
+        break
+    if taking and line.startswith("+") and not line.startswith("+++"):
+        out.append(line[1:])
+assert out, "failed to extract baldur_touch_dt2w.h from patch"
+pathlib.Path(sys.argv[2]).write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+  "$CXX" -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$OUT" -Idrivers/board/baldur/touch \
+    drivers/board/baldur/touch/tests/s2idle_pdc_host.cpp -o "$OUT/t_touch_s2idle_pdc"
+  "$OUT/t_touch_s2idle_pdc"
+'
 
 echo "ALL $PASS BALDUR HOST UNIT TESTS PASSED."
