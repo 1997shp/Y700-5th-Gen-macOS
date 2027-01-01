@@ -14,6 +14,9 @@ if [ "$1" = "auto" ]; then
   rm -f /tmp/baldur_status_hz.cache
 else
   /usr/bin/sudo -n /usr/local/sbin/baldur-status-ctl hz "$1"
-  /usr/local/bin/baldur-set-hz "$1" >/dev/null 2>&1 || true
+  if ! /usr/local/bin/baldur-set-hz "$1"; then
+    /usr/bin/osascript -e 'display notification "刷新率切换失败，请检查当前显示模式" with title "BaldurStatus"' || true
+    exit 1
+  fi
   rm -f /tmp/baldur_status_hz.cache
 fi
