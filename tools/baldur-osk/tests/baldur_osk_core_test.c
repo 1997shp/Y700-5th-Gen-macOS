@@ -209,6 +209,43 @@ static void testControlCenterPanelFrame(void) {
     assert(small.x == 20 && small.width == 320 && small.y == 36 && small.height == 208);
 }
 
+static void testScreenOffSleepAcrossResume(void) {
+    BaldurScreenOffSleep sleep = {0};
+    assert(!baldur_screen_off_sleep_due(&sleep, 10.0));
+
+    // Power key -> display sleep -> macOS idle sleep after about 65 s.
+    // A stale "off" poll can run before either wake notification. Even if
+    // the clock has advanced by the full 410 s, the old interval is over.
+    baldur_schedule_screen_off_sleep(&sleep, 10.0, 300.0);
+    uint64_t first = sleep.generation;
+    assert(baldur_display_request_current(&sleep, first, true, false));
+    assert(!baldur_display_request_current(&sleep, first, true, true));
+    assert(!baldur_screen_off_sleep_due(&sleep, 75.0));
+    baldur_cancel_screen_off_sleep(&sleep);
+    assert(!baldur_screen_off_sleep_due(&sleep, 420.0));
+    assert(!baldur_display_request_current(&sleep, first, true, false));
+
+    // Another off interval gets the full delay, even after rapid off/on/off.
+    baldur_schedule_screen_off_sleep(&sleep, 430.0, 300.0);
+    uint64_t second = sleep.generation;
+    baldur_cancel_screen_off_sleep(&sleep);
+    baldur_schedule_screen_off_sleep(&sleep, 430.2, 300.0);
+    assert(!baldur_display_request_current(&sleep, second, true, false));
+    assert(!baldur_display_request_current(&sleep, sleep.generation, false, false));
+    assert(!baldur_screen_off_sleep_due(&sleep, 730.0));
+    assert(baldur_screen_off_sleep_due(&sleep, 730.2));
+
+    // Blockers defer by 30 s. A refused request retries in five minutes.
+    baldur_schedule_screen_off_sleep(&sleep, 731.0, 30.0);
+    assert(!baldur_screen_off_sleep_due(&sleep, 760.9));
+    assert(baldur_screen_off_sleep_due(&sleep, 761.0));
+    baldur_schedule_screen_off_sleep(&sleep, 761.0, 300.0);
+    assert(!baldur_screen_off_sleep_due(&sleep, 1060.9));
+    assert(baldur_screen_off_sleep_due(&sleep, 1061.0));
+    baldur_cancel_screen_off_sleep(&sleep);
+    assert(!baldur_screen_off_sleep_due(&sleep, 2000.0));
+}
+
 static void testControlCenterScrollAndPan(void) {
     // 1. Clamping when content fits viewport -> always 0
     assert(baldur_cc_clamp_scroll(50.0, 624.0, 700.0) == 0.0);
@@ -388,6 +425,7 @@ int main(void) {
     testCryptoAndLockout();
     testDisplayModeSelectionPreservesRefreshRate();
     testControlCenterPanelFrame();
+    testScreenOffSleepAcrossResume();
     testControlCenterScrollAndPan();
     testScreenLockSyncAndArbitration();
     testTouchLockSurvivesSessionNotifications();

@@ -776,6 +776,33 @@ static inline BaldurNativeScreenLockState baldur_parse_screenlock_status(const c
     return kBaldurNativeScreenLockOn;
 }
 
+// The power key starts one screen-off interval. Display sleep is part of that
+// interval, but system sleep fulfils it even if macOS went idle on its own.
+// All times supplied here are system uptime in seconds.
+typedef struct {
+    double checkAt;
+    uint64_t generation;
+} BaldurScreenOffSleep;
+
+static inline void baldur_schedule_screen_off_sleep(BaldurScreenOffSleep *sleep, double now, double delay) {
+    ++sleep->generation;
+    sleep->checkAt = delay > 0 ? now + delay : 0;
+}
+
+static inline void baldur_cancel_screen_off_sleep(BaldurScreenOffSleep *sleep) {
+    ++sleep->generation;
+    sleep->checkAt = 0;
+}
+
+static inline bool baldur_screen_off_sleep_due(const BaldurScreenOffSleep *sleep, double now) {
+    return sleep->checkAt > 0 && now >= sleep->checkAt;
+}
+
+static inline bool baldur_display_request_current(const BaldurScreenOffSleep *sleep, uint64_t generation,
+                                                   bool screenOff, bool displayAsleep) {
+    return generation == sleep->generation && screenOff && !displayAsleep;
+}
+
 static inline bool baldur_touch_unlock_wants_native_screenlock_off(bool enabled,
                                                                    bool configured,
                                                                    bool lockOnWake) {
