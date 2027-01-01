@@ -23,6 +23,7 @@ Patches `0002`–`0020` below are ported from [`juniorWee/y700-gen5-macos`](http
 | `0020-read-legacy-stores-and-debug-locations.patch` | Support LLVM `FN_INST_STORE_OLD (24)` typed-pointer stores and skip debug location records `(35)` in `air-to-nir` (`UniXNU/NativeMetal#161`, fixes DaVinci Resolve & legacy Metal shaders) |
 | `0021-default-disable-a840-d24s8.patch` | Default `NM_A840_D24S8` to **OFF** on gen8 (matching Apple Silicon; explicit `NM_A840_D24S8=1` opt-in) so sandboxed App Store / Electron helper processes (`QQ Helper (GPU)`) never advertise `Depth24Stencil8` even if they miss `launchctl setenv` |
 | `0022-record-slab-hardware-sample-count.patch` | Record the effective hardware sample count on slab-backed linear textures so valid lowered MSAA render passes accept matching stencil attachments. The host regression covers both sides of the 64 KiB slab limit and confirms rejection of a true backing mismatch |
+| `0023-fix-bc-tail-mip-copy.patch` | Use the logical mip size for padded 4×4 copies between matching single-block BC1, BC3 or BC7 levels of 2D textures. Preserve all other bounds checks. |
 
 ### Mesa IR3 Compiler Patches (`mesa/`)
 
