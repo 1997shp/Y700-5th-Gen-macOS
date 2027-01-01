@@ -178,18 +178,40 @@ jobs:
           INPUTS_ABS="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$INPUTS_DIR")"
           REPO_ABS="$(pwd)"
 
+          SHERPA_NAME="sherpa-onnx-v1.12.23-osx-universal2-static-no-tts"
+          SHERPA_SHA="6585223c9c1c3bfc8a0a43cac4f2ed23da32edd5097bc9b64bde33a3ab54ddc0"
+          mkdir -p "$INPUTS_ABS/sherpa-onnx"
+          if [ ! -d "$INPUTS_ABS/sherpa-onnx/$SHERPA_NAME/lib" ]; then
+            SHERPA_TAR="$INPUTS_ABS/sherpa-onnx/${SHERPA_NAME}.tar.bz2"
+            if [ ! -f "$SHERPA_TAR" ]; then
+              curl -fL --retry 3 --retry-delay 5 \
+                -o "$SHERPA_TAR.part" \
+                "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.23/${SHERPA_NAME}.tar.bz2"
+              mv -f "$SHERPA_TAR.part" "$SHERPA_TAR"
+            fi
+            printf '%s  %s\n' "$SHERPA_SHA" "$SHERPA_TAR" | sha256sum -c -
+            tar -xjf "$SHERPA_TAR" -C "$INPUTS_ABS/sherpa-onnx"
+          fi
+
           docker run --rm \
             -v "$REPO_ABS:/repo" \
             -v "$INPUTS_ABS:/inputs:ro" \
             "$CONTAINER_IMAGE" bash -lc '
               set -euo pipefail
+              SDK=/inputs/sherpa-onnx/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts
               clang -target arm64-apple-macos15.0 -isysroot /inputs/MacOSX26.1.sdk -fuse-ld=lld \
                 -O2 -Wall -Wextra -fobjc-arc \
-                -framework Cocoa -framework CoreGraphics -framework CoreServices \
+                -I"$SDK/include" -I/repo/tools/baldur-osk -I/repo/tools/baldur-osk/touchkeys \
+                /repo/tools/baldur-osk/baldur-osk.m \
+                /repo/tools/baldur-osk/touchkeys/BaldurKeys.m \
+                /repo/tools/baldur-osk/touchkeys/BaldurPinyin.m \
+                "$SDK"/lib/*.a -lc++ \
+                -framework Cocoa -framework Carbon -framework CoreGraphics -framework CoreServices \
                 -framework ApplicationServices -framework IOKit -framework QuartzCore \
-                -Wl,-adhoc_codesign \
-                -o /repo/build/baldur-fw/userland/baldur-osk \
-                /repo/tools/baldur-osk/baldur-osk.m
+                -framework Accelerate -framework AVFoundation -framework CoreML -framework CoreMedia \
+                -framework AudioToolbox -framework CoreText \
+                -Wl,-dead_strip -Wl,-adhoc_codesign \
+                -o /repo/build/baldur-fw/userland/baldur-osk
             '
 
           python3 - "$OUTPUT_DIR" <<'PY'

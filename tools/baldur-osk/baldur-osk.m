@@ -43,9 +43,13 @@
 #import "BaldurTrackpadOverlay.h"
 #import "BaldurLockScreen.h"
 #import "BaldurControlCenter.h"
+#import "touchkeys/BaldurKeys.h"
+#import "touchkeys/BaldurKeyBoard.h"
+#import "touchkeys/BaldurLock.h"
+#import "touchkeys/BaldurLift.h"
 
 // -----------------------------------------------------------------------------
-// USB HID Modifier & Key Constants
+// USB HID Modifier Constants (for BaldurHidKbd zero-TCC kernel HID injection)
 // -----------------------------------------------------------------------------
 enum {
     kModCtrl  = 0x01,
@@ -53,44 +57,6 @@ enum {
     kModAlt   = 0x04,
     kModCmd   = 0x08,
 };
-
-enum {
-    kActNone = 0,
-    kActShift,
-    kActCtrl,
-    kActAlt,
-    kActCmd,
-    kActFn,
-    kActDockToggle,
-    kActLayerCycle,
-    kActLayerABC,
-    kActLayer123,
-    kActLayerSym,
-    kActGlobe,
-    kActDismiss,
-};
-
-enum {
-    kStyleStd = 0,
-    kStyleFunc = 1,
-    kStyleAccent = 2,
-    kStyleTopBar = 3,
-    kStyleSpace = 4,
-};
-
-typedef struct {
-    const char *label;      // Main text label (if sfSymbol == NULL)
-    const char *sfSymbol;   // Native SF Symbol name (preferred over text when non-NULL)
-    const char *flickLabel; // Top-left secondary flick label (e.g. "1", "@", "%")
-    uint8_t hid;
-    uint8_t mods;
-    uint8_t flickHid;
-    uint8_t flickMods;
-    uint8_t action;
-    float weight;
-    uint8_t style;
-    uint8_t repeatable;
-} KeySpec;
 
 // Display & HiDPI helpers live in BaldurGlassCommon.h
 
@@ -225,773 +191,6 @@ static void onDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         (void)[s writeReportMods:0 key:0];
         s->_keyDown = NO;
     });
-}
-@end
-
-// -----------------------------------------------------------------------------
-// OPPO Pad Mini / iPadOS Liquid Glass Key Layouts
-// -----------------------------------------------------------------------------
-
-// Top Utility Bar (Normal: Cmd, Dock/Float, fn, ^C, ^D, ^L, ^R, Esc, Home, End)
-static const KeySpec kTopBarMain[] = {
-    {NULL,   "command",          NULL, 0,    0,        0, 0, kActCmd,        1.00f, kStyleTopBar, 0},
-    {NULL,   "rectangle.bottomthird.inset.filled", NULL, 0, 0, 0, 0, kActDockToggle, 1.05f, kStyleAccent, 0},
-    {"fn",   NULL,               NULL, 0,    0,        0, 0, kActFn,         0.95f, kStyleTopBar, 0},
-    {"^C",   NULL,               NULL, 0x06, kModCtrl, 0, 0, 0,              0.95f, kStyleTopBar, 0},
-    {"^D",   NULL,               NULL, 0x07, kModCtrl, 0, 0, 0,              0.95f, kStyleTopBar, 0},
-    {"^L",   NULL,               NULL, 0x0F, kModCtrl, 0, 0, 0,              0.95f, kStyleTopBar, 0},
-    {"^R",   NULL,               NULL, 0x15, kModCtrl, 0, 0, 0,              0.95f, kStyleTopBar, 0},
-    {NULL,   "escape",           NULL, 0x29, 0,        0, 0, 0,              0.95f, kStyleTopBar, 0},
-    {"Home", NULL,               NULL, 0x4A, 0,        0, 0, 0,              1.18f, kStyleTopBar, 0},
-    {"End",  NULL,               NULL, 0x4D, 0,        0, 0, 0,              1.02f, kStyleTopBar, 0},
-};
-
-// Top Utility Bar when "fn" is active (Cmd, Dock/Float, fn, Tab, Ctrl, Opt, Up, Down, PgUp, PgDn)
-static const KeySpec kTopBarFn[] = {
-    {NULL,   "command",          NULL, 0,    0,        0, 0, kActCmd,        1.00f, kStyleTopBar, 0},
-    {NULL,   "rectangle.bottomthird.inset.filled", NULL, 0, 0, 0, 0, kActDockToggle, 1.05f, kStyleAccent, 0},
-    {"fn",   NULL,               NULL, 0,    0,        0, 0, kActFn,         0.95f, kStyleTopBar, 0},
-    {"Tab",  NULL,               NULL, 0x2B, 0,        0, 0, 0,              1.05f, kStyleTopBar, 0},
-    {"Ctrl", NULL,               NULL, 0,    0,        0, 0, kActCtrl,       1.05f, kStyleTopBar, 0},
-    {NULL,   "option",           NULL, 0,    0,        0, 0, kActAlt,        0.95f, kStyleTopBar, 0},
-    {NULL,   "arrow.up",         NULL, 0x52, 0,        0, 0, 0,              0.95f, kStyleTopBar, 1},
-    {NULL,   "arrow.down",       NULL, 0x51, 0,        0, 0, 0,              0.95f, kStyleTopBar, 1},
-    {"PgUp", NULL,               NULL, 0x4B, 0,        0, 0, 0,              1.05f, kStyleTopBar, 0},
-    {"PgDn", NULL,               NULL, 0x4E, 0,        0, 0, 0,              1.05f, kStyleTopBar, 0},
-};
-
-// ABC Layer with iPadOS Flick-Down Secondary Numbers & Symbols
-static const KeySpec kAbcRow1[] = {
-    {"q", NULL, "1", 0x14, 0, 0x1E, 0,        0, 1.00f, kStyleStd,  0},
-    {"w", NULL, "2", 0x1A, 0, 0x1F, 0,        0, 1.00f, kStyleStd,  0},
-    {"e", NULL, "3", 0x08, 0, 0x20, 0,        0, 1.00f, kStyleStd,  0},
-    {"r", NULL, "4", 0x15, 0, 0x21, 0,        0, 1.00f, kStyleStd,  0},
-    {"t", NULL, "5", 0x17, 0, 0x22, 0,        0, 1.00f, kStyleStd,  0},
-    {"y", NULL, "6", 0x1C, 0, 0x23, 0,        0, 1.00f, kStyleStd,  0},
-    {"u", NULL, "7", 0x18, 0, 0x24, 0,        0, 1.00f, kStyleStd,  0},
-    {"i", NULL, "8", 0x0C, 0, 0x25, 0,        0, 1.00f, kStyleStd,  0},
-    {"o", NULL, "9", 0x12, 0, 0x26, 0,        0, 1.00f, kStyleStd,  0},
-    {"p", NULL, "0", 0x13, 0, 0x27, 0,        0, 1.00f, kStyleStd,  0},
-    {NULL, "delete.left", NULL, 0x2A, 0, 0, 0, 0, 1.15f, kStyleFunc, 1},
-};
-
-static const KeySpec kAbcRow2[] = {
-    {"a", NULL, "@",  0x04, 0, 0x1F, kModShift, 0, 1.00f, kStyleStd,    0},
-    {"s", NULL, "#",  0x16, 0, 0x20, kModShift, 0, 1.00f, kStyleStd,    0},
-    {"d", NULL, "$",  0x07, 0, 0x21, kModShift, 0, 1.00f, kStyleStd,    0},
-    {"f", NULL, "&",  0x09, 0, 0x24, kModShift, 0, 1.00f, kStyleStd,    0},
-    {"g", NULL, "*",  0x0A, 0, 0x25, kModShift, 0, 1.00f, kStyleStd,    0},
-    {"h", NULL, "(",  0x0B, 0, 0x26, kModShift, 0, 1.00f, kStyleStd,    0},
-    {"j", NULL, ")",  0x0D, 0, 0x27, kModShift, 0, 1.00f, kStyleStd,    0},
-    {"k", NULL, "'",  0x0E, 0, 0x34, 0,         0, 1.00f, kStyleStd,    0},
-    {"l", NULL, "\"", 0x0F, 0, 0x34, kModShift, 0, 1.00f, kStyleStd,    0},
-    {NULL, "return.left", NULL, 0x28, 0, 0, 0,  0, 1.65f, kStyleAccent, 0},
-};
-
-static const KeySpec kAbcRow3[] = {
-    {NULL, "shift", NULL, 0, 0, 0, 0, kActShift, 1.35f, kStyleFunc, 0},
-    {"z", NULL, "%",  0x1D, 0, 0x22, kModShift, 0, 1.00f, kStyleStd, 0},
-    {"x", NULL, "-",  0x1B, 0, 0x2D, 0,         0, 1.00f, kStyleStd, 0},
-    {"c", NULL, "+",  0x06, 0, 0x2E, kModShift, 0, 1.00f, kStyleStd, 0},
-    {"v", NULL, "=",  0x19, 0, 0x2E, 0,         0, 1.00f, kStyleStd, 0},
-    {"b", NULL, "/",  0x05, 0, 0x38, 0,         0, 1.00f, kStyleStd, 0},
-    {"n", NULL, "!",  0x11, 0, 0x1E, kModShift, 0, 1.00f, kStyleStd, 0},
-    {"m", NULL, "?",  0x10, 0, 0x38, kModShift, 0, 1.00f, kStyleStd, 0},
-    {",", NULL, ";",  0x36, 0, 0x33, 0,         0, 0.90f, kStyleStd, 0},
-    {".", NULL, ":",  0x37, 0, 0x33, kModShift, 0, 0.90f, kStyleStd, 0},
-};
-
-static const KeySpec kAbcRow4[] = {
-    {".?123", NULL, NULL, 0,    0, 0, 0, kActLayer123, 1.35f, kStyleFunc,  0},
-    {NULL, "globe", NULL, 0,    0, 0, 0, kActGlobe,    1.00f, kStyleFunc,  0},
-    {NULL, "command", NULL, 0,  0, 0, 0, kActCmd,      1.00f, kStyleFunc,  0},
-    {"ABC", NULL, NULL,   0x2C, 0, 0, 0, 0,            4.10f, kStyleSpace, 0},
-    {NULL, "arrow.left",  NULL, 0x50, 0, 0, 0, 0,      1.00f, kStyleFunc,  1},
-    {NULL, "arrow.right", NULL, 0x4F, 0, 0, 0, 0,      1.00f, kStyleFunc,  1},
-    {NULL, "keyboard.chevron.compact.down", NULL, 0, 0, 0, 0, kActDismiss, 1.20f, kStyleFunc, 0},
-};
-
-// 123 Numbers & Punctuation Layer
-static const KeySpec kNumRow1[] = {
-    {"1", NULL, NULL, 0x1E, 0, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"2", NULL, NULL, 0x1F, 0, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"3", NULL, NULL, 0x20, 0, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"4", NULL, NULL, 0x21, 0, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"5", NULL, NULL, 0x22, 0, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"6", NULL, NULL, 0x23, 0, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"7", NULL, NULL, 0x24, 0, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"8", NULL, NULL, 0x25, 0, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"9", NULL, NULL, 0x26, 0, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"0", NULL, NULL, 0x27, 0, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {NULL, "delete.left", NULL, 0x2A, 0, 0, 0, 0, 1.15f, kStyleFunc, 1},
-};
-
-static const KeySpec kNumRow2[] = {
-    {"-",  NULL, NULL, 0x2D, 0,         0, 0, 0, 1.00f, kStyleStd,    0},
-    {"/",  NULL, NULL, 0x38, 0,         0, 0, 0, 1.00f, kStyleStd,    0},
-    {":",  NULL, NULL, 0x33, kModShift, 0, 0, 0, 1.00f, kStyleStd,    0},
-    {";",  NULL, NULL, 0x33, 0,         0, 0, 0, 1.00f, kStyleStd,    0},
-    {"(",  NULL, NULL, 0x26, kModShift, 0, 0, 0, 1.00f, kStyleStd,    0},
-    {")",  NULL, NULL, 0x27, kModShift, 0, 0, 0, 1.00f, kStyleStd,    0},
-    {"$",  NULL, NULL, 0x21, kModShift, 0, 0, 0, 1.00f, kStyleStd,    0},
-    {"&",  NULL, NULL, 0x24, kModShift, 0, 0, 0, 1.00f, kStyleStd,    0},
-    {"@",  NULL, NULL, 0x1F, kModShift, 0, 0, 0, 1.00f, kStyleStd,    0},
-    {NULL, "return.left", NULL, 0x28, 0, 0, 0, 0, 1.65f, kStyleAccent, 0},
-};
-
-static const KeySpec kNumRow3[] = {
-    {"#+=", NULL, NULL, 0,    0,         0, 0, kActLayerSym, 1.35f, kStyleFunc, 0},
-    {".",   NULL, NULL, 0x37, 0,         0, 0, 0,            1.00f, kStyleStd,  0},
-    {",",   NULL, NULL, 0x36, 0,         0, 0, 0,            1.00f, kStyleStd,  0},
-    {"?",   NULL, NULL, 0x38, kModShift, 0, 0, 0,            1.00f, kStyleStd,  0},
-    {"!",   NULL, NULL, 0x1E, kModShift, 0, 0, 0,            1.00f, kStyleStd,  0},
-    {"'",   NULL, NULL, 0x34, 0,         0, 0, 0,            1.00f, kStyleStd,  0},
-    {"\"",  NULL, NULL, 0x34, kModShift, 0, 0, 0,            1.00f, kStyleStd,  0},
-    {"_",   NULL, NULL, 0x2D, kModShift, 0, 0, 0,            1.00f, kStyleStd,  0},
-    {"=",   NULL, NULL, 0x2E, 0,         0, 0, 0,            0.90f, kStyleStd,  0},
-    {"+",   NULL, NULL, 0x2E, kModShift, 0, 0, 0,            0.90f, kStyleStd,  0},
-};
-
-static const KeySpec kNumRow4[] = {
-    {"ABC", NULL, NULL,  0,    0, 0, 0, kActLayerABC, 1.35f, kStyleFunc,  0},
-    {NULL, "globe", NULL, 0,   0, 0, 0, kActGlobe,    1.00f, kStyleFunc,  0},
-    {NULL, "command", NULL, 0, 0, 0, 0, kActCmd,      1.00f, kStyleFunc,  0},
-    {"123", NULL, NULL,  0x2C, 0, 0, 0, 0,            4.10f, kStyleSpace, 0},
-    {NULL, "arrow.left",  NULL, 0x50, 0, 0, 0, 0,     1.00f, kStyleFunc,  1},
-    {NULL, "arrow.right", NULL, 0x4F, 0, 0, 0, 0,     1.00f, kStyleFunc,  1},
-    {NULL, "keyboard.chevron.compact.down", NULL, 0, 0, 0, 0, kActDismiss, 1.20f, kStyleFunc, 0},
-};
-
-// #+= Symbols Layer
-static const KeySpec kSymRow1[] = {
-    {"[", NULL, NULL, 0x2F, 0,         0, 0, 0, 1.00f, kStyleStd,  0},
-    {"]", NULL, NULL, 0x30, 0,         0, 0, 0, 1.00f, kStyleStd,  0},
-    {"{", NULL, NULL, 0x2F, kModShift, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"}", NULL, NULL, 0x30, kModShift, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"#", NULL, NULL, 0x20, kModShift, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"%", NULL, NULL, 0x22, kModShift, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"^", NULL, NULL, 0x23, kModShift, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"*", NULL, NULL, 0x25, kModShift, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"+", NULL, NULL, 0x2E, kModShift, 0, 0, 0, 1.00f, kStyleStd,  0},
-    {"=", NULL, NULL, 0x2E, 0,         0, 0, 0, 1.00f, kStyleStd,  0},
-    {NULL, "delete.left", NULL, 0x2A, 0, 0, 0, 0, 1.15f, kStyleFunc, 1},
-};
-
-static const KeySpec kSymRow2[] = {
-    {"_",  NULL, NULL, 0x2D, kModShift, 0, 0, 0, 1.00f, kStyleStd,    0},
-    {"\\", NULL, NULL, 0x31, 0,         0, 0, 0, 1.00f, kStyleStd,    0},
-    {"|",  NULL, NULL, 0x31, kModShift, 0, 0, 0, 1.00f, kStyleStd,    0},
-    {"~",  NULL, NULL, 0x35, kModShift, 0, 0, 0, 1.00f, kStyleStd,    0},
-    {"<",  NULL, NULL, 0x36, kModShift, 0, 0, 0, 1.00f, kStyleStd,    0},
-    {">",  NULL, NULL, 0x37, kModShift, 0, 0, 0, 1.00f, kStyleStd,    0},
-    {"`",  NULL, NULL, 0x35, 0,         0, 0, 0, 1.00f, kStyleStd,    0},
-    {"/",  NULL, NULL, 0x38, 0,         0, 0, 0, 1.00f, kStyleStd,    0},
-    {"?",  NULL, NULL, 0x38, kModShift, 0, 0, 0, 1.00f, kStyleStd,    0},
-    {NULL, "return.left", NULL, 0x28, 0, 0, 0, 0, 1.65f, kStyleAccent, 0},
-};
-
-static const KeySpec kSymRow3[] = {
-    {"123", NULL, NULL, 0,    0,         0, 0, kActLayer123, 1.35f, kStyleFunc, 0},
-    {".",   NULL, NULL, 0x37, 0,         0, 0, 0,            1.00f, kStyleStd,  0},
-    {",",   NULL, NULL, 0x36, 0,         0, 0, 0,            1.00f, kStyleStd,  0},
-    {";",   NULL, NULL, 0x33, 0,         0, 0, 0,            1.00f, kStyleStd,  0},
-    {":",   NULL, NULL, 0x33, kModShift, 0, 0, 0,            1.00f, kStyleStd,  0},
-    {"(",   NULL, NULL, 0x26, kModShift, 0, 0, 0,            1.00f, kStyleStd,  0},
-    {")",   NULL, NULL, 0x27, kModShift, 0, 0, 0,            1.00f, kStyleStd,  0},
-    {"\"",  NULL, NULL, 0x34, kModShift, 0, 0, 0,            1.00f, kStyleStd,  0},
-    {"'",   NULL, NULL, 0x34, 0,         0, 0, 0,            0.90f, kStyleStd,  0},
-    {"!",   NULL, NULL, 0x1E, kModShift, 0, 0, 0,            0.90f, kStyleStd,  0},
-};
-
-typedef struct {
-    const KeySpec *keys;
-    int count;
-    float sideInset;
-} RowSpec;
-
-typedef struct {
-    NSRect rect;
-    KeySpec spec;
-} DrawnKey;
-
-// Native SF Symbol helper lives in BaldurGlassCommon.h
-
-// -----------------------------------------------------------------------------
-// Liquid Glass Keyboard Keyplane View (NSView over NSVisualEffectView)
-// -----------------------------------------------------------------------------
-// Direct-Touch NSGestureRecognizer (macOS 27.3 AppKit routes direct touches inside
-// non-activating panels reliably through NSGestureRecognizer with allowedTouchTypes = Direct!)
-@class BaldurGlassKeyView;
-@interface BaldurDirectTouchGR : NSGestureRecognizer
-@property (nonatomic, weak) BaldurGlassKeyView *keyView;
-- (instancetype)initWithKeyView:(BaldurGlassKeyView *)kv;
-@end
-
-@interface BaldurGlassKeyView : NSView
-@property (nonatomic, strong) BaldurHidKbd *hid;
-@property (nonatomic, assign) BOOL dockedMode;
-@property (nonatomic, copy) void (^onHideRequested)(void);
-@property (nonatomic, copy) void (^onToggleDockMode)(void);
-@property (nonatomic, copy) void (^onUserResized)(NSSize newSize);
-- (void)handleDirectTouchEvent:(NSEvent *)event phase:(NSTouchPhase)phase;
-- (BOOL)hasActiveDirectContact;
-@end
-
-@implementation BaldurDirectTouchGR
-- (instancetype)initWithKeyView:(BaldurGlassKeyView *)kv {
-    self = [super initWithTarget:nil action:nil];
-    if (self) {
-        _keyView = kv;
-        self.allowedTouchTypes = NSTouchTypeMaskDirect;
-        self.delaysPrimaryMouseButtonEvents = NO;
-    }
-    return self;
-}
-- (void)touchesBeganWithEvent:(NSEvent *)event {
-    [self.keyView handleDirectTouchEvent:event phase:NSTouchPhaseBegan];
-    if (self.state == NSGestureRecognizerStatePossible) self.state = NSGestureRecognizerStateBegan;
-    else if (self.state == NSGestureRecognizerStateBegan || self.state == NSGestureRecognizerStateChanged) self.state = NSGestureRecognizerStateChanged;
-}
-- (void)touchesMovedWithEvent:(NSEvent *)event {
-    [self.keyView handleDirectTouchEvent:event phase:NSTouchPhaseMoved];
-    if (self.state == NSGestureRecognizerStateBegan || self.state == NSGestureRecognizerStateChanged) self.state = NSGestureRecognizerStateChanged;
-}
-- (void)touchesEndedWithEvent:(NSEvent *)event {
-    [self.keyView handleDirectTouchEvent:event phase:NSTouchPhaseEnded];
-    if (![self.keyView hasActiveDirectContact]) self.state = NSGestureRecognizerStateEnded;
-}
-- (void)touchesCancelledWithEvent:(NSEvent *)event {
-    [self.keyView handleDirectTouchEvent:event phase:NSTouchPhaseCancelled];
-    if (![self.keyView hasActiveDirectContact]) self.state = NSGestureRecognizerStateCancelled;
-}
-@end
-
-@implementation BaldurGlassKeyView {
-    int _layer;          // 0=ABC, 1=123, 2=#+=
-    int _shiftState;     // 0=off, 1=one-shot, 2=caps
-    BOOL _ctrlOn, _altOn, _cmdOn, _fnOn;
-    NSTimeInterval _lastShiftTap;
-
-    DrawnKey _keys[64];
-    int _keyCount;
-    NSRect _grabberRect;
-    NSRect _resizeGripRect;
-
-    int _pressedIdx;
-    BOOL _flickEngaged;
-    NSPoint _downViewPt;
-    NSTimer *_repeatTimer;
-
-    BOOL _draggingWin;
-    BOOL _resizingWin;
-    NSPoint _dragStartScreen;
-    NSRect _dragStartFrame;
-    id _activeTouchId;
-    NSTimeInterval _lastDirectTouchTime;
-    int _inputLogCount;
-}
-
-- (instancetype)initWithFrame:(NSRect)frame {
-    self = [super initWithFrame:frame];
-    if (self) {
-        _pressedIdx = -1;
-        self.wantsLayer = YES;
-        self.layer.backgroundColor = [NSColor clearColor].CGColor;
-        self.allowedTouchTypes = NSTouchTypeMaskDirect;
-        [self addGestureRecognizer:[[BaldurDirectTouchGR alloc] initWithKeyView:self]];
-    }
-    return self;
-}
-
-- (BOOL)isFlipped { return YES; }
-- (BOOL)isOpaque { return NO; }
-- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
-- (BOOL)acceptsFirstResponder { return NO; }
-- (BOOL)mouseDownCanMoveWindow { return NO; }
-- (BOOL)hasActiveDirectContact { return _activeTouchId != nil; }
-
-- (void)buildLayout {
-    _keyCount = 0;
-    NSRect b = self.bounds;
-    CGFloat padX = self.dockedMode ? 10.0 : 8.0;
-    CGFloat padTop = 7.0;
-    CGFloat grabH = self.dockedMode ? 4.0 : 12.0;
-    CGFloat gapX = self.dockedMode ? 6.0 : 4.5;
-    CGFloat gapY = self.dockedMode ? 6.5 : 5.0;
-
-    RowSpec rows[5];
-    if (_fnOn) {
-        rows[0] = (RowSpec){ kTopBarFn, (int)(sizeof(kTopBarFn)/sizeof(KeySpec)), 0.0f };
-    } else {
-        rows[0] = (RowSpec){ kTopBarMain, (int)(sizeof(kTopBarMain)/sizeof(KeySpec)), 0.0f };
-    }
-    if (_layer == 0) {
-        rows[1] = (RowSpec){ kAbcRow1, (int)(sizeof(kAbcRow1)/sizeof(KeySpec)), 0.0f };
-        rows[2] = (RowSpec){ kAbcRow2, (int)(sizeof(kAbcRow2)/sizeof(KeySpec)), self.dockedMode ? 12.0f : 5.0f };
-        rows[3] = (RowSpec){ kAbcRow3, (int)(sizeof(kAbcRow3)/sizeof(KeySpec)), 0.0f };
-        rows[4] = (RowSpec){ kAbcRow4, (int)(sizeof(kAbcRow4)/sizeof(KeySpec)), 0.0f };
-    } else if (_layer == 1) {
-        rows[1] = (RowSpec){ kNumRow1, (int)(sizeof(kNumRow1)/sizeof(KeySpec)), 0.0f };
-        rows[2] = (RowSpec){ kNumRow2, (int)(sizeof(kNumRow2)/sizeof(KeySpec)), self.dockedMode ? 12.0f : 5.0f };
-        rows[3] = (RowSpec){ kNumRow3, (int)(sizeof(kNumRow3)/sizeof(KeySpec)), 0.0f };
-        rows[4] = (RowSpec){ kNumRow4, (int)(sizeof(kNumRow4)/sizeof(KeySpec)), 0.0f };
-    } else {
-        rows[1] = (RowSpec){ kSymRow1, (int)(sizeof(kSymRow1)/sizeof(KeySpec)), 0.0f };
-        rows[2] = (RowSpec){ kSymRow2, (int)(sizeof(kSymRow2)/sizeof(KeySpec)), self.dockedMode ? 12.0f : 5.0f };
-        rows[3] = (RowSpec){ kSymRow3, (int)(sizeof(kSymRow3)/sizeof(KeySpec)), 0.0f };
-        rows[4] = (RowSpec){ kNumRow4, (int)(sizeof(kNumRow4)/sizeof(KeySpec)), 0.0f };
-    }
-
-    CGFloat availH = b.size.height - padTop - grabH - gapY * 4.0;
-    CGFloat topBarH = round(MAX(22.0, availH * 0.145));
-    CGFloat mainRowH = floor((availH - topBarH) / 4.0);
-    CGFloat y = padTop;
-
-    for (int r = 0; r < 5; ++r) {
-        CGFloat rowH = (r == 0) ? topBarH : mainRowH;
-        float totalW = 0.0f;
-        for (int i = 0; i < rows[r].count; ++i) totalW += rows[r].keys[i].weight;
-        CGFloat innerX = padX + rows[r].sideInset;
-        CGFloat innerW = b.size.width - 2.0 * padX - rows[r].sideInset;
-        CGFloat usableW = innerW - gapX * (rows[r].count - 1);
-        CGFloat x = innerX;
-        for (int i = 0; i < rows[r].count && _keyCount < 64; ++i) {
-            CGFloat kw = usableW * (rows[r].keys[i].weight / totalW);
-            _keys[_keyCount].rect = NSMakeRect(x, y, kw, rowH);
-            _keys[_keyCount].spec = rows[r].keys[i];
-            _keyCount++;
-            x += kw + gapX;
-        }
-        y += rowH + gapY;
-    }
-
-    // Bottom drag grabber capsule (floating mode) + subtle bottom-right resize grip
-    _grabberRect = NSMakeRect(b.size.width * 0.5 - 32.0, b.size.height - 9.0, 64.0, 4.0);
-    _resizeGripRect = NSMakeRect(b.size.width - 18.0, b.size.height - 18.0, 18.0, 18.0);
-}
-
-- (BOOL)isKeyActive:(const KeySpec *)sp {
-    switch (sp->action) {
-        case kActShift: return _shiftState > 0;
-        case kActCtrl:  return _ctrlOn;
-        case kActAlt:   return _altOn;
-        case kActCmd:   return _cmdOn;
-        case kActFn:    return _fnOn;
-        default:        return NO;
-    }
-}
-
-- (void)drawRect:(NSRect)dirtyRect {
-    (void)dirtyRect;
-    [self buildLayout];
-    NSRect b = self.bounds;
-
-    // Rich dark glass card backing + subtle Liquid Glass top specular sheen + crisp inner hairline border
-    NSBezierPath *outer = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 0.5, 0.5)
-                                                          xRadius:18.0 yRadius:18.0];
-    [[NSColor colorWithSRGBRed:0.10 green:0.11 blue:0.14 alpha:0.86] setFill];
-    [outer fill];
-    NSGradient *sheen = [[NSGradient alloc]
-        initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:0.13]
-                  endingColor:[NSColor colorWithWhite:1.0 alpha:0.0]];
-    [NSGraphicsContext saveGraphicsState];
-    [outer addClip];
-    [sheen drawInRect:NSMakeRect(0, 0, b.size.width, 32.0) angle:90.0];
-    [NSGraphicsContext restoreGraphicsState];
-
-    [[NSColor colorWithWhite:1.0 alpha:0.24] setStroke];
-    outer.lineWidth = 1.0;
-    [outer stroke];
-
-    CGFloat scale = MAX(0.75, MIN(1.35, b.size.height / 238.0));
-
-    for (int i = 0; i < _keyCount; ++i) {
-        NSRect kr = _keys[i].rect;
-        const KeySpec *sp = &_keys[i].spec;
-        BOOL pressed = (i == _pressedIdx);
-        BOOL active = [self isKeyActive:sp];
-        BOOL flicking = (pressed && _flickEngaged && sp->flickLabel != NULL);
-
-        CGFloat corner = (sp->style == kStyleTopBar) ? 6.5 : 7.5;
-        NSColor *fill = nil;
-        NSColor *stroke = nil;
-        NSColor *fg = [NSColor colorWithWhite:0.98 alpha:0.96];
-
-        if (sp->style == kStyleAccent) {
-            // Bright iOS/iPadOS blue Return & Floating/Docked mode button
-            fill = pressed
-                ? [NSColor colorWithSRGBRed:0.26 green:0.65 blue:1.00 alpha:0.98]
-                : [NSColor colorWithSRGBRed:0.04 green:0.52 blue:1.00 alpha:0.92];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.28];
-            fg = [NSColor whiteColor];
-        } else if (active) {
-            fill = [NSColor colorWithSRGBRed:0.08 green:0.52 blue:1.00 alpha:0.78];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.35];
-            fg = [NSColor whiteColor];
-        } else if (sp->style == kStyleTopBar) {
-            fill = pressed
-                ? [NSColor colorWithWhite:1.0 alpha:0.34]
-                : [NSColor colorWithWhite:1.0 alpha:0.10];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.12];
-            fg = [NSColor colorWithWhite:0.96 alpha:0.92];
-        } else if (sp->style == kStyleFunc) {
-            fill = pressed
-                ? [NSColor colorWithWhite:1.0 alpha:0.34]
-                : [NSColor colorWithWhite:0.08 alpha:0.26];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.12];
-            fg = [NSColor colorWithWhite:0.96 alpha:0.94];
-        } else if (sp->style == kStyleSpace) {
-            fill = pressed
-                ? [NSColor colorWithWhite:1.0 alpha:0.36]
-                : [NSColor colorWithWhite:1.0 alpha:0.16];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.18];
-            fg = [NSColor colorWithWhite:0.95 alpha:0.86];
-        } else {
-            // Standard glass keycap
-            fill = pressed
-                ? [NSColor colorWithWhite:1.0 alpha:0.42]
-                : [NSColor colorWithWhite:1.0 alpha:0.20];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.16];
-        }
-
-        // Subtle bottom keycap bevel shadow
-        NSBezierPath *shadowP = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(kr.origin.x, kr.origin.y + 1.0, kr.size.width, kr.size.height)
-                                                                xRadius:corner yRadius:corner];
-        [[NSColor colorWithWhite:0.0 alpha:0.28] setFill];
-        [shadowP fill];
-
-        NSBezierPath *kp = [NSBezierPath bezierPathWithRoundedRect:kr xRadius:corner yRadius:corner];
-        [fill setFill];
-        [kp fill];
-        [stroke setStroke];
-        kp.lineWidth = 0.6;
-        [kp stroke];
-
-        // Draw top-left secondary flick hint (e.g. 1..0, @#$&*()'"+-/!?)
-        if (sp->flickLabel) {
-            NSString *fl = [NSString stringWithUTF8String:sp->flickLabel];
-            CGFloat flSize = flicking ? round(16.0 * scale) : round(9.5 * scale);
-            NSFont *flFont = [NSFont systemFontOfSize:flSize weight:(flicking ? NSFontWeightSemibold : NSFontWeightRegular)];
-            NSColor *flColor = flicking
-                ? [NSColor whiteColor]
-                : [NSColor colorWithWhite:0.92 alpha:0.54];
-            NSDictionary *fa = @{ NSFontAttributeName: flFont, NSForegroundColorAttributeName: flColor };
-            NSSize fsz = [fl sizeWithAttributes:fa];
-            if (flicking) {
-                [fl drawAtPoint:NSMakePoint(kr.origin.x + (kr.size.width - fsz.width) * 0.5,
-                                            kr.origin.y + (kr.size.height - fsz.height) * 0.5)
-                 withAttributes:fa];
-                continue;
-            } else {
-                [fl drawAtPoint:NSMakePoint(kr.origin.x + 3.5, kr.origin.y + 1.5) withAttributes:fa];
-            }
-        }
-
-        // Native SF Symbol or Crisp Text Label
-        const char *symName = sp->sfSymbol;
-        if (sp->action == kActShift) {
-            if (_shiftState == 2) symName = "capslock.fill";
-            else if (_shiftState == 1) symName = "shift.fill";
-            else symName = "shift";
-        } else if (sp->action == kActDockToggle) {
-            symName = self.dockedMode ? "pip" : "rectangle.bottomthird.inset.filled";
-        }
-
-        if (symName) {
-            CGFloat symPt = (sp->style == kStyleTopBar) ? round(11.5 * scale) : round(14.5 * scale);
-            NSImage *img = baldurSymbolImage([NSString stringWithUTF8String:symName], symPt, NSFontWeightMedium, fg);
-            if (img) {
-                NSSize isz = img.size;
-                NSRect dst = NSMakeRect(round(kr.origin.x + (kr.size.width - isz.width) * 0.5),
-                                        round(kr.origin.y + (kr.size.height - isz.height) * 0.5),
-                                        isz.width, isz.height);
-                [img drawInRect:dst fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
-                continue;
-            }
-        }
-
-        if (sp->label) {
-            NSString *txt = [NSString stringWithUTF8String:sp->label];
-            if (_layer == 0 && _shiftState > 0 && txt.length == 1) {
-                unichar ch = [txt characterAtIndex:0];
-                if (ch >= 'a' && ch <= 'z') txt = [txt uppercaseString];
-            }
-            if (sp->style == kStyleSpace) {
-                txt = (_layer == 0) ? @"ABC" : (_layer == 1 ? @"123" : @"#+=");
-            }
-            CGFloat pt = (sp->style == kStyleTopBar)
-                ? round(10.5 * scale)
-                : ((txt.length > 1) ? round(11.5 * scale) : round(15.5 * scale));
-            NSFont *font = [NSFont systemFontOfSize:pt
-                                             weight:(sp->style == kStyleStd ? NSFontWeightRegular : NSFontWeightMedium)];
-            NSDictionary *attrs = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: fg };
-            NSSize tsz = [txt sizeWithAttributes:attrs];
-            CGFloat yOff = (sp->flickLabel != NULL) ? 3.5 * scale : 0.0;
-            [txt drawAtPoint:NSMakePoint(kr.origin.x + (kr.size.width - tsz.width) * 0.5,
-                                         kr.origin.y + (kr.size.height - tsz.height) * 0.5 + yOff)
-              withAttributes:attrs];
-        }
-    }
-
-    // Bottom iPadOS grabber pill in floating mode + subtle HID connection status dot
-    if (!self.dockedMode) {
-        NSBezierPath *gp = [NSBezierPath bezierPathWithRoundedRect:_grabberRect xRadius:2.0 yRadius:2.0];
-        [[NSColor colorWithWhite:1.0 alpha:0.35] setFill];
-        [gp fill];
-    }
-    NSRect dotR = NSMakeRect(10.0, b.size.height - 9.0, 5.0, 5.0);
-    NSColor *dotC = self.hid.connected
-        ? [NSColor colorWithSRGBRed:0.20 green:0.84 blue:0.42 alpha:0.85]
-        : [NSColor colorWithSRGBRed:0.95 green:0.28 blue:0.24 alpha:0.85];
-    [dotC setFill];
-    [[NSBezierPath bezierPathWithOvalInRect:dotR] fill];
-}
-
-- (void)stopRepeat {
-    [_repeatTimer invalidate];
-    _repeatTimer = nil;
-}
-
-- (void)emitKeySpec:(const KeySpec *)sp useFlick:(BOOL)useFlick {
-    if (sp->action != kActNone) {
-        switch (sp->action) {
-            case kActShift: {
-                NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-                if (_shiftState == 1 && (now - _lastShiftTap) < 0.35) _shiftState = 2;
-                else if (_shiftState == 0) _shiftState = 1;
-                else _shiftState = 0;
-                _lastShiftTap = now;
-                [self setNeedsDisplay:YES];
-                return;
-            }
-            case kActCtrl:  _ctrlOn = !_ctrlOn; [self setNeedsDisplay:YES]; return;
-            case kActAlt:   _altOn  = !_altOn;  [self setNeedsDisplay:YES]; return;
-            case kActCmd:   _cmdOn  = !_cmdOn;  [self setNeedsDisplay:YES]; return;
-            case kActFn:    _fnOn   = !_fnOn;   [self setNeedsDisplay:YES]; return;
-            case kActLayerABC: _layer = 0; [self setNeedsDisplay:YES]; return;
-            case kActLayer123: _layer = 1; [self setNeedsDisplay:YES]; return;
-            case kActLayerSym: _layer = 2; [self setNeedsDisplay:YES]; return;
-            case kActDockToggle:
-                if (self.onToggleDockMode) self.onToggleDockMode();
-                return;
-            case kActGlobe:
-                // Switch macOS input source via Ctrl+Space
-                [self.hid sendMods:kModCtrl key:0x2C];
-                return;
-            case kActDismiss:
-                if (self.onHideRequested) self.onHideRequested();
-                return;
-            default:
-                return;
-        }
-    }
-
-    uint8_t hid = (useFlick && sp->flickHid) ? sp->flickHid : sp->hid;
-    uint8_t mods = (useFlick && sp->flickHid) ? sp->flickMods : sp->mods;
-    if (!useFlick && _shiftState > 0) mods |= kModShift;
-    if (_ctrlOn) mods |= kModCtrl;
-    if (_altOn)  mods |= kModAlt;
-    if (_cmdOn)  mods |= kModCmd;
-
-    [self.hid sendMods:mods key:hid];
-
-    BOOL changed = NO;
-    if (_shiftState == 1) { _shiftState = 0; changed = YES; }
-    if (_ctrlOn) { _ctrlOn = NO; changed = YES; }
-    if (_altOn)  { _altOn  = NO; changed = YES; }
-    if (_cmdOn)  { _cmdOn  = NO; changed = YES; }
-    if (changed) [self setNeedsDisplay:YES];
-}
-
-- (int)hitTestKey:(NSPoint)p {
-    for (int i = 0; i < _keyCount; ++i) {
-        if (NSPointInRect(p, _keys[i].rect)) return i;
-    }
-    return -1;
-}
-
-- (NSPoint)screenPointForViewPoint:(NSPoint)p {
-    NSPoint winPt = [self convertPoint:p toView:nil];
-    return [self.window convertPointToScreen:winPt];
-}
-
-- (void)handlePressAtPoint:(NSPoint)p screenPoint:(NSPoint)scrPt source:(const char *)src {
-    [self buildLayout];
-    _downViewPt = p;
-    _flickEngaged = NO;
-
-    if (_inputLogCount < 25) {
-        _inputLogCount++;
-        oskLog("BaldurKeyView: press[%s] pt=(%.1f,%.1f) bounds=(%.0fx%.0f)",
-               src, p.x, p.y, self.bounds.size.width, self.bounds.size.height);
-    }
-
-    // Bottom-right corner drag resize (floating mode)
-    if (!self.dockedMode && NSPointInRect(p, _resizeGripRect)) {
-        _resizingWin = YES;
-        _dragStartScreen = scrPt;
-        _dragStartFrame = self.window.frame;
-        return;
-    }
-
-    // Bottom grabber bar drag to move floating keyboard
-    if (!self.dockedMode && p.y >= self.bounds.size.height - 16.0) {
-        _draggingWin = YES;
-        _dragStartScreen = scrPt;
-        _dragStartFrame = self.window.frame;
-        return;
-    }
-
-    int idx = [self hitTestKey:p];
-    if (idx < 0) {
-        if (!self.dockedMode) {
-            _draggingWin = YES;
-            _dragStartScreen = scrPt;
-            _dragStartFrame = self.window.frame;
-        }
-        return;
-    }
-
-    _pressedIdx = idx;
-    [self setNeedsDisplay:YES];
-
-    const KeySpec sp = _keys[idx].spec;
-    // Repeatable keys (Backspace, Arrows) fire immediately & repeat while held
-    if (sp.repeatable) {
-        [self emitKeySpec:&sp useFlick:NO];
-        [self stopRepeat];
-        __weak typeof(self) weakSelf = self;
-        _repeatTimer = [NSTimer scheduledTimerWithTimeInterval:0.32 repeats:NO block:^(NSTimer *t) {
-            (void)t;
-            BaldurGlassKeyView *s = weakSelf;
-            if (!s || s->_pressedIdx != idx) return;
-            s->_repeatTimer = [NSTimer scheduledTimerWithTimeInterval:0.07 repeats:YES block:^(NSTimer *t2) {
-                (void)t2;
-                BaldurGlassKeyView *s2 = weakSelf;
-                if (!s2 || s2->_pressedIdx != idx) { [t2 invalidate]; return; }
-                [s2 emitKeySpec:&sp useFlick:NO];
-            }];
-        }];
-    }
-}
-
-- (void)handleMoveAtPoint:(NSPoint)p screenPoint:(NSPoint)scrPt {
-    if (_resizingWin) {
-        CGFloat dx = scrPt.x - _dragStartScreen.x;
-        CGFloat dy = _dragStartScreen.y - scrPt.y;
-        NSScreen *scr = [NSScreen mainScreen];
-        NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 952, 1520);
-        CGFloat newW = round(MAX(340.0, MIN(vf.size.width - 16.0, _dragStartFrame.size.width + dx)));
-        CGFloat newH = round(MAX(205.0, MIN(400.0, _dragStartFrame.size.height + dy)));
-        CGFloat newY = NSMaxY(_dragStartFrame) - newH;
-        [self.window setFrame:NSMakeRect(_dragStartFrame.origin.x, newY, newW, newH) display:YES];
-        if (self.onUserResized) self.onUserResized(NSMakeSize(newW, newH));
-        return;
-    }
-    if (_draggingWin) {
-        CGFloat dx = scrPt.x - _dragStartScreen.x;
-        CGFloat dy = scrPt.y - _dragStartScreen.y;
-        [self.window setFrameOrigin:NSMakePoint(_dragStartFrame.origin.x + dx, _dragStartFrame.origin.y + dy)];
-        return;
-    }
-
-    if (_pressedIdx >= 0 && _pressedIdx < _keyCount) {
-        CGFloat dy = p.y - _downViewPt.y;
-        CGFloat dx = fabs(p.x - _downViewPt.x);
-        const KeySpec *sp = &_keys[_pressedIdx].spec;
-
-        // iPadOS Key Flick: downward swipe >= 13pt triggers top-left secondary glyph!
-        if (sp->flickLabel != NULL) {
-            BOOL wantFlick = (dy >= 13.0 && dy > dx * 1.1);
-            if (wantFlick != _flickEngaged) {
-                _flickEngaged = wantFlick;
-                [self setNeedsDisplay:YES];
-            }
-        } else if (!self.dockedMode && sp->style == kStyleTopBar && (dx > 12.0 || fabs(dy) > 12.0)) {
-            _pressedIdx = -1;
-            [self stopRepeat];
-            _draggingWin = YES;
-            _dragStartScreen = scrPt;
-            _dragStartFrame = self.window.frame;
-            [self setNeedsDisplay:YES];
-        }
-    }
-}
-
-- (void)handleRelease {
-    [self stopRepeat];
-    if (_resizingWin) { _resizingWin = NO; return; }
-    if (_draggingWin) { _draggingWin = NO; return; }
-
-    if (_pressedIdx >= 0 && _pressedIdx < _keyCount) {
-        const KeySpec sp = _keys[_pressedIdx].spec;
-        BOOL useFlick = _flickEngaged;
-        _pressedIdx = -1;
-        _flickEngaged = NO;
-        [self setNeedsDisplay:YES];
-        if (!sp.repeatable) {
-            [self emitKeySpec:&sp useFlick:useFlick];
-        }
-    }
-}
-
-// Direct-Touch handler invoked by BaldurDirectTouchGR (with coalesced fast-tap recovery!)
-- (void)handleDirectTouchEvent:(NSEvent *)event phase:(NSTouchPhase)phase {
-    _lastDirectTouchTime = [NSDate timeIntervalSinceReferenceDate];
-    NSSet<NSTouch *> *touches = [event touchesMatchingPhase:phase inView:self];
-    NSTouch *t = [touches anyObject];
-    if (!t) return;
-    NSPoint p = [t locationInView:self];
-    NSPoint scrPt = [self screenPointForViewPoint:p];
-
-    if (phase == NSTouchPhaseBegan) {
-        _activeTouchId = t.identity;
-        [self handlePressAtPoint:p screenPoint:scrPt source:"directGR"];
-    } else if (phase == NSTouchPhaseMoved) {
-        if (!_activeTouchId) {
-            _activeTouchId = t.identity;
-            [self handlePressAtPoint:p screenPoint:scrPt source:"directGR-move"];
-        }
-        if ([t.identity isEqual:_activeTouchId]) {
-            [self handleMoveAtPoint:p screenPoint:scrPt];
-        }
-    } else if (phase == NSTouchPhaseEnded) {
-        // Recover very fast taps where AppKit coalesced .began + .ended into one .ended event
-        if (!_activeTouchId && _pressedIdx < 0 && !_draggingWin && !_resizingWin) {
-            [self handlePressAtPoint:p screenPoint:scrPt source:"directGR-end"];
-        }
-        if (!_activeTouchId || [t.identity isEqual:_activeTouchId]) {
-            _activeTouchId = nil;
-            [self handleRelease];
-        }
-    } else if (phase == NSTouchPhaseCancelled) {
-        _activeTouchId = nil;
-        [self stopRepeat];
-        _resizingWin = NO;
-        _draggingWin = NO;
-        _pressedIdx = -1;
-        _flickEngaged = NO;
-        [self setNeedsDisplay:YES];
-    }
-}
-
-// Mouse fallback (deduplicated against direct touch within 180 ms)
-- (void)mouseDown:(NSEvent *)event {
-    if (([NSDate timeIntervalSinceReferenceDate] - _lastDirectTouchTime) < 0.18) return;
-    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    [self handlePressAtPoint:p screenPoint:[NSEvent mouseLocation] source:"mouse"];
-}
-
-- (void)mouseDragged:(NSEvent *)event {
-    if (([NSDate timeIntervalSinceReferenceDate] - _lastDirectTouchTime) < 0.18) return;
-    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    [self handleMoveAtPoint:p screenPoint:[NSEvent mouseLocation]];
-}
-
-- (void)mouseUp:(NSEvent *)event {
-    (void)event;
-    if (([NSDate timeIntervalSinceReferenceDate] - _lastDirectTouchTime) < 0.18) return;
-    [self handleRelease];
 }
 @end
 
@@ -1361,7 +560,130 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
 // App Controller (Liquid Glass Control Center + OSK + Lock Screen + HUD)
 // -----------------------------------------------------------------------------
 @interface BaldurOskApp : NSObject <NSApplicationDelegate, BaldurControlCenterDelegate>
+- (BOOL)isSystemScreenLocked;
+- (BOOL)sendHidMods:(uint8_t)mods key:(uint8_t)usage;
+- (BOOL)autoPopupEnabled;
+- (void)toggleAutoPopupFromKeyboard;
 @end
+
+static BaldurOskApp * __weak gBaldurOskApp = nil;
+
+// -----------------------------------------------------------------------------
+// TouchKeys Engine Integration Bridge (Pinyin / 9-Key / 26-Key / Offline Voice)
+// -----------------------------------------------------------------------------
+NSString *baldurVoiceModelFolder(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *candidates = @[
+        [@"~/Library/Application Support/org.baldur.osk/voice" stringByExpandingTildeInPath],
+        @"/Library/Application Support/org.baldur.osk/voice",
+        @"/Applications/TouchKeys.app/Contents/Resources",
+    ];
+    for (NSString *dir in candidates) {
+        NSString *model = [dir stringByAppendingPathComponent:@"model.int8.onnx"];
+        NSString *tokens = [dir stringByAppendingPathComponent:@"tokens.txt"];
+        if ([fm isReadableFileAtPath:model] && [fm isReadableFileAtPath:tokens]) {
+            return dir;
+        }
+    }
+    return nil;
+}
+
+bool baldurVoiceModelAvailable(void) {
+    return baldurVoiceModelFolder() != nil;
+}
+
+void baldurPromptInstallVoiceModel(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"未检测到离线语音模型";
+        alert.informativeText = @"TouchKeys 已内置 sherpa-onnx 离线语音引擎。运行以下命令下载约 228 MB 的 SenseVoice 多语种语音模型后，即可自动启用「按住说」离线语音输入：\n\n/opt/baldur/bin/baldur-voice-model install";
+        [alert addButtonWithTitle:@"打开终端并下载"];
+        [alert addButtonWithTitle:@"复制命令"];
+        [alert addButtonWithTitle:@"取消"];
+        alert.window.level = NSPopUpMenuWindowLevel + 4;
+        NSModalResponse resp = [alert runModal];
+        if (resp == NSAlertFirstButtonReturn) {
+            NSTask *t = [[NSTask alloc] init];
+            t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+            t.arguments = @[
+                @"-e",
+                @"tell application \"Terminal\" to do script \"/opt/baldur/bin/baldur-voice-model install\"",
+                @"-e",
+                @"tell application \"Terminal\" to activate",
+            ];
+            [t launchAndReturnError:nil];
+        } else if (resp == NSAlertSecondButtonReturn) {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            [pb setString:@"/opt/baldur/bin/baldur-voice-model install" forType:NSPasteboardTypeString];
+        }
+    });
+}
+
+bool baldurLocked(void) {
+    if (getuid() == 0) return true;
+    BaldurOskApp *app = gBaldurOskApp;
+    return app && [app isSystemScreenLocked];
+}
+
+bool baldurLockRaise(NSWindow *w, bool up) {
+    if (!up || !w || getuid() == 0) return false;
+    BaldurOskApp *app = gBaldurOskApp;
+    if (!app || ![app isSystemScreenLocked]) return false;
+    w.level = (NSWindowLevel)(CGShieldingWindowLevel() + 1);
+    return baldurShowAboveLockScreen(@[ w ]) ? true : false;
+}
+
+bool baldurLockKey(uint16_t code, unsigned mods) {
+    BaldurOskApp *app = gBaldurOskApp;
+    if (!app) return false;
+    const uint32_t usage = baldur_lock_usage(code);
+    if (!usage) return false;
+    uint8_t hidMods = 0;
+    if (mods & (1u << OskShift))   hidMods |= kModShift;
+    if (mods & (1u << OskControl)) hidMods |= kModCtrl;
+    if (mods & (1u << OskOption))  hidMods |= kModAlt;
+    if (mods & (1u << OskCommand)) hidMods |= kModCmd;
+    return [app sendHidMods:hidMods key:(uint8_t)usage] ? true : false;
+}
+
+bool baldurLiftReady(struct BaldurLiftReady *r) { (void)r; return false; }
+void baldurLiftPrepare(void (*l)(const char *, ...), void (*f)(const uint8_t *, long)) { (void)l; (void)f; }
+bool baldurLiftOpen(void) { return false; }
+bool baldurLiftGive(struct BaldurLiftMessage m, const void *p) { (void)m; (void)p; return false; }
+void baldurLiftDown(void) {}
+void baldurLiftClose(void) {}
+
+bool juniorCanPost(void) {
+    return CGPreflightPostEventAccess() ? true : false;
+}
+
+BOOL juniorInsertTrialVoice(NSString *text) {
+    (void)text;
+    return NO;
+}
+
+void juniorPost(CGEventRef ev) {
+    if (!ev) return;
+    CFRetain(ev);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (CGPreflightPostEventAccess()) {
+            CGEventPost(kCGHIDEventTap, ev);
+        }
+        CFRelease(ev);
+    });
+}
+
+bool juniorAutoPopupEnabled(void) {
+    BaldurOskApp *app = gBaldurOskApp;
+    return app ? ([app autoPopupEnabled] ? true : false) : true;
+}
+
+void juniorToggleAutoPopup(void) {
+    BaldurOskApp *app = gBaldurOskApp;
+    if (app) [app toggleAutoPopupFromKeyboard];
+}
 
 // With the screen off by the power key, the tablet sleeps after this long.
 static const NSTimeInterval kScreenOffSleepSec = 300.0;
@@ -1375,9 +697,6 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
     BaldurControlCenterController *_controlCenter;
     BaldurTrackpadOverlayController *_trackpadOverlay;
 
-    NSPanel *_kbdPanel;
-    NSVisualEffectView *_kbdGlass;
-    BaldurGlassKeyView *_kbdView;
     NSPanel *_pillPanel;
     NSVisualEffectView *_pillGlass;
 
@@ -1415,7 +734,6 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
     dispatch_queue_t _screenLockQueue;
     uint64_t _screenLockSyncSeq;
     int _lastRotDeg;
-    CGFloat _floatW, _floatH;
     int _targetScalePct;
     int _targetRefreshHz;
     BOOL _applyingDisplayMode;
@@ -2498,6 +1816,24 @@ static BOOL baldurRestartMenuEnabled(void) {
     return _hideOskOnExternalKbd && _extKbdMonitor.externalKeyboardConnected;
 }
 
+- (BOOL)isSystemScreenLocked {
+    return _systemScreenLocked;
+}
+
+- (BOOL)sendHidMods:(uint8_t)mods key:(uint8_t)usage {
+    if (!_hid || !_hid.connected) return NO;
+    [_hid sendMods:mods key:usage];
+    return YES;
+}
+
+- (BOOL)autoPopupEnabled {
+    return _autoPopupEnabled;
+}
+
+- (void)toggleAutoPopupFromKeyboard {
+    [self ccToggleAutoPopup];
+}
+
 - (void)handleSystemScreenLockChanged:(BOOL)locked source:(const char *)src {
     if (locked == _systemScreenLocked) return;
     _systemScreenLocked = locked;
@@ -2511,8 +1847,8 @@ static BOOL baldurRestartMenuEnabled(void) {
         [_unlockSetup close];
         // Fresh panels above the native lock screen, and force visible even if an external USB
         // keyboard was attached before sleep (never strand user at an un-typeable password screen!)
+        baldurKeysRecreatePanel();
         [self buildPanels];
-        _kbdPanel.level = (NSWindowLevel)(CGShieldingWindowLevel() + 1);
         _pillPanel.level = (NSWindowLevel)(CGShieldingWindowLevel() + 1);
         _autoShown = NO;
         _visible = YES;
@@ -2521,6 +1857,7 @@ static BOOL baldurRestartMenuEnabled(void) {
     } else {
         if (!_lockScreen.locked) _lastUnlockTime = NSProcessInfo.processInfo.systemUptime;
         [self updateTouchLockForEvent:kBaldurSessionUnlocked];
+        baldurKeysRecreatePanel();
         [self buildPanels];
         _visible = NO;
         [self positionPanels];
@@ -2544,10 +1881,9 @@ static BOOL baldurRestartMenuEnabled(void) {
     if (getuid() == 0) return;
     if ([self shouldSuppressAutoOskForExternalKeyboard]) {
         _autoShown = NO;
-        if (_visible) {
+        if (_visible || baldurKeysShown()) {
             _visible = NO;
-            _kbdGlass.state = NSVisualEffectStateInactive;
-            [_kbdPanel orderOut:nil];
+            baldurKeysHide();
         }
         if (_pillPanel.isVisible) {
             _pillGlass.state = NSVisualEffectStateInactive;
@@ -2861,52 +2197,31 @@ static BOOL baldurRestartMenuEnabled(void) {
 
 - (void)savePrefs {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    [ud setDouble:_floatW forKey:@"BaldurOskFloatW"];
-    [ud setDouble:_floatH forKey:@"BaldurOskFloatH"];
     [ud setBool:_docked forKey:@"BaldurOskDocked"];
 }
 
 - (void)positionPanels {
     NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
     NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 952, 1520);
-    CGFloat w, h, x, y;
-    if (_docked) {
-        w = round(MAX(420.0, vf.size.width - 24.0));
-        h = round(MAX(240.0, MIN(310.0, vf.size.height * 0.30)));
-        x = round(vf.origin.x + (vf.size.width - w) * 0.5);
-        y = round(vf.origin.y + 12.0);
-    } else {
-        w = round(MAX(340.0, MIN(vf.size.width - 24.0, _floatW)));
-        h = round(MAX(205.0, MIN(380.0, _floatH)));
-        x = round(NSMaxX(vf) - w - 18.0);
-        y = round(vf.origin.y + 78.0);
-    }
-    _kbdView.dockedMode = _docked;
-    [_kbdPanel setFrame:NSMakeRect(x, y, w, h) display:YES];
-    [_kbdView setNeedsDisplay:YES];
 
     CGFloat pw = 46.0, ph = 46.0;
     [_pillPanel setFrame:NSMakeRect(NSMaxX(vf) - pw - 16.0, vf.origin.y + 22.0, pw, ph) display:YES];
 
     if ([self touchLockOwnsScreen]) {
-        _kbdGlass.state = NSVisualEffectStateInactive;
-        [_kbdPanel orderOut:nil];
+        if (baldurKeysShown()) baldurKeysHide();
         _pillGlass.state = NSVisualEffectStateInactive;
         [_pillPanel orderOut:nil];
         [_lockScreen relayoutForScreenChange];
     } else if (_visible) {
-        _kbdGlass.state = NSVisualEffectStateActive;
-        [_kbdPanel orderFrontRegardless];
+        if (!baldurKeysShown()) baldurKeysShow(CGPointZero, false);
         _pillGlass.state = NSVisualEffectStateInactive;
         [_pillPanel orderOut:nil];
     } else if ([self shouldSuppressAutoOskForExternalKeyboard]) {
-        _kbdGlass.state = NSVisualEffectStateInactive;
-        [_kbdPanel orderOut:nil];
+        if (baldurKeysShown()) baldurKeysHide();
         _pillGlass.state = NSVisualEffectStateInactive;
         [_pillPanel orderOut:nil];
     } else {
-        _kbdGlass.state = NSVisualEffectStateInactive;
-        [_kbdPanel orderOut:nil];
+        if (baldurKeysShown()) baldurKeysHide();
         _pillGlass.state = NSVisualEffectStateActive;
         [_pillPanel orderFrontRegardless];
     }
@@ -2919,8 +2234,12 @@ static BOOL baldurRestartMenuEnabled(void) {
 - (void)toggleDockMode:(id)sender {
     (void)sender;
     _docked = !_docked;
+    if (_docked && baldurKeysNine()) {
+        baldurKeysLayout(baldurKeysChinese(), false);
+    }
+    baldurKeysFloat(!_docked);
     [self savePrefs];
-    [self positionPanels];
+    [self refreshControlCenter];
 }
 
 - (void)showKeyboard {
@@ -2928,28 +2247,14 @@ static BOOL baldurRestartMenuEnabled(void) {
     _visible = YES;
     _pillGlass.state = NSVisualEffectStateInactive;
     [_pillPanel orderOut:nil];
-    _kbdGlass.state = NSVisualEffectStateActive;
-    if (_systemScreenLocked || getuid() == 0) {
-        // No fade here: an animation started while the display is off may never finish and leave the keyboard transparent.
-        _kbdPanel.alphaValue = 1.0;
-        [_kbdPanel orderFrontRegardless];
-        [self raisePanelsAboveLockScreen];
-        [self refreshControlCenter];
-        return;
-    }
-    _kbdPanel.alphaValue = 0.0;
-    [_kbdPanel orderFrontRegardless];
-    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = 0.14;
-        self->_kbdPanel.animator.alphaValue = 1.0;
-    } completionHandler:nil];
+    baldurKeysShow(CGPointZero, false);
+    [self raisePanelsAboveLockScreen];
     [self refreshControlCenter];
 }
 
 - (void)hideKeyboard {
     _visible = NO;
-    _kbdGlass.state = NSVisualEffectStateInactive;
-    [_kbdPanel orderOut:nil];
+    baldurKeysHide();
     if (![self touchLockOwnsScreen] && ![self shouldSuppressAutoOskForExternalKeyboard]) {
         _pillGlass.state = NSVisualEffectStateActive;
         [_pillPanel orderFrontRegardless];
@@ -2967,29 +2272,32 @@ static BOOL baldurRestartMenuEnabled(void) {
     [self hideKeyboard];
 }
 
-// The keyboard and its pill. The native lock screen gets a pair of its own (handleSystemScreenLockChanged): a window moved into the
-// space above the lock screen has no documented way back into the desktop's.
+- (void)onTouchKeysClosed {
+    _visible = NO;
+    _autoShown = NO;
+    if (_lastTextFocusSig) _userDismissedThisFocus = YES;
+    if (![self touchLockOwnsScreen] && ![self shouldSuppressAutoOskForExternalKeyboard]) {
+        _pillGlass.state = NSVisualEffectStateActive;
+        [_pillPanel orderFrontRegardless];
+    } else {
+        _pillGlass.state = NSVisualEffectStateInactive;
+        [_pillPanel orderOut:nil];
+    }
+    [self raisePanelsAboveLockScreen];
+    [self refreshControlCenter];
+}
+
+- (void)onTouchKeysChanged {
+    _docked = !baldurKeysFloating() && !baldurKeysNine();
+    [self savePrefs];
+    [self refreshControlCenter];
+}
+
+// The floating summon pill. The native lock screen gets a fresh one (handleSystemScreenLockChanged):
+// a window moved into the space above the lock screen has no documented way back into the desktop's.
 - (void)buildPanels {
-    [_kbdPanel orderOut:nil];
     [_pillPanel orderOut:nil];
     __weak typeof(self) weakSelf = self;
-    NSVisualEffectView *glass = nil;
-    _kbdPanel = baldurMakeGlassPanel(NSMakeRect(40, 80, _floatW, _floatH), 18.0, NO, &glass);
-    _kbdGlass = glass;
-    _kbdView = [[BaldurGlassKeyView alloc] initWithFrame:glass.bounds];
-    _kbdView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    _kbdView.hid = _hid;
-    _kbdView.onHideRequested = ^{ [weakSelf userDismissKeyboard]; };
-    _kbdView.onToggleDockMode = ^{ [weakSelf toggleDockMode:nil]; };
-    _kbdView.onUserResized = ^(NSSize sz) {
-        BaldurOskApp *s = weakSelf;
-        if (!s || s->_docked) return;
-        s->_floatW = sz.width;
-        s->_floatH = sz.height;
-        [s savePrefs];
-    };
-    [glass addSubview:_kbdView];
-
     NSVisualEffectView *pillGlass = nil;
     _pillPanel = baldurMakeGlassPanel(NSMakeRect(560, 22, 46, 46), 23.0, NO, &pillGlass);
     _pillGlass = pillGlass;
@@ -3008,8 +2316,10 @@ static BOOL baldurRestartMenuEnabled(void) {
 // there is (enough on the login window, not on the lock screen).
 - (void)raisePanelsAboveLockScreen {
     if (getuid() == 0 || !_systemScreenLocked) return;
-    BOOL ok = baldurShowAboveLockScreen(@[ _kbdPanel, _pillPanel ]);
-    if (!ok) oskLog("baldur-osk: no space above the lock screen (SkyLight)");
+    if (_pillPanel) {
+        BOOL ok = baldurShowAboveLockScreen(@[ _pillPanel ]);
+        if (!ok) oskLog("baldur-osk: no space above the lock screen (SkyLight)");
+    }
 }
 
 // The touch lock screen covers the desktop and brings its own keys; the native lock screen covers both and needs this keyboard.
@@ -3019,11 +2329,8 @@ static BOOL baldurRestartMenuEnabled(void) {
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
+    gBaldurOskApp = self;
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    _floatW = [ud doubleForKey:@"BaldurOskFloatW"];
-    _floatH = [ud doubleForKey:@"BaldurOskFloatH"];
-    if (_floatW < 340.0) _floatW = 416.0;
-    if (_floatH < 205.0) _floatH = 238.0;
     _docked = [ud boolForKey:@"BaldurOskDocked"];
 
     _autoPopupEnabled = ([ud objectForKey:@"BaldurOskAutoPopup"] == nil) ? YES : [ud boolForKey:@"BaldurOskAutoPopup"];
@@ -3078,18 +2385,21 @@ static BOOL baldurRestartMenuEnabled(void) {
     }
 
     _hid = [[BaldurHidKbd alloc] init];
-    oskLog("baldur-osk: launching pid=%d uid=%u", (int)getpid(), (unsigned)getuid());
+    oskLog("baldur-osk: launching pid=%d uid=%u voiceModel=%d", (int)getpid(), (unsigned)getuid(), (int)baldurVoiceModelAvailable());
+
+    baldurKeysPrepare(^{
+        BaldurOskApp *s = weakSelf;
+        if (s) [s onTouchKeysClosed];
+    }, ^{
+        BaldurOskApp *s = weakSelf;
+        if (s) [s onTouchKeysChanged];
+    });
+    _docked = !baldurKeysFloating() && !baldurKeysNine();
 
     [self buildPanels];
-    _hid.onConnectionChanged = ^(BOOL connected) {
-        (void)connected;
-        BaldurOskApp *s = weakSelf;
-        if (s && s->_kbdView) [s->_kbdView setNeedsDisplay:YES];
-    };
-
     [_hid start];
 
-    // Fast, minimal LoginWindow (uid=0) path: show touch QWERTY OSK above LoginWindow immediately!
+    // Fast, minimal LoginWindow (uid=0) path: show TouchKeys English OSK above LoginWindow immediately!
     if (getuid() == 0) {
         _visible = YES;
         [self positionPanels];
@@ -3101,7 +2411,7 @@ static BOOL baldurRestartMenuEnabled(void) {
             (void)n;
             [weakSelf positionPanels];
         }];
-        oskLog("baldur-osk: LoginWindow uid=0 ready level=%ld", (long)_kbdPanel.level);
+        oskLog("baldur-osk: LoginWindow uid=0 ready (TouchKeys)");
         return;
     }
 
@@ -3231,10 +2541,18 @@ static BOOL baldurRestartMenuEnabled(void) {
     [self applyExternalKeyboardPolicy:NO];
 
     NSNotificationCenter *wnc = [[NSWorkspace sharedWorkspace] notificationCenter];
+    [wnc addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                     object:nil
+                      queue:[NSOperationQueue mainQueue]
+                 usingBlock:^(NSNotification *n) {
+        (void)n;
+        juniorCancelVoice();
+    }];
     void (^onSleepEvent)(NSNotification *) = ^(NSNotification *n) {
         BaldurOskApp *s = weakSelf;
         if (!s) return;
         s->_displayAsleep = YES;
+        juniorCancelVoice();
         oskLog("baldur-osk: sleep event=%s", n.name.UTF8String);
         // Pre-lock BEFORE sleep when Touch Lock Screen owns wake -> zero desktop flash on wake!
         [s updateTouchLockForEvent:kBaldurDisplaySleep];

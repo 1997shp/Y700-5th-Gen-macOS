@@ -114,18 +114,31 @@ cp -f build/xnu-sm8850/kernelcollection-persistent.bin build/xnu/kernelcollectio
 cp -f build/xnu-sm8850/rotate/install/usr/local/libexec/sm8750-rotated build/baldur-fw/userland/sm8750-rotated
 ```
 
-### 2. 编译 Liquid Glass 虚拟键盘（`baldur-osk`）
+### 2. 编译虚拟键盘与桌面套件（`baldur-osk` + TouchKeys + `sherpa-onnx`）
 
 ```bash
+# 提前缓存 sherpa-onnx v1.12.23 静态库（SHA-256 校验，仅编入引擎，不含 228 MB 语音模型）
+mkdir -p ../inputs/sherpa-onnx
+curl -fL --retry 3 -o ../inputs/sherpa-onnx/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts.tar.bz2 \
+  https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.23/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts.tar.bz2
+tar -xjf ../inputs/sherpa-onnx/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts.tar.bz2 -C ../inputs/sherpa-onnx
+
 docker run --rm -v "$(pwd)/..:/work" gunyahvm-macos-kit-build:1a685a24600754c0 bash -lc '
 set -e
+SDK=/work/inputs/sherpa-onnx/sherpa-onnx-v1.12.23-osx-universal2-static-no-tts
 clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
   -O2 -Wall -Wextra -fobjc-arc \
-  -framework Cocoa -framework CoreGraphics -framework CoreServices \
+  -I"$SDK/include" -I/work/y700-5th-macos/tools/baldur-osk -I/work/y700-5th-macos/tools/baldur-osk/touchkeys \
+  /work/y700-5th-macos/tools/baldur-osk/baldur-osk.m \
+  /work/y700-5th-macos/tools/baldur-osk/touchkeys/BaldurKeys.m \
+  /work/y700-5th-macos/tools/baldur-osk/touchkeys/BaldurPinyin.m \
+  "$SDK"/lib/*.a -lc++ \
+  -framework Cocoa -framework Carbon -framework CoreGraphics -framework CoreServices \
   -framework ApplicationServices -framework IOKit -framework QuartzCore \
-  -Wl,-adhoc_codesign \
-  -o /work/y700-5th-macos/build/baldur-fw/userland/baldur-osk \
-  /work/y700-5th-macos/tools/baldur-osk/baldur-osk.m
+  -framework Accelerate -framework AVFoundation -framework CoreML -framework CoreMedia \
+  -framework AudioToolbox -framework CoreText \
+  -Wl,-dead_strip -Wl,-adhoc_codesign \
+  -o /work/y700-5th-macos/build/baldur-fw/userland/baldur-osk
 '
 ```
 

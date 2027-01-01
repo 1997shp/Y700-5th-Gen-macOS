@@ -3,6 +3,8 @@
 // 9-dot pattern midpoint auto-insertion, PBKDF2-SHA256 verification, lockout tiers, and
 // refresh-rate-preserving HiDPI display mode selection).
 #include "../BaldurOskCore.h"
+#include "../touchkeys/BaldurKeyBoard.h"
+#include "../touchkeys/BaldurOskFocus.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -381,6 +383,35 @@ static void testTouchLockSurvivesSessionNotifications(void) {
     assert(baldur_touch_lock_action(&in, kBaldurDisplayWake) == kBaldurTouchLockNone);
 }
 
+static void testTouchKeysBoardLayouts(void) {
+    // 1. Nine-key Pinyin layout with voice hidden (no SenseVoice model) vs shown
+    OskBoard bHidden, bShown;
+    OskMode m = {.chinese = true, .nine = true, .hideVoice = true};
+    osk_layout(&bHidden, m, OskNineWidth);
+    assert(bHidden.block && bHidden.count > 10);
+    m.hideVoice = false;
+    osk_layout(&bShown, m, OskNineWidth);
+    assert(bShown.height == bHidden.height + OskVoiceHeight);
+
+    // 2. Floating and docked 26-key layouts
+    OskBoard bFloat, bDock;
+    OskMode mf = {.chinese = true, .nine = false, .floating = true, .hideVoice = true};
+    osk_layout(&bFloat, mf, 900.0);
+    assert(bFloat.block && bFloat.count > 30);
+    mf.floating = false;
+    osk_layout(&bDock, mf, 1100.0);
+    assert(!bDock.block && bDock.count > 30);
+
+    // 3. ASCII key mapping & display rotation coordinate transform
+    uint16_t code = 0;
+    bool shift = false;
+    assert(osk_ascii('a', &code, &shift) && code == 0x00 && !shift);
+    assert(osk_ascii('A', &code, &shift) && code == 0x00 && shift);
+    double x = 0, y = 0;
+    osk_to_desktop(90, 0.25, 0.75, &x, &y);
+    assert(fabs(x - 0.25) < 1e-9 && fabs(y - 0.25) < 1e-9);
+}
+
 int main(void) {
     testPhysicalKeyboardClassifier();
     testDynamicVolumeKeys();
@@ -391,6 +422,7 @@ int main(void) {
     testControlCenterScrollAndPan();
     testScreenLockSyncAndArbitration();
     testTouchLockSurvivesSessionNotifications();
+    testTouchKeysBoardLayouts();
     printf("baldur_osk_core_test: all checks passed\n");
     return 0;
 }

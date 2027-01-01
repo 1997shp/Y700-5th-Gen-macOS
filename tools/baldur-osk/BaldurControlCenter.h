@@ -690,9 +690,9 @@ typedef struct {
     if (st.externalKbdConnected && st.hideOskOnExternalKbd && !st.oskVisible) {
         oskSub = @"外接键盘已连接 · 点击可手动展开";
     } else if (st.oskVisible) {
-        oskSub = st.oskDocked ? @"已展开 · 底部停靠模式" : @"已展开 · 悬浮迷你模式";
+        oskSub = st.oskDocked ? @"TouchKeys · 底部停靠全键盘" : @"TouchKeys · 九宫格 / 悬浮全键盘";
     } else {
-        oskSub = st.autoPopupEnabled ? @"点击展开 · 输入框自动弹出" : @"点击展开 · 手动唤起";
+        oskSub = st.autoPopupEnabled ? @"TouchKeys · 输入框自动弹出" : @"TouchKeys · 点击展开（长按中/英切布局）";
     }
     [oskSub drawAtPoint:NSMakePoint(rOsk.origin.x + 44.0, y + 25.0) withAttributes:sAttr];
 

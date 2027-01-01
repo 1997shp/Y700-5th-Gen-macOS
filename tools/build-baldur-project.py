@@ -281,15 +281,20 @@ ensure_baldur_secure_token
 # Pre-seed ANSI keyboard types (40) so Keyboard Setup Assistant does not pop up for virtual/USB keyboards
 /usr/bin/defaults write /Library/Preferences/com.apple.keyboardtype keyboardtype -dict-add "1-1575-0" -int 40 "4106-14391-0" -int 40 "64009-13652-0" -int 40 2>/dev/null || :
 
-# Grant TCC Accessibility permission to baldur-osk so virtual keyboard auto-pops up on text input focus
+# Grant TCC Accessibility + PostEvent permissions to baldur-osk (TouchKeys) so virtual keyboard
+# auto-pops up on text input focus and injects Pinyin / Unicode text cleanly on first boot.
 TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
 if [ -f "$TCC_DB" ] && [ -x /usr/bin/sqlite3 ]; then
-    HAS_AX=$(/usr/bin/sqlite3 "$TCC_DB" "SELECT auth_value FROM access WHERE service='kTCCServiceAccessibility' AND client='/opt/baldur/libexec/baldur-osk';" 2>/dev/null || echo "")
-    if [ "$HAS_AX" != "2" ]; then
-        /usr/bin/sqlite3 "$TCC_DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, flags) VALUES ('kTCCServiceAccessibility', '/opt/baldur/libexec/baldur-osk', 1, 2, 4, 1, 0);" 2>/dev/null || :
-        /usr/bin/killall tccd 2>/dev/null || :
-        say "granted kTCCServiceAccessibility to baldur-osk"
-    fi
+    TCC_CHANGED=0
+    for _svc in kTCCServiceAccessibility kTCCServicePostEvent; do
+        HAS_PERM=$(/usr/bin/sqlite3 "$TCC_DB" "SELECT auth_value FROM access WHERE service='$_svc' AND client='/opt/baldur/libexec/baldur-osk';" 2>/dev/null || echo "")
+        if [ "$HAS_PERM" != "2" ]; then
+            /usr/bin/sqlite3 "$TCC_DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, flags) VALUES ('$_svc', '/opt/baldur/libexec/baldur-osk', 1, 2, 4, 1, 0);" 2>/dev/null || :
+            TCC_CHANGED=1
+            say "granted $_svc to baldur-osk"
+        fi
+    done
+    [ "$TCC_CHANGED" -eq 1 ] && /usr/bin/killall tccd 2>/dev/null || :
 fi
 
 # AirDrop & Bluetooth settings (mirrors onepluspad-2pro-macos):
@@ -859,6 +864,7 @@ exit 0
 
     add(ROOT / "tools/baldur-qq-compat.sh", "opt/baldur/bin/baldur-qq", 0o755)
     add(ROOT / "tools/baldur-compat-fix.sh", "opt/baldur/bin/baldur-compat-fix", 0o755)
+    add(ROOT / "tools/baldur-osk/baldur-voice-model.sh", "opt/baldur/bin/baldur-voice-model", 0o755)
 
     return files
 
