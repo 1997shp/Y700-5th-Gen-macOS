@@ -98,6 +98,20 @@ def main() -> None:
         subprocess.run([sys.executable, str(SCRIPT), "--ram-gb", "16", str(p_stock), str(p_uefi), str(p_out)], check=True)
         assert p_out.read_bytes() == out
 
+        # build-baldur-uefi.sh omits the RAM suffix only on its 16 GB outputs.
+        for name, payload in (("baldur-uefi-kernel.img", uefi_kernel), ("boot-baldur-uefi-v4.img", uefi_img)):
+            default_image = td_p / name
+            default_image.write_bytes(payload)
+            for ram in ("12", "24"):
+                rejected = td_p / f"rejected-{ram}.img"
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--ram-gb", ram, str(p_stock), str(default_image), str(rejected)],
+                    capture_output=True, text=True,
+                )
+                assert result.returncode != 0 and "RAM SKU MISMATCH" in result.stderr
+                assert not rejected.exists()
+            mod.check_ram_sku_filename(default_image, 16)
+
         # Mismatched RAM SKU must fail non-zero.
         r = subprocess.run([sys.executable, str(SCRIPT), "--ram-gb", "12", str(p_stock), str(p_uefi), str(p_out)],
                            capture_output=True, text=True)
