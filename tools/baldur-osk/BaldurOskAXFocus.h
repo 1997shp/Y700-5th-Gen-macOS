@@ -34,6 +34,7 @@ typedef struct {
 @interface BaldurOskFocusController : NSObject
 - (instancetype)initWithActionHandler:(void (^)(BaldurOskAction action))handler;
 @property (nonatomic, copy) BaldurOskFocusPolicy (^policyProvider)(void);
+@property (nonatomic, copy) void (^onTrustChanged)(BOOL trusted);
 - (void)updatePolicy:(BaldurOskFocusPolicy)policy;
 - (void)updateOwnerPID:(pid_t)pid;
 - (void)tick;

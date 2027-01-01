@@ -46,6 +46,17 @@ static AXError baldurAXSettable(AXUIElementRef element, CFStringRef attr, Boolea
     return current() ? AXUIElementIsAttributeSettable(element, attr, settable) : kAXErrorCannotComplete;
 }
 
+static BOOL baldurIsOverlayFocusHost(pid_t elementPID) {
+#if BALDUR_TEST_HARNESS
+    (void)elementPID;
+    return NO;
+#else
+    if (elementPID <= 0 || elementPID == getpid()) return NO;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:elementPID];
+    return app != nil && app.activationPolicy != NSApplicationActivationPolicyRegular;
+#endif
+}
+
 static BaldurOskFocusKind baldurClassifyFocus(AXUIElementRef element, NSString *bundleID,
                                              BOOL (^current)(void), NSString **classifiedRole) {
     CFTypeRef value = NULL;
@@ -66,8 +77,14 @@ static BaldurOskFocusKind baldurClassifyFocus(AXUIElementRef element, NSString *
     if ([role isEqualToString:@"AXTextField"] || [role isEqualToString:@"AXComboBox"] ||
         [role isEqualToString:@"AXSearchField"]) return kBaldurOskFocusText;
 
+    BOOL textArea = [role isEqualToString:@"AXTextArea"];
+    if (textArea && ([bundleID isEqualToString:@"com.apple.Terminal"] ||
+                     [bundleID hasPrefix:@"com.googlecode.iterm"])) {
+        return kBaldurOskFocusText;
+    }
+
     Boolean editable = false;
-    if ([role isEqualToString:@"AXTextArea"]) {
+    if (textArea) {
         error = baldurAXSettable(element, kAXValueAttribute, &editable, current);
         if (editable) return kBaldurOskFocusText;
         if (error != kAXErrorSuccess && !baldurAXAbsent(error)) return kBaldurOskFocusUnavailable;
@@ -85,16 +102,13 @@ static BaldurOskFocusKind baldurClassifyFocus(AXUIElementRef element, NSString *
     if (textSubrole) return kBaldurOskFocusText;
     if (error != kAXErrorSuccess && !baldurAXAbsent(error)) return kBaldurOskFocusUnavailable;
 
-    BOOL textArea = [role isEqualToString:@"AXTextArea"];
     CFStringRef attribute = textArea ? CFSTR("AXInsertionPointLineNumber") : CFSTR("AXEditableAncestor");
     value = NULL;
     error = baldurAXCopy(element, attribute, &value, current);
     editable = error == kAXErrorSuccess && value && (textArea || CFGetTypeID(value) == AXUIElementGetTypeID());
     if (value) CFRelease(value);
     if (error != kAXErrorSuccess && !baldurAXAbsent(error)) return kBaldurOskFocusUnavailable;
-    if (editable || (textArea && ([bundleID isEqualToString:@"com.apple.Terminal"] ||
-                                  [bundleID hasPrefix:@"com.googlecode.iterm"]))) return kBaldurOskFocusText;
-    return kBaldurOskFocusNonText;
+    return editable ? kBaldurOskFocusText : kBaldurOskFocusNonText;
 }
 
 @interface BaldurOskAXRegistration : NSObject
@@ -225,6 +239,7 @@ static void baldurOskFocusNotification(AXObserverRef observer, AXUIElementRef el
     unsigned _retryDelay;
     unsigned _retryTicksRemaining;
     unsigned _ticksSinceTrustCheck;
+    int _loggedTrustState;
 #if BALDUR_TEST_HARNESS
     BaldurOskObserverAudit *_observerAudit;
     _Atomic(uint64_t) _focusQueryCount;
@@ -353,7 +368,13 @@ static void baldurOskFocusNotification(AXObserverRef observer, AXUIElementRef el
 }
 
 - (BOOL)hasAccessibilityTrust {
-    if (AXIsProcessTrusted()) return YES;
+    BOOL trusted = AXIsProcessTrusted() ? YES : NO;
+    int state = trusted ? 2 : 1;
+    if (_loggedTrustState != state) {
+        _loggedTrustState = state;
+        if (self.onTrustChanged) self.onTrustChanged(trusted);
+    }
+    if (trusted) return YES;
     if (_registrationAttempted || _needsInspection || _coalescing) [self invalidateObserver];
     return NO;
 }
@@ -548,7 +569,8 @@ static void baldurOskFocusNotification(AXObserverRef observer, AXUIElementRef el
                     AXUIElementRef element = (AXUIElementRef)value;
                     pid_t elementPID = 0;
                     if (AXUIElementGetPid(element, &elementPID) == kAXErrorSuccess && current() &&
-                        baldur_osk_focus_belongs_to_owner(pid, elementPID, getpid(), fromOwnerApplication)) {
+                        (baldur_osk_focus_belongs_to_owner(pid, elementPID, getpid(), fromOwnerApplication) ||
+                         (!fromOwnerApplication && baldurIsOverlayFocusHost(elementPID)))) {
                         AXUIElementSetMessagingTimeout(element, kBaldurAXTimeout);
 #if BALDUR_TEST_HARNESS
                         atomic_fetch_add(&self->_classifierCount, 1);
@@ -2636,8 +2658,8 @@ static BOOL baldurRestartMenuEnabled(void) {
     } else if (!off && _screenOff) {
         _screenOff = NO;
         [self screenTurnedOn];
-        if (!_displayAsleep) [self positionPanels];
         [self pollTextFocus];
+        if (!_displayAsleep) [self positionPanels];
     } else if (!off && pressed) {
         [self wakeDisplayIfAsleep];
     }
@@ -2733,11 +2755,13 @@ static BOOL baldurRestartMenuEnabled(void) {
     [_pillPanel setFrame:NSMakeRect(NSMaxX(vf) - pw - 16.0, vf.origin.y + 22.0, pw, ph) display:YES];
 
     if ([self touchLockOwnsScreen]) {
+        _visible = NO;
         if (baldurKeysShown()) baldurKeysHide();
         _pillGlass.state = NSVisualEffectStateInactive;
         [_pillPanel orderOut:nil];
         [_lockScreen relayoutForScreenChange];
     } else if (_displayAsleep || _screenOff) {
+        _visible = NO;
         if (baldurKeysShown()) baldurKeysHide();
         _pillGlass.state = NSVisualEffectStateInactive;
         [_pillPanel orderOut:nil];
@@ -2938,6 +2962,9 @@ static BOOL baldurRestartMenuEnabled(void) {
         BaldurOskApp *s = weakSelf;
         return s ? [s focusPolicy] : (BaldurOskFocusPolicy){0};
     };
+    _focusController.onTrustChanged = ^(BOOL trusted) {
+        oskLog("baldur-osk: AXIsProcessTrusted=%d", (int)trusted);
+    };
 
     _nativeScreenLockState = kBaldurNativeScreenLockUnknown;
     _unlockStore = [[BaldurUnlockStore alloc] init];
@@ -3093,7 +3120,18 @@ static BOOL baldurRestartMenuEnabled(void) {
         if (!s) return;
         s->_displayAsleep = NO;
         s->_lastWakeTime = [NSDate timeIntervalSinceReferenceDate];
-        oskLog("baldur-osk: wake event=%s", n.name.UTF8String);
+        if (s->_screenOff) {
+            [s pollHardwareButtons];
+            if (s->_screenOff && [n.name isEqualToString:NSWorkspaceScreensDidWakeNotification]) {
+                s->_screenOff = NO;
+                s->_sleepCheckAt = 0;
+                if (s->_screenOffActivity) {
+                    [[NSProcessInfo processInfo] endActivity:s->_screenOffActivity];
+                    s->_screenOffActivity = nil;
+                }
+            }
+        }
+        oskLog("baldur-osk: wake event=%s screenOff=%d", n.name.UTF8String, (int)s->_screenOff);
         if (baldurIsSystemScreenLocked()) {
             [s handleSystemScreenLockChanged:YES source:"wake_locked"];
             [s showKeyboard];
