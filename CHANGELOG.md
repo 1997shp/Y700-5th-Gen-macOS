@@ -1,5 +1,18 @@
 # 更新日志 (Changelog)
 
+## [v0.3.6] - 2027-01-01
+
+> `v0.3.6` 内置 **手写笔完整桥接服务（`baldur-pen-bridge` + `baldur-pen` CLI）**，开箱支持 **开机/唤醒自动开启 NT36536 主动笔扫描、4096 级压感与双轴倾角、四向旋屏差值对齐（不破坏 `BaldurAudio` 左右声道自动切换）、外接 DP 多屏内置屏锁定及 Lenovo Tab Pen Plus 蓝牙侧键三手势**，无需手动安装或弹窗授权。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### 手写笔压感、倾角、旋屏与蓝牙侧键支持
+- **新增 `baldur-pen-bridge` 守护服务（`tools/baldur-pen/`）**：
+  - 通过 `IOHIDDeviceOpen(Seize)` 读取 `BaldurStylusHID` 原始 10 字节报告，以原生 `CGEvent` `kCGEventTabletProximity` / `kCGEventMouseSubtypeTabletPoint` 注入 **4096 级压感与双轴倾角**（无边记、Photoshop、Krita、Preview 均生效）；
+  - **四向旋屏差值映射与多屏安全**：在落笔时读取内核 `baldur-touch-rotation` 并仅补齐与 `CGDisplayRotation` 的差值角度（`delta = (display - kernel) mod 360`），彻底避免双重旋转同时保留 `sm8750-rotated` 与 `BaldurAudio` 扬声器自动声道互换；通过 `CGDisplayIsBuiltin()` 锁定平板内置屏坐标，外接 DP 主屏时笔尖仍精准落在平板上；
+  - **Lenovo Tab Pen Plus（`0x17ef:0x617f`）蓝牙侧键三手势**：支持单击右键（`right_click`）、双击撤销（`cmd_z`）、长按重做（`cmd_shift_z`，可改为 `eraser_toggle` / `middle_click` / `none`），断线与休眠后自动重连；默认配置位于 `/etc/baldur-pen.conf`（支持热加载及 `auto_enable_pen = 1/0` 开关）。
+- **打包、TCC 预授权与单测（`tools/build-baldur-project.py`、`tools/run-baldur-host-tests.sh`、`.github/workflows/build-baldur.yml`、`docs/BUILD_FROM_SOURCE.md`）**：
+  - 内置 `/opt/baldur/libexec/baldur-pen-bridge`、`/opt/baldur/bin/baldur-pen`（软链 `/usr/local/bin/baldur-pen`）、`/System/Library/LaunchDaemons/org.baldur.pen-bridge.plist` 与默认 `/etc/baldur-pen.conf`（不覆盖已有用户配置）；`firstboot.sh` 自动为 `baldur-pen-bridge` 预授 `kTCCServicePostEvent`、`kTCCServiceListenEvent`、`kTCCServiceAccessibility` 并拉起服务；
+  - 补充 `pen_bridge_host.c` ASan/UBSan 宿主机单元测试，更新 `baldur.trustcache`（13 Mach-Os）并重打 12 / 16 / 24 GB 三版本 ESP 镜像。
+
 ## [v0.3.5] - 2027-01-01
 
 > `v0.3.5` 将 `baldur-osk` 内置虚拟键盘引擎全面升级为 **`liouly/TouchKeys`（指间键盘）**，开箱支持 **九宫格拼音、26 键悬浮/停靠全键盘、English 布局、`libmecabra` 原生拼音候选、`BaldurHaptics` 震动反馈与内置 `sherpa-onnx` 离线语音引擎**（语音模型按需通过 `/opt/baldur/bin/baldur-voice-model install` 下载，ESP 仅增约 6 MB 保持 48 MB 轻量），同时完整保留 **PIN / 手势触控锁屏、下拉控制中心、悬浮触控板、重启回安卓及零 TCC 锁屏 HID 输入**。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
