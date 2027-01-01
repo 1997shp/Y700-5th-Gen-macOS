@@ -40,6 +40,7 @@ struct BaldurDpSmmu {
     // Global space 0 (offset 0x0000) & Global space 1 (offset `page`, 0x1000)
     Idr0 = 0x20,
     Idr1 = 0x24,
+    Idr2 = 0x28,
     GlobalFault = 0x48,
     TlbiAllNsnh = 0x68,
     TlbGSync = 0x70,
@@ -72,9 +73,14 @@ struct BaldurDpSmmu {
   static constexpr uint32_t kStage1 = 1u;
   static constexpr uint32_t kDummy = 0xffffffffu;   // non-WZR store for Gunyah EL2 TLB sync
 
-  // T0SZ=32 (32-bit IOVA), 4 KiB granule, WBWA inner-shareable walks, EPD1=1; 40-bit PA, SEP=7; Attr0=Normal NC.
+  static constexpr uint32_t kIdr0S1ts = 1u << 30;
+  static constexpr uint32_t kIdr2Ptfs4k = 1u << 12;
+  static constexpr unsigned kPaBits[6] = {32u, 36u, 40u, 42u, 44u, 48u};
+
+  // T0SZ=32 (32-bit IOVA), 4 KiB granule, WBWA inner-shareable walks, EPD1=1; PASize from IDR2.OAS, SEP=7; Attr0=Normal NC.
   static constexpr uint32_t kTcr = 32u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);
-  static constexpr uint32_t kTcr2 = 2u | (7u << 15);
+  static constexpr uint32_t kTcr2Sep = 7u << 15;
+  static constexpr uint32_t tcr2For(uint32_t paSizeCode) { return (paSizeCode & 7u) | kTcr2Sep; }
   static constexpr uint32_t kMair0 = 0x44u;
 
   // M | TRE | AFE | CFRE | HUPCF | ASIDPNE (SM8850 drops bit 12 ASIDPNE -> reads 0x127; stall bit 7 must stay 0).
@@ -83,9 +89,10 @@ struct BaldurDpSmmu {
   static constexpr uint32_t kStall = 1u << 7;
 
   uint32_t matches = 0, banks = 0, stage2Banks = 0, page = 0, firstBank = 0;
+  uint32_t idr2 = 0, paSize = 0, paBits = 0;
   uint32_t entry = 0, home = 0, bank = 0, asid = 0, sharer = 0;
   uint32_t foundMatch = 0, foundRoute = 0;
-  uint32_t programmedCbar = 0, programmedSctlr = 0;
+  uint32_t programmedCbar = 0, programmedSctlr = 0, programmedTcr2 = 0;
   uint64_t programmedTablePa = 0;
   uint32_t verifyHits = 0, reprograms = 0;
   const char *why = nullptr;
@@ -220,9 +227,18 @@ struct BaldurDpSmmu {
   bool look(Hal &hal)
   {
     if (!hal.hasSmmu()) return refuse("the SMMU's registers are not mapped");
-    uint32_t id0 = 0, id1 = 0;
-    if (!hal.readSmmu(Idr0, id0) || !hal.readSmmu(Idr1, id1))
+    uint32_t id0 = 0, id1 = 0, id2 = 0;
+    if (!hal.readSmmu(Idr0, id0) || !hal.readSmmu(Idr1, id1) || !hal.readSmmu(Idr2, id2))
       return refuse("the SMMU's ID registers could not be read");
+    const uint32_t ias = id2 & 0xfu;
+    const uint32_t oas = (id2 >> 4) & 0xfu;
+    if (!(id0 & kIdr0S1ts) || !(id2 & kIdr2Ptfs4k))
+      return refuse("the SMMU does not support AArch64 4 KiB stage-1 translation");
+    if (ias > 5u || oas > 5u || oas < 1u)
+      return refuse("the SMMU address width is unsupported");
+    idr2 = id2;
+    paSize = oas;
+    paBits = kPaBits[paSize];
     matches = id0 & 0xffu;
     banks = id1 & 0xffu;
     stage2Banks = (id1 >> 16) & 0xffu;
@@ -302,8 +318,8 @@ struct BaldurDpSmmu {
 
     const uint32_t high = uint32_t(tablePa >> 32) | (asid << 16);
     const uint32_t sctlr = rd(hal, context(bank, Sctlr));
-    return attribute(hal, bank) == programmedCbar && rd(hal, page + Cba2r + 4u * bank) == 1u &&
-           (rd(hal, context(bank, Tcr2)) & (7u | (7u << 15))) == kTcr2 &&
+    return programmedTcr2 && attribute(hal, bank) == programmedCbar && rd(hal, page + Cba2r + 4u * bank) == 1u &&
+           (rd(hal, context(bank, Tcr2)) & (7u | kTcr2Sep)) == programmedTcr2 &&
            rd(hal, context(bank, Tcr)) == kTcr && rd(hal, context(bank, Ttbr0)) == uint32_t(tablePa) &&
            rd(hal, context(bank, Ttbr0High)) == high && rd(hal, context(bank, Ttbr1)) == 0u &&
            rd(hal, context(bank, Ttbr1High)) == 0u && (rd(hal, context(bank, Mair0)) & 0xffu) == kMair0 &&
@@ -317,11 +333,12 @@ struct BaldurDpSmmu {
     if (on) return true;
     if (doubt) return refuse("the stream's route is in doubt from an earlier try");
     why = nullptr;
-    if (!tablePa || (tablePa & 0xfffu) || (tablePa >> 40)) return refuse("no table within 40 bits");
+    if (!tablePa || (tablePa & 0xfffu)) return refuse("table physical address is invalid");
 
     LockScope<Hal> guard(hal);
     if (!guard.held) return refuse("apps SMMU lock unavailable");
     if (!look(hal)) return false;
+    if (tablePa >> paBits) return refuse("table physical address exceeds SMMU OAS");
 
     bank = freeBank(hal);
     if (bank >= banks) return refuse("no bank is idle");
@@ -331,11 +348,12 @@ struct BaldurDpSmmu {
     const uint32_t homeCbar = attribute(hal, home);
     const uint32_t foundControl = rd(hal, context(bank, Sctlr));
     const uint32_t high = uint32_t(tablePa >> 32) | (asid << 16);
+    const uint32_t tcr2 = tcr2For(paSize);
 
     hal.wrSmmu(page + 4u * bank, homeCbar);
     if (rd(hal, page + Cba2r + 4u * bank) != 1u) hal.wrSmmu(page + Cba2r + 4u * bank, 1u);
     // Controls before table base registers (arm_smmu_write_context_bank order).
-    hal.wrSmmu(context(bank, Tcr2), kTcr2);
+    hal.wrSmmu(context(bank, Tcr2), tcr2);
     hal.wrSmmu(context(bank, Tcr), kTcr);
     hal.wrSmmu(context(bank, Ttbr0), uint32_t(tablePa));
     hal.wrSmmu(context(bank, Ttbr0High), high);
@@ -352,7 +370,7 @@ struct BaldurDpSmmu {
     const uint32_t readSctlr = rd(hal, context(bank, Sctlr));
     const bool kept =
         attribute(hal, bank) == homeCbar && rd(hal, page + Cba2r + 4u * bank) == 1u &&
-        (rd(hal, context(bank, Tcr2)) & (7u | (7u << 15))) == kTcr2 &&
+        (rd(hal, context(bank, Tcr2)) & (7u | kTcr2Sep)) == tcr2 &&
         rd(hal, context(bank, Tcr)) == kTcr && rd(hal, context(bank, Ttbr0)) == uint32_t(tablePa) &&
         rd(hal, context(bank, Ttbr0High)) == high && rd(hal, context(bank, Ttbr1)) == 0u &&
         rd(hal, context(bank, Ttbr1High)) == 0u && (rd(hal, context(bank, Mair0)) & 0xffu) == kMair0 &&
@@ -386,6 +404,7 @@ struct BaldurDpSmmu {
     on = true;
     programmedCbar = homeCbar;
     programmedSctlr = readSctlr;
+    programmedTcr2 = tcr2;
     programmedTablePa = tablePa;
     return true;
   }

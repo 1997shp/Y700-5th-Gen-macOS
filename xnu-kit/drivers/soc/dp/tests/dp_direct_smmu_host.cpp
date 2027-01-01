@@ -66,8 +66,8 @@ struct MockSm8850SmmuHal {
     regs[BaldurDpSmmu::Idr0] = (1u << 30) | (1u << 29) | (1u << 27) | kMatches;
     // IDR1: NUMPAGENDXB=6 (128 global pages) | 4K pages (bit 31=0) | NUMS2CB=0 | 80 CBs
     regs[BaldurDpSmmu::Idr1] = (6u << 28) | kBanks;
-    // IDR2: 4K granule (bit 12) | 40-bit OAS (2 << 4) | 40-bit IAS (2)
-    regs[0x28u] = (1u << 12) | (2u << 4) | 2u;
+    // IDR2: real SM8850 apps-smmu@0x15000000 (0x5211): 4K granule (bit 12) | 36-bit OAS (1 << 4) | 36-bit IAS (1)
+    regs[BaldurDpSmmu::Idr2] = 0x5211u;
 
     // Touch streams 0x536 & 0x523 share bank 2 (pass-through, SCTLR=0xe0)
     regs[BaldurDpSmmu::Smr + 0u * 4u] = BaldurDpSmmu::kValid | 0x536u;
@@ -295,6 +295,7 @@ void testSmmuAllocationQuirksAndS2idle()
     CHECK(smmu.entry == 2u && smmu.home == 2u && smmu.sharer == 0u);
     CHECK(smmu.bank == 77u);           // 79 & 78 skipped (top 2 firmware-reserved; 78 also USB)
     CHECK(smmu.asid == 78u);           // bank 77 + 1 = 78 (79 is taken by bank 78)
+    CHECK(smmu.paSize == 1u && smmu.paBits == 36u && smmu.programmedTcr2 == 0x38001u);  // matches IDR2.OAS=1 (36-bit)
     CHECK(smmu.programmedSctlr == 0x127u);  // ASIDPNE bit 12 dropped by SM8850
     CHECK(hal.bank2Writes == 0u);      // Shared bank 2 NEVER written!
     CHECK(hal.regs[BaldurDpSmmu::S2cr + 0u * 4u] == 2u);  // Touch entry 0 stays on bank 2
@@ -318,6 +319,17 @@ void testSmmuAllocationQuirksAndS2idle()
     CHECK(!proveDpMapping(hal, permit, 0xee000000ull, 0xf0000000ull, proof, &why));
     CHECK(why != nullptr && strcmp(why, "smmu-pte-walk") == 0);
     hal.tableWords = savedWords;
+
+    // Regression test for v0.3.3 SM8850 IDR2.OAS=1 (36-bit) vs hardcoded PASize=2 (40-bit):
+    // if CB_TCR2.PASize > IDR2.OAS, readWalk() rejects with "smmu-walk-cfg" and verifyLive() fails.
+    const uint32_t savedTcr2 = hal.regs[MockSm8850SmmuHal::cb(77u, BaldurDpSmmu::Tcr2)];
+    hal.regs[MockSm8850SmmuHal::cb(77u, BaldurDpSmmu::Tcr2)] = 2u | (7u << 15);  // 40-bit PASize on 36-bit OAS
+    why = nullptr;
+    CHECK(!proveDpMapping(hal, permit, 0xee000000ull, 0xf0000000ull, proof, &why));
+    CHECK(why != nullptr && strcmp(why, "smmu-walk-cfg") == 0);
+    CHECK(!smmu.verifyLive(hal, pa));
+    hal.regs[MockSm8850SmmuHal::cb(77u, BaldurDpSmmu::Tcr2)] = savedTcr2;
+    CHECK(smmu.verifyLive(hal, pa));
     baldur_display_smmu::release(permit);
 
     // 2. S2idle resume where SMMU state survived intact: fast verify + TLB flush, zero reprograms.
@@ -361,9 +373,36 @@ void testSmmuAllocationQuirksAndS2idle()
   {
     MockSm8850SmmuHal hal;
     BaldurDpSmmu smmu{};
-    // PA > 40 bits or unaligned
+    // PA >= 36 bits (exceeds SM8850 IDR2.OAS=1) or unaligned
+    CHECK(!smmu.enable(hal, 1ull << 36) && !smmu.active());
     CHECK(!smmu.enable(hal, 1ull << 40) && !smmu.active());
     CHECK(!smmu.enable(hal, pa + 4u) && !smmu.active());
+
+    // Unsupported IDR2: 32-bit OAS or missing 4K AArch64 granule
+    hal.regs[BaldurDpSmmu::Idr2] = (1u << 12) | 1u;  // OAS=0 (32-bit)
+    CHECK(!smmu.enable(hal, pa) && !smmu.active());
+    hal.regs[BaldurDpSmmu::Idr2] = 0x0011u;          // PTFS_4K=0
+    CHECK(!smmu.enable(hal, pa) && !smmu.active());
+    hal.resetToBootDefaults();
+
+    // Dynamic OAS adaptation: 40-bit and 48-bit SMMUs program matching PASize and pass proveDpMapping().
+    for (uint32_t oas : {2u, 5u}) {
+      MockSm8850SmmuHal wideHal;
+      wideHal.regs[BaldurDpSmmu::Idr2] = (1u << 12) | (oas << 4) | oas;
+      wideHal.tableWords = aligned;
+      wideHal.tablePa = pa;
+      wideHal.tableBytes = kTablePages * kPage;
+      BaldurDpSmmu wideSmmu{};
+      CHECK(wideSmmu.enable(wideHal, pa));
+      CHECK(wideSmmu.paSize == oas && wideSmmu.programmedTcr2 == BaldurDpSmmu::tcr2For(oas));
+      baldur_display_smmu::Permit permit;
+      CHECK(baldur_display_smmu::acquireRead(permit));
+      DpMappingProof proof{};
+      const char *why = nullptr;
+      CHECK(proveDpMapping(wideHal, permit, 0xee000000ull, 0xf0000000ull, proof, &why));
+      CHECK(proof.valid);
+      baldur_display_smmu::release(permit);
+    }
 
     // Stall bit stuck -> refused and rolled back (SCTLR restored, S2CR untouched)
     hal.stuckStallBit = true;

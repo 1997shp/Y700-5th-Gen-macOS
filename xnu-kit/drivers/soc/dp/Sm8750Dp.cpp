@@ -972,8 +972,8 @@ class Sm8750Dp : public IOService {
     {
       const auto &sm = engine.directSmmu();
       snprintf(buf, sizeof(buf),
-               "level=%u active=%u bank=%u asid=%u mapped=%u faults=%u reprog=%u bad=%u why=%s",
-               directLevel(), sm.active() ? 1u : 0u, sm.bank, sm.asid, directMapped,
+               "level=%u active=%u bank=%u asid=%u pa=%u mapped=%u faults=%u reprog=%u bad=%u why=%s",
+               directLevel(), sm.active() ? 1u : 0u, sm.bank, sm.asid, sm.paBits, directMapped,
                engine.directFaults(), sm.reprograms, directBad ? 1u : 0u,
                sm.why ? sm.why : "ok");
       setStrProperty("BaldurDpDirect", buf);
@@ -1277,11 +1277,12 @@ class Sm8750Dp : public IOService {
         engine.setDirectEnabled(directLevel() >= 1u);
         const bool ok = engine.applyModeRequest(*req, reqLen, *ticket, ticketLen, portQueue);
         if (!ok) {
-          IOLog("Sm8750Dp(baldur): setMode rejected op=%u idx=%u fmt=%u gen=%u(cur=%u) why=%s direct=%u(active=%u bank=%u why=%s)\n",
+          const auto &sm = engine.directSmmu();
+          IOLog("Sm8750Dp(baldur): setMode rejected op=%u idx=%u fmt=%u gen=%u(cur=%u) why=%s direct=%u(active=%u bank=%u pa=%u idr2=0x%x tcr2=0x%x why=%s)\n",
                 req->operation, req->modeIndex, req->format, req->generation, engine.generation(),
                 engine.lastPrepareError() ? engine.lastPrepareError() : "unknown",
-                directLevel(), engine.directSmmu().active() ? 1u : 0u, engine.directSmmu().bank,
-                engine.directSmmu().why ? engine.directSmmu().why : "ok");
+                directLevel(), sm.active() ? 1u : 0u, sm.bank, sm.paBits, sm.idr2, sm.programmedTcr2,
+                sm.why ? sm.why : "ok");
         }
         bool needDrain = false;
         if (!engine.busy()) {
@@ -1401,6 +1402,7 @@ class Sm8750Dp : public IOService {
             static_cast<unsigned long long>(far), fsr, fsynr);
     }
     const bool smmuUp = engine.directSmmuActive();
+    const uint32_t paBits = engine.directSmmu().paBits ? engine.directSmmu().paBits : 36u;
     const uint32_t faultsNow = engine.directFaults();
     if (!directBad && faultsNow != directFaultsSeen) {
       directFaultsSeen = faultsNow;
@@ -1415,7 +1417,7 @@ class Sm8750Dp : public IOService {
     IOLockUnlock(workLock);
 
     const uint64_t used = offset + stride * height;
-    const int w = directMapIntoLocked(memory, used);
+    const int w = directMapIntoLocked(memory, used, paBits);
     int got = w == -1 ? kDirectNoWindow : w < 0 ? kDirectNoPages : kDirectShown;
     if (got == kDirectShown && clean) {
       for (uint64_t at = offset; at < used;) {
@@ -1581,7 +1583,7 @@ class Sm8750Dp : public IOService {
   }
 
   // Must be called under directLock.
-  int directMapIntoLocked(IOMemoryDescriptor *memory, uint64_t used)
+  int directMapIntoLocked(IOMemoryDescriptor *memory, uint64_t used, uint32_t paBits)
   {
     using namespace baldur_dp_direct;
     int w = directWindows.find(memory);
@@ -1598,7 +1600,7 @@ class Sm8750Dp : public IOService {
     for (uint64_t at = 0; at < used;) {
       IOByteCount segLen = 0;
       const addr64_t pa = memory->getPhysicalSegment(at, &segLen, kIOMemoryMapperNone);
-      if (!pa || !segLen || (pa & (kPage - 1u)) || ((pa + segLen) >> 40) ||
+      if (!pa || !segLen || (pa & (kPage - 1u)) || pa + segLen < pa || ((pa + segLen - 1u) >> paBits) ||
           ((segLen & (kPage - 1u)) && at + segLen < used))
         break;
       for (uint64_t p = 0; p < segLen && n < kPagesPerWindow; p += kPage) directPages[n++] = pa + p;
