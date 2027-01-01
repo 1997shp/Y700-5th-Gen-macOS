@@ -8,14 +8,16 @@
 // Port:
 //   uint32_t read32 (unsigned); void write32 (unsigned, uint32_t); void delayUs (unsigned); void sleepMs (unsigned);
 //   bool waitRegister (unsigned offset, uint32_t mask, uint32_t value, unsigned ms);
+//   void stopped (); bool timerOff (); bool timerOnly (uint32_t is, uint32_t hcs); bool paInit (uint32_t is); bool timerFault;
+//   bool independentPowerError (uint32_t hcs) const; bool beforeStopTimerOnly (uint32_t is, uint32_t hcs, bool timerFault);
 //   bool uic (uint32_t command, uint32_t arg1, uint32_t arg3, uint32_t *value, uint32_t follow, const char **why);
 //   bool startQueue (const char **why);                     the request list again (RootQueue.h hostStartQueue)
 //   bool nop (uint32_t timeoutUs);                          NOP OUT answered
 //   bool query (uint8_t opcode, uint8_t idn, uint32_t *value);
 //   int scsi (uint8_t lun, const uint8_t *cdb, unsigned length, uint32_t *status);   0 GOOD, 1 another status, -1 no answer
-//   void failed (unsigned attempt, const char *step, const char *why);                 one reset attempt's failure, for the log
+//   void failed (unsigned attempt, const char *step, const char *why, uint32_t is, uint32_t hcs);   one reset attempt's failure
 #pragma once
-#include <stdint.h>
+#include "UfsAhit.h"
 
 namespace ufs_reset {
 
@@ -24,7 +26,7 @@ namespace ufs_reset {
 constexpr unsigned kHostResets = 5, kLinkStartups = 3, kNops = 10, kNopTimeoutUs = 50000, kDeviceInitMs = 1500;
 constexpr unsigned kHceStopMs = 10, kHceStartDelayUs = 100, kHceStartMs = 1000, kUnitAttentions = 3;
 
-constexpr uint32_t kIsUe = 1U << 2, kIsUpms = 1U << 4, kIsUhxs = 1U << 5, kIsUhes = 1U << 6, kIsUlss = 1U << 8, kIsUccs = 1U << 10;
+constexpr uint32_t kIsUe = kUfsUicError, kIsUpms = 1U << 4, kIsUhxs = 1U << 5, kIsUhes = 1U << 6, kIsUlss = 1U << 8, kIsUccs = 1U << 10;
 
 // ufs-qcom vendor registers: SYS1CLK_1US, TX_SYMBOL_CLK_NS_US, PARAM0, CFG0, CFG1, CFG2, UNIPRO_CFG, AH8_CFG, DEBUG_SPARE_CFG (the link
 // start-up mode ufs_qcom_link_startup_notify restores after a reset).
@@ -86,10 +88,16 @@ template <class P> bool hostReset (P &p, const Snapshot &s, const char **step, c
   p.write32 (0x34, 0);
   if (!p.waitRegister (0x34, 1, 0, kHceStopMs)) { *why = "HCE did not read 0"; return false; }
   *stopped = true;
+  p.stopped ();
   *step = "controller enable";
   p.write32 (0x34, 1);
   p.delayUs (kHceStartDelayUs);
   if (!p.waitRegister (0x34, 1, 1, kHceStartMs) || !p.waitRegister (0x30, 8, 8, kHceStartMs)) { *why = "HCE or UCRDY did not come"; return false; }
+  *step = "auto-hibernate";
+  if (!p.timerOff ()) {
+    *why = p.timerFault ? "unverified AHIT after reset" : "UIC not idle after reset";
+    return false;
+  }
   *step = "vendor registers";
   for (unsigned i = 0; i < kVendors; ++i)
     if (p.read32 (kVendor[i]) != s.vendor[i]) p.write32 (kVendor[i], s.vendor[i]);
@@ -99,12 +107,28 @@ template <class P> bool hostReset (P &p, const Snapshot &s, const char **step, c
   *step = "link start-up";
   bool up = false;
   for (unsigned attempt = 0; attempt < kLinkStartups && !up; ++attempt) {
-    p.write32 (0x20, p.read32 (0x20));
+    const uint32_t is = p.read32 (0x20);
+    if (is & kUfsFatalStatus) { *why = "fatal status at link startup"; return false; }
+    if (is & kUfsHibern8) { *why = "unexpected Hibern8 at link startup"; return false; }
+    // The startup UIC owner still needs UE to qualify the clear-on-read DL code.
+    p.write32 (0x20, is & ~kIsUe);
     up = p.uic (0x16, 0, 0, nullptr, 0, why);
+    if (!up) {
+      const uint32_t failedIs = p.read32 (0x20), hcs = p.read32 (0x30);
+      // Do not start another UIC command after recording a physical power failure.
+      if (p.timerOnly (failedIs, hcs) || p.independentPowerError (hcs)) return false;
+    }
   }
   if (!up) return false;
   if (!(p.read32 (0x30) & 1)) { *why = "no device present"; return false; }
-  p.write32 (0x20, kIsUlss | kIsUe | kIsUhxs | kIsUhes);
+  // A new error can arrive after UCCS. Do not clear an unobserved UE.
+  const uint32_t afterStartup = p.read32 (0x20);
+  if ((afterStartup & kIsUe) && p.paInit (afterStartup)) { *why = "PA_INIT after link startup"; return false; }
+  if (afterStartup & (kUfsFatalStatus | kUfsHibern8)) { *why = "fault after link startup"; return false; }
+  const uint32_t ack = kIsUlss | (afterStartup & kIsUe);
+  p.write32 (0x20, ack);
+  // UE may have acquired a new DL code before the write cleared its status bit.
+  if ((ack & kIsUe) && p.paInit (ack)) { *why = "PA_INIT at link startup acknowledgement"; return false; }
   *step = "tuning";
   for (unsigned i = 0; i < kLocals; ++i)
     if (kLocal[i].phase == 1 && (s.localOk >> i & 1) && !dmeSet (p, kLocal[i].id, s.local[i], why)) return false;
@@ -160,17 +184,28 @@ template <class P> bool hostReset (P &p, const Snapshot &s, const char **step, c
 }
 
 // Linux reset_and_restore's attempts. The last failure's step and reason stay in *step / *why.
-template <class P> bool resetAndRestore (P &p, const Snapshot &s, const char **step, const char **why, bool *stopped, unsigned *attempts)
+template <class P> bool resetAndRestore (P &p, const Snapshot &s, const char **step, const char **why, bool *stopped,
+                                        unsigned *attempts, bool initiatingTimerFault = false)
 {
   *stopped = false;
+  bool timerBeforeStop = s.taken && initiatingTimerFault;
   for (*attempts = 1;; ++*attempts) {
     *step = ""; *why = "";
     bool stop = false;
     const bool ok = hostReset (p, s, step, why, &stop);
     *stopped = *stopped || stop;
     if (ok) return true;
-    p.failed (*attempts, *step, *why);
-    if (*attempts == kHostResets) return false;
+    const uint32_t is = p.read32 (0x20), hcs = p.read32 (0x30);
+    // The pre-stop owner can acquire a delayed UH or find physical evidence
+    // in the existing failure sample while the original controller is live.
+    timerBeforeStop = s.taken && !*stopped && p.beforeStopTimerOnly (is, hcs, timerBeforeStop);
+    p.timerFault = stop && p.timerOnly (is, hcs);
+    p.failed (*attempts, *step, *why, is, hcs);
+    if (p.timerFault) return false;
+    if (*attempts == kHostResets) {
+      p.timerFault = timerBeforeStop;
+      return false;
+    }
   }
 }
 

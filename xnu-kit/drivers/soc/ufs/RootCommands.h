@@ -23,8 +23,22 @@ static bool gUfsProbing = false;
 static bool gUfsProbeCommand = false;
 static int8_t gEntrySlot[32] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
                                  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
-// Doorbell bits of polled commands rung and not yet seen complete (bring-up and the error handler's own commands).
-static volatile uint32_t gPolledOutstanding = 0;
+// Descriptors still owned by the controller, even if the doorbell reads clear before the OCS is valid.
+// The separate reset list shares doorbell bits with the normal list but owns different descriptors.
+static volatile uint64_t gPolledOutstanding = 0;
+static IOLock *gSlotLock = nullptr;
+static void hostFailLocked ();
+
+static uint64_t hostPolledSlotBit (const UfsSlot &slot)
+{
+  return uint64_t (slot.bit) << (slot.utrd == gSlotGeom[slot.index].utrd ? 0 : 32);
+}
+
+[[maybe_unused]] static uint32_t hostPolledOutstandingMask ()
+{
+  const uint64_t owned = __atomic_load_n (&gPolledOutstanding, __ATOMIC_ACQUIRE);
+  return static_cast<uint32_t> (owned | (owned >> 32));
+}
 
 static void hostSlotGeometry (unsigned index, uint8_t *utrd, uint32_t entry, uint8_t *ucd, uint64_t ucdPhys, uint8_t *data,
                               uint64_t dataPhys)
@@ -47,8 +61,9 @@ static void hostSlotGeometryRegionA (unsigned count)
 
 static UfsSlot ufsSlot (unsigned index) { return gSlotGeom[index]; }
 static bool hostSlotClear (const UfsSlot &slot);
+static bool hostPolledSlotClearLocked (const UfsSlot &slot);
 
-// Polled completion port: the bring-up (before the interrupt is attached) and the error handler's own commands.
+// Polling covers bring-up, failed IRQ setup, the wake probe and reset commands.
 struct HardwareTransferPort {
   const UfsSlot &slot;
   uint64_t deadline;
@@ -85,9 +100,7 @@ static uint32_t loadBe32 (const uint8_t *at)
 // each touches only its own entry, descriptor and data area, and rings only its own doorbell bit (writing 0 bits has no effect).
 // hostSubmit's halves: hostIssue rings the doorbell (*deadline: when the command times out); hostAwait polls for its completion.
 // One caller may have commands of several slots outstanding between them.
-// Zero copy (Linux ufshcd and Apple's storage drivers DMA straight into the request's pages): a physical region description table
-// built from the caller's buffer (hostBuildPrds) instead of the slot's data area. Up to kMaxPrds entries of up to 256 KiB each, at most
-// kXferMax per command; the caller's buffer gets the cache maintenance the data area otherwise gets.
+// The PRDT points to the slot's own data area or to client pages whose owner can retain them on a live failure.
 struct UfsPrd { uint64_t addr; uint32_t bytes; };
 static constexpr unsigned kMaxPrds = (kUcdStride - kPrdtOffset) / 16;
 static constexpr uint32_t kXferMax = 1U << 20, kPrdMax = 256U << 10;
@@ -269,10 +282,16 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
 {
   IOReturn prep = hostPrepareTransfer (slot, direction, dataBytes, timeoutUs, deadline, ocs, prd, prds, buffer, dataSynced);
   if (prep != kIOReturnSuccess) return prep;
-  hostWrite (0x20, 1);  // acknowledge completion only; preserve error evidence
-  __atomic_or_fetch (&gPolledOutstanding, slot.bit, __ATOMIC_RELEASE);
-  hostWrite (0x58, slot.bit);
-  return kIOReturnSuccess;
+  const bool owner = hostRecoverOwner ();
+  if (!owner) IOLockLock (gSlotLock);
+  if (!gHost.down) hostWrite (0x20, kUfsIrqUtrcs);  // preserve error evidence
+  const bool clear = hostPolledSlotClearLocked (slot);
+  if (clear) {
+    __atomic_or_fetch (&gPolledOutstanding, hostPolledSlotBit (slot), __ATOMIC_RELEASE);
+    hostWrite (0x58, slot.bit);
+  }
+  if (!owner) IOLockUnlock (gSlotLock);
+  return clear ? kIOReturnSuccess : kIOReturnNotReady;
 }
 
 static IOReturn hostCompleteTransfer (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, int asyncStatus, uint32_t ocsVal, bool isLive,
@@ -283,10 +302,6 @@ static IOReturn hostCompleteTransfer (const UfsSlot &slot, uint32_t direction, u
     // The controller may still own this command's pages. Interrupt mode gets here only once a recovery failed; a polled command
     // other than the error handler's has no recovery behind it.
     if (live) *live = true;
-    if (!hostRecoverOwner ()) {
-      gHost.down = true;
-      gHost.ready = false;
-    }
     const IOReturn err = asyncStatus == kUfsAsyncTimeout ? kIOReturnTimeout : kIOReturnIOError;
     return recordTransport (err, *ocs);
   }
@@ -311,14 +326,32 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t direction, uint32_t dat
 {
   HardwareTransferPort port = { slot, deadline };
   UfsTransferPoll state;
-  UfsTransferEnd end = pollUfsTransfer (port, state);
-  if (end == UfsTransferEnd::Completed) __atomic_and_fetch (&gPolledOutstanding, ~slot.bit, __ATOMIC_RELEASE);
+  const bool owner = hostRecoverOwner ();
+  const uint32_t fatalMask = hostAhit ().fatalMask (owner);
+  UfsTransferEnd end = pollUfsTransfer (port, state, fatalMask);
+  const bool stillOwned = state.ocs == kUfsOcsInvalid;
+  if (!stillOwned) __atomic_and_fetch (&gPolledOutstanding, ~hostPolledSlotBit (slot), __ATOMIC_RELEASE);
+  const bool ue = state.interruptSeen & kUfsUicError;
+  if (end != UfsTransferEnd::Completed || ue) {
+    if (!owner) IOLockLock (gSlotLock);
+    UfsAhit &ahit = hostAhit ();
+    ahit.pending |= state.interruptSeen & fatalMask;
+    if (ue && hostCaptureUecdl (state.interruptSeen, true)) {
+      // Link failure and descriptor ownership are independent.
+      ahit.reject (UfsFault::Link);
+      end = UfsTransferEnd::Fatal;
+    } else if (end == UfsTransferEnd::Completed) ahit.forgetUecdl ();
+    if (!owner) {
+      if (end != UfsTransferEnd::Completed) hostFailLocked ();
+      IOLockUnlock (gSlotLock);
+    }
+  }
   gRootDiagnostic.polls = state.polls;
   gRootDiagnostic.dbSeen = state.doorbellSeen;
   gRootDiagnostic.isSeen = state.interruptSeen;
   const int asyncStatus = end == UfsTransferEnd::Completed ? kUfsAsyncOk
                         : end == UfsTransferEnd::Timeout ? kUfsAsyncTimeout : kUfsAsyncFatal;
-  return hostCompleteTransfer (slot, direction, dataBytes, asyncStatus, state.ocs, end != UfsTransferEnd::Completed, ocs, buffer, dataSynced, live);
+  return hostCompleteTransfer (slot, direction, dataBytes, asyncStatus, state.ocs, stillOwned, ocs, buffer, dataSynced, live);
 }
 
 static IOReturn hostSubmit (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint32_t *ocs,
@@ -344,19 +377,52 @@ static IOReturn hostSubmit (const UfsSlot &slot, uint32_t direction, uint32_t da
   return result != kIOReturnSuccess ? result : hostAwait (slot, direction, dataBytes, deadline, ocs, prds ? buffer : nullptr, dataSynced, live);
 }
 
-// A register state none of our commands explains: this free slot's doorbell still set, or a fatal status the interrupt has not taken.
-// The error handler resets the controller first (an interrupt-mode caller); the error handler's own command, the bring-up and the
-// polled mode fail the command instead. While a recovery runs another thread's slot is not checked: its command is held until the
-// reset is done.
+static bool hostSlotOwnedByPoll (const UfsSlot &slot)
+{
+  return (__atomic_load_n (&gPolledOutstanding, __ATOMIC_ACQUIRE) & hostPolledSlotBit (slot)) != 0;
+}
+
+static bool hostPolledSlotClearLocked (const UfsSlot &slot)
+{
+  UfsAhit &ahit = hostAhit ();
+  if (gHost.down || hostAsyncDown () || ahit.awaitingList || hostSlotOwnedByPoll (slot)) return false;
+  const bool owner = hostRecoverOwner ();
+  const bool busy = read32 (gHost.hc, 0x58) & slot.bit;
+  // Reset and wake control commands require a verified manual interval.
+  const uint32_t timer = owner ? read32 (gHost.hc, 0x18) : 0;
+  const uint32_t is = read32 (gHost.hc, 0x20);
+  const uint32_t pending = is & ahit.fatalMask (owner);
+  const bool paInit = (is & kUfsUicError) && hostCaptureUecdl (is, true);
+  const bool listLost = !ufsTransferListReady (read32 (gHost.hc, 0x30));
+  if (timer) hostUicFault (is, timer);
+  if (paInit || listLost) ahit.reject (UfsFault::Link);
+  if (!busy && !pending && !ahit.unsafe ()) return true;
+  ahit.pending |= pending;
+  gRootDiagnostic.isSeen = is;
+  recordTransport (busy ? kIOReturnBusy : kIOReturnIOError, kUfsOcsInvalid);
+  if (!owner) hostFailLocked ();
+  return false;
+}
+
+// A polled descriptor remains in use until completion or HCE stop. IRQ-mode faults go through the shared recovery owner.
 static bool hostSlotClear (const UfsSlot &slot)
 {
+  if (!hostInterruptMode ()) {
+    if (hostRecoverOwner ()) return hostPolledSlotClearLocked (slot);
+    if (!gSlotLock) return false;
+    IOLockLock (gSlotLock);
+    const bool clear = hostPolledSlotClearLocked (slot);
+    IOLockUnlock (gSlotLock);
+    return clear;
+  }
   for (bool recovered = false;; recovered = true) {
-    if (gHost.down || hostAsyncDown ()) return false;
-    if (hostAsyncRecovering () && !hostRecoverOwner ()) return true;
-    const bool busy = read32 (gHost.hc, 0x58) & slot.bit, fatal = read32 (gHost.hc, 0x20) & kUfsFatalStatus;
+    if (gHost.down || hostAsyncDown () || hostSlotOwnedByPoll (slot)) return false;
+    if (hostAsyncRecovering ()) return true;
+    const bool busy = read32 (gHost.hc, 0x58) & slot.bit;
+    const bool fatal = (read32 (gHost.hc, 0x20) & hostAhit ().fatalMask ()) || hostAhit ().unsafe ();
     if (!busy && !fatal) return true;
-    recordTransport (busy ? kIOReturnBusy : kIOReturnIOError, 15);
-    if (recovered || !hostInterruptMode () || !hostRecoverFault ("a free slot's doorbell or a fatal status before a command")) return false;
+    recordTransport (busy ? kIOReturnBusy : kIOReturnIOError, kUfsOcsInvalid);
+    if (recovered || !hostRecoverFault ("a free slot's doorbell or a fatal status before a command", slot.bit)) return false;
   }
 }
 
@@ -487,7 +553,7 @@ static IOReturn hostScsi (uint8_t lun, const uint8_t *cdb, unsigned cdbLength, b
 }
 
 // Query request: 0x03 READ ATTRIBUTE, 0x05 READ FLAG, 0x06 SET FLAG. Returns the value field.
-static IOReturn hostQueryOn (const UfsSlot &slot, uint8_t opcode, uint8_t idn, uint32_t *value)
+static IOReturn hostQueryOn (const UfsSlot &slot, uint8_t opcode, uint8_t idn, uint32_t *value, bool *live = nullptr)
 {
   if (!value || (opcode != 3 && opcode != 5 && opcode != 6)) return kIOReturnBadArgument;
   if (!hostClearUcd (slot)) return kIOReturnNotReady;
@@ -499,7 +565,7 @@ static IOReturn hostQueryOn (const UfsSlot &slot, uint8_t opcode, uint8_t idn, u
   ucd[12] = opcode;
   ucd[13] = idn;
   uint32_t ocs = 0xf;
-  IOReturn status = hostSubmit (slot, 0, 0, 200000, &ocs);
+  IOReturn status = hostSubmit (slot, 0, 0, 200000, &ocs, nullptr, 0, nullptr, false, live);
   if (status != kIOReturnSuccess) {
     return status;
   }
@@ -520,7 +586,6 @@ static IOReturn hostQueryRead (uint8_t opcode, uint8_t idn, uint32_t *value) { r
 // ---- Command slots ------------------------------------------------------------------------------------------------
 // UfsSlotPool manages the 31 normal data slots (0..30) and reserves slot 31 for the error handler's own commands.
 static UfsSlotPool gSlotPool;
-static IOLock *gSlotLock = nullptr;
 // With the pool empty, takers queue in arrival order and a freed slot goes straight to the oldest of them (no thread can be passed over).
 struct UfsSlotWaiter { UfsSlotWaiter *next; int slot; };
 static UfsSlotWaiter *gSlotWaitHead = nullptr, *gSlotWaitTail = nullptr;
@@ -528,45 +593,64 @@ static UfsSlotWaiter *gSlotWaitHead = nullptr, *gSlotWaitTail = nullptr;
 static bool gHostHeld = false;
 static uint64_t gHoldWaits = 0;
 
+static void hostFailLocked ()
+{
+  if (gHost.down) return;
+  gHost.down = true;
+  gHost.ready = false;
+  gHostHeld = true;
+  UfsSlotWaiter *waiter = gSlotWaitHead;
+  gSlotWaitHead = gSlotWaitTail = nullptr;
+  if (!gSlotLock) return;
+  IOLockWakeup (gSlotLock, &gHostHeld, false);
+  while (waiter) {
+    IOLockWakeup (gSlotLock, waiter, true);
+    waiter = waiter->next;
+  }
+}
+
 static void hostSlotsInit (unsigned count, IOLock *lock)
 {
   gSlotPool.init (count);
   gSlotLock = lock;
 }
 
-// Returns the slot to use; *pooled says whether it must be given back.
-static UfsSlot hostSlotTake (bool *pooled)
+static bool hostSlotTake (UfsSlot *slot)
 {
-  *pooled = false;
+  if (!gSlotLock) return false;
   IOLockLock (gSlotLock);
-  while (gHostHeld) {
+  while (gHostHeld && !gHost.down) {
     ++gHoldWaits;
     IOLockSleep (gSlotLock, &gHostHeld, THREAD_UNINT);
   }
-  unsigned index;
-  const int got = gSlotPool.tryAlloc (false);
-  if (got >= 0) {
-    index = static_cast<unsigned> (got);
-  } else {
+  if (!gHost.ready || gHost.down || hostAsyncDown ()) {
+    IOLockUnlock (gSlotLock);
+    return false;
+  }
+  int index = gSlotPool.tryAlloc (false);
+  if (index < 0) {
     ++gSlotPool.waits;
     UfsSlotWaiter waiter = { nullptr, -1 };
     if (gSlotWaitTail) gSlotWaitTail->next = &waiter; else gSlotWaitHead = &waiter;
     gSlotWaitTail = &waiter;
-    while (waiter.slot < 0) IOLockSleep (gSlotLock, &waiter, THREAD_UNINT);
-    index = static_cast<unsigned> (waiter.slot);
-    if (++gSlotPool.busy > gSlotPool.peak) gSlotPool.peak = gSlotPool.busy;
+    while (waiter.slot < 0 && !gHost.down) IOLockSleep (gSlotLock, &waiter, THREAD_UNINT);
+    index = waiter.slot;
+    if (index >= 0 && gHost.down) {
+      // The slot was handed off before the waiter could reacquire the lock.
+      gSlotPool.free (static_cast<unsigned> (index));
+      index = -1;
+    }
   }
+  if (index >= 0) *slot = ufsSlot (static_cast<unsigned> (index));
   IOLockUnlock (gSlotLock);
-  *pooled = true;
-  return ufsSlot (index);
+  return index >= 0;
 }
 
-static void hostSlotGive (const UfsSlot &slot, bool pooled)
+static void hostSlotGive (const UfsSlot &slot, bool live = false)
 {
-  if (!pooled) return;
+  if (live) return;
   IOLockLock (gSlotLock);
   if (UfsSlotWaiter *waiter = gSlotWaitHead) {
-    if (gSlotPool.busy) --gSlotPool.busy;
     gSlotWaitHead = waiter->next;
     if (!gSlotWaitHead) gSlotWaitTail = nullptr;
     waiter->slot = static_cast<int> (slot.index);
@@ -577,7 +661,7 @@ static void hostSlotGive (const UfsSlot &slot, bool pooled)
   IOLockUnlock (gSlotLock);
 }
 
-// The error handler's own slot: the reserved one, or slot 0 when there is only one (the handler saves and restores it).
+// The error handler uses the reserved slot where available; on single-slot hosts it binds a separate list.
 static UfsSlot hostRecoverySlot (void) { return ufsSlot (gSlotPool.count > 1 ? gSlotPool.recoverySlot : 0); }
 
 // A command the error handler's reset took back, before its second ring: only the OCS and the response are reset; the UPIU, the
@@ -595,14 +679,15 @@ static void hostPrepareRequeue (unsigned index)
   }
 }
 
-// Atomic non-blocking batch take of `wanted` normal slots; returns false if held, waiters exist, or < wanted free.
-static bool hostSlotTryTakeBatch (unsigned wanted, unsigned *outSlots)
+// As with the batch submit API, terminal failure is 0 and transient refusal is -1.
+static int hostSlotTryTakeBatch (unsigned wanted, unsigned *outSlots)
 {
-  if (!wanted) return false;
+  if (!gSlotLock) return 0;
   IOLockLock (gSlotLock);
-  const bool ok = !gHostHeld && !gSlotWaitHead && gSlotPool.tryAllocBatch (wanted, outSlots, false);
+  const int status = !gHost.ready || gHost.down || hostAsyncDown () ? 0 :
+    !gHostHeld && !gSlotWaitHead && gSlotPool.tryAllocBatch (wanted, outSlots, false) ? 1 : -1;
   IOLockUnlock (gSlotLock);
-  return ok;
+  return status;
 }
 
 // Per-slot PRDT storage (allocated once at start off kernel stack and out of kext __DATA;
@@ -612,6 +697,7 @@ static UfsPrd (*gSlotPrds)[kMaxPrds] = nullptr;
 // After a command that did not succeed (UfsAsyncQueue.h ufsRetryVerdict): true when it is sent again, after the queue delay for a BUSY.
 static bool hostRetry (IOReturn status, uint32_t scsi, bool live, unsigned *errors, uint64_t t0)
 {
+  if (gHost.down || hostAsyncDown ()) return false;
   const UfsRetry verdict = ufsRetryVerdict (status == kIOReturnNotReady && (scsi == 0x08 || scsi == 0x28),
                                             status == kIOReturnIOError, live, *errors, hostMicros (mach_absolute_time () - t0));
   if (verdict == UfsRetry::Busy) IOSleep (kUfsQueueDelayMs);
@@ -619,56 +705,22 @@ static bool hostRetry (IOReturn status, uint32_t scsi, bool live, unsigned *erro
   return verdict != UfsRetry::Final;
 }
 
-// The PRDT of a buffer for zero copy: its pages' DMA addresses (hostDmaAddress, supplied by the port; 0 = not reachable), adjacent
-// pages merged. 0 when the buffer does not qualify (not page aligned, a partial page, longer than kXferMax, an unreachable page, more
-// than kMaxPrds entries): the caller then uses the slot's data area.
-static unsigned hostBuildPrds (const void *buffer, uint64_t bytes, UfsPrd *prd)
-{
-  if (!gZeroCopy || (reinterpret_cast<uintptr_t> (buffer) & 4095) || !bytes || (bytes & 4095) || bytes > kXferMax) return 0;
-  unsigned count = 0;
-  for (uint64_t at = 0; at < bytes; at += 4096) {
-    const uint64_t address = hostDmaAddress (static_cast<const uint8_t *> (buffer) + at);
-    if (!address || (address & 4095)) return 0;
-    if (count && prd[count - 1].addr + prd[count - 1].bytes == address && prd[count - 1].bytes + 4096 <= kPrdMax) {
-      prd[count - 1].bytes += 4096;
-    } else {
-      if (count == kMaxPrds) return 0;
-      prd[count].addr = address; prd[count].bytes = 4096; ++count;
-    }
-  }
-  return count;
-}
-
-// Read `blocks` 4096-byte blocks of LUN `lun` starting at `lba` into dst: one command of up to kXferMax straight into dst when it
-// qualifies for zero copy, else commands of up to kDataMax through the slot's data area.
+// Borrowed buffers may be released on return, including when the controller still owns the slot's data area.
 static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
 {
-  if (!gHost.ready || !dst || !ufsRangeFitsRead10 (lba, blocks)) {
-    return kIOReturnBadArgument;
-  }
-  if (blocks > kXferMax / 4096) {
-    const uint32_t step = kXferMax / 4096;
-    for (uint32_t done = 0; done < blocks; done += step) {
-      const uint32_t chunk = blocks - done > step ? step : blocks - done;
-      IOReturn status = hostRead4k (lun, lba + done, chunk, static_cast<uint8_t *> (dst) + uint64_t (done) * 4096);
-      if (status != kIOReturnSuccess) return status;
-    }
-    return kIOReturnSuccess;
-  }
-  bool pooled;
-  const UfsSlot slot = hostSlotTake (&pooled);
-  UfsPrd *prd = gSlotPrds[slot.index];
-  const unsigned prds = hostBuildPrds (dst, uint64_t (blocks) * 4096, prd);
-  if (!prds && blocks > kDataMax / 4096) {
-    hostSlotGive (slot, pooled);
+  if (!dst || !ufsRangeFitsRead10 (lba, blocks)) return kIOReturnBadArgument;
+  if (blocks > kDataMax / 4096) {
     const uint32_t step = kDataMax / 4096;
-    for (uint32_t done = 0; done < blocks; done += step) {
+    for (uint32_t done = 0; done < blocks;) {
       const uint32_t chunk = blocks - done > step ? step : blocks - done;
       IOReturn status = hostRead4k (lun, lba + done, chunk, static_cast<uint8_t *> (dst) + uint64_t (done) * 4096);
       if (status != kIOReturnSuccess) return status;
+      done += chunk;
     }
     return kIOReturnSuccess;
   }
+  UfsSlot slot;
+  if (!hostSlotTake (&slot)) return kIOReturnNotReady;
   gRootDiagnostic.lba = lba;
   uint8_t cdb[10] = { 0x28, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
                       0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
@@ -677,14 +729,13 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
   bool live = false;
   unsigned errors = 0;
   for (const uint64_t t0 = mach_absolute_time ();;) {
-    status = hostScsiDir (slot, lun, cdb, 10, 2, blocks * 4096U, kUfsScsiTimeoutUs, &scsi, prds ? prd : nullptr, prds, prds ? dst : nullptr,
-                          false, &live);
+    status = hostScsiDir (slot, lun, cdb, 10, 2, blocks * 4096U, kUfsScsiTimeoutUs, &scsi, nullptr, 0, nullptr, false, &live);
     if (!hostRetry (status, scsi, live, &errors, t0)) break;
   }
-  if (status == kIOReturnSuccess && !prds) {
+  if (status == kIOReturnSuccess) {
     memcpy (dst, slot.data, blocks * 4096U);
   }
-  hostSlotGive (slot, pooled);
+  hostSlotGive (slot, live);
   return status;
 }
 
@@ -739,14 +790,14 @@ static IOReturn hostReadSegments (uint8_t lun, uint64_t lba, uint32_t blocks, Se
                                   uint64_t limit, bool *live = nullptr)
 {
   if (live) *live = false;
-  if (!gHost.ready || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096)
+  if (!ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096)
     return kIOReturnBadArgument;
-  bool pooled;
-  const UfsSlot slot = hostSlotTake (&pooled);
+  UfsSlot slot;
+  if (!hostSlotTake (&slot)) return kIOReturnNotReady;
   UfsPrd *prd = gSlotPrds[slot.index];
   const unsigned prds = hostPrdsFromSegments (segments, baseOffset, uint64_t (blocks) * 4096, prd, limit);
   if (!prds) {
-    hostSlotGive (slot, pooled);
+    hostSlotGive (slot);
     return kIOReturnIOError;
   }
   hostDmaCivacPhys (prd, prds);
@@ -764,7 +815,7 @@ static IOReturn hostReadSegments (uint8_t lun, uint64_t lba, uint32_t blocks, Se
   }
   if (live) *live = cmdLive;
   if (!cmdLive) hostDmaInvalPhys (prd, prds);
-  hostSlotGive (slot, pooled);
+  hostSlotGive (slot, cmdLive);
   return status;
 }
 
@@ -776,16 +827,11 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
   (void) lun; (void) lba; (void) blocks; (void) src; (void) fua;
   return kIOReturnNotWritable;
 #else
-  if (!gHost.ready || !src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 || lun != 0 ||
+  if (!src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 || lun != 0 ||
       !(gAllowedData.contains (lba, blocks) || gAllowedDiag.contains (lba, blocks))) {
     return kIOReturnBadArgument;
   }
-  bool pooled;
-  const UfsSlot slot = hostSlotTake (&pooled);
-  UfsPrd *prd = gSlotPrds[slot.index];
-  const unsigned prds = hostBuildPrds (src, uint64_t (blocks) * 4096, prd);
-  if (!prds && blocks > kDataMax / 4096) {
-    hostSlotGive (slot, pooled);
+  if (blocks > kDataMax / 4096) {
     for (uint32_t done = 0; done < blocks; done += kDataMax / 4096) {
       const uint32_t chunk = blocks - done > kDataMax / 4096 ? kDataMax / 4096 : blocks - done;
       IOReturn status = hostWrite4k (lun, lba + done, chunk, static_cast<const uint8_t *> (src) + uint64_t (done) * 4096, fua);
@@ -793,8 +839,10 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
     }
     return kIOReturnSuccess;
   }
+  UfsSlot slot;
+  if (!hostSlotTake (&slot)) return kIOReturnNotReady;
   gRootDiagnostic.lba = lba;
-  if (!prds) memcpy (slot.data, src, blocks * 4096U);
+  memcpy (slot.data, src, blocks * 4096U);
   uint8_t cdb[10] = { 0x2a, uint8_t (fua ? 0x08 : 0), uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
                       0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
   uint32_t scsi = 0;
@@ -802,11 +850,10 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
   bool live = false;
   unsigned errors = 0;
   for (const uint64_t t0 = mach_absolute_time ();;) {
-    status = hostScsiDir (slot, 0, cdb, 10, 1, blocks * 4096U, kUfsScsiTimeoutUs, &scsi, prds ? prd : nullptr, prds, prds ? src : nullptr,
-                          false, &live);
+    status = hostScsiDir (slot, 0, cdb, 10, 1, blocks * 4096U, kUfsScsiTimeoutUs, &scsi, nullptr, 0, nullptr, false, &live);
     if (!hostRetry (status, scsi, live, &errors, t0)) break;
   }
-  hostSlotGive (slot, pooled);
+  hostSlotGive (slot, live);
   return status;
 #endif
 }
@@ -816,10 +863,11 @@ static IOReturn hostQueryReadAttr (uint8_t idn, uint32_t *value)
 {
   if (!value) return kIOReturnBadArgument;
   if (!gHost.ready || gHost.down || hostAsyncDown ()) return kIOReturnNotReady;
-  bool pooled;
-  const UfsSlot slot = hostSlotTake (&pooled);
-  const IOReturn status = hostQueryOn (slot, 0x03, idn, value);
-  hostSlotGive (slot, pooled);
+  UfsSlot slot;
+  if (!hostSlotTake (&slot)) return kIOReturnNotReady;
+  bool live = false;
+  const IOReturn status = hostQueryOn (slot, 0x03, idn, value, &live);
+  hostSlotGive (slot, live);
   return status;
 }
 
@@ -836,12 +884,7 @@ static IOReturn hostWriteLun4Gpt4k (uint64_t lba, uint32_t blocks, const void *s
       !baldur_slot::lun4WriteAllowed (armed, gLun4GptRanges, lba, blocks)) {
     return kIOReturnNotWritable;
   }
-  bool pooled;
-  const UfsSlot slot = hostSlotTake (&pooled);
-  UfsPrd *prd = gSlotPrds[slot.index];
-  const unsigned prds = hostBuildPrds (src, uint64_t (blocks) * 4096, prd);
-  if (!prds && blocks > kDataMax / 4096) {
-    hostSlotGive (slot, pooled);
+  if (blocks > kDataMax / 4096) {
     for (uint32_t done = 0; done < blocks; done += kDataMax / 4096) {
       const uint32_t chunk = blocks - done > kDataMax / 4096 ? kDataMax / 4096 : blocks - done;
       IOReturn status = hostWriteLun4Gpt4k (lba + done, chunk, static_cast<const uint8_t *> (src) + uint64_t (done) * 4096);
@@ -849,8 +892,10 @@ static IOReturn hostWriteLun4Gpt4k (uint64_t lba, uint32_t blocks, const void *s
     }
     return kIOReturnSuccess;
   }
+  UfsSlot slot;
+  if (!hostSlotTake (&slot)) return kIOReturnNotReady;
   gRootDiagnostic.lba = lba;
-  if (!prds) memcpy (slot.data, src, blocks * 4096U);
+  memcpy (slot.data, src, blocks * 4096U);
   uint8_t cdb[10] = { 0x2a, 0x08, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
                       0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
   uint32_t scsi = 0;
@@ -858,17 +903,16 @@ static IOReturn hostWriteLun4Gpt4k (uint64_t lba, uint32_t blocks, const void *s
   bool live = false;
   unsigned errors = 0;
   for (const uint64_t t0 = mach_absolute_time ();;) {
-    status = hostScsiDir (slot, 4, cdb, 10, 1, blocks * 4096U, kUfsScsiTimeoutUs, &scsi, prds ? prd : nullptr, prds, prds ? src : nullptr,
-                          false, &live);
+    status = hostScsiDir (slot, 4, cdb, 10, 1, blocks * 4096U, kUfsScsiTimeoutUs, &scsi, nullptr, 0, nullptr, false, &live);
     if (!hostRetry (status, scsi, live, &errors, t0)) break;
   }
-  hostSlotGive (slot, pooled);
+  hostSlotGive (slot, live);
   return status;
 #endif
 }
 
 // SYNCHRONIZE CACHE(10) for `lun` on `slot` (based on lenzhang/UniXNU-xiaomipad8pro 223b22cc).
-static IOReturn hostSyncOn (const UfsSlot &slot, uint32_t timeoutUs = kUfsScsiTimeoutUs, uint8_t lun = 0)
+static IOReturn hostSyncOn (const UfsSlot &slot, uint32_t timeoutUs = kUfsScsiTimeoutUs, uint8_t lun = 0, bool *isLive = nullptr)
 {
   uint8_t cdb[10] = { 0x35 };
   uint32_t scsi = 0;
@@ -879,16 +923,18 @@ static IOReturn hostSyncOn (const UfsSlot &slot, uint32_t timeoutUs = kUfsScsiTi
     status = hostScsiDir (slot, lun, cdb, 10, 0, 0, timeoutUs, &scsi, nullptr, 0, nullptr, false, &live);
     if (!hostRetry (status, scsi, live, &errors, t0)) break;
   }
+  if (isLive) *isLive = live;
   return status;
 }
 
 static IOReturn hostSyncCacheLun (uint8_t lun)
 {
   if (!gHost.ready || gHost.down || hostAsyncDown ()) return kIOReturnNotReady;
-  bool pooled;
-  const UfsSlot slot = hostSlotTake (&pooled);
-  const IOReturn status = hostSyncOn (slot, kUfsScsiTimeoutUs, lun);
-  hostSlotGive (slot, pooled);
+  UfsSlot slot;
+  if (!hostSlotTake (&slot)) return kIOReturnNotReady;
+  bool live = false;
+  const IOReturn status = hostSyncOn (slot, kUfsScsiTimeoutUs, lun, &live);
+  hostSlotGive (slot, live);
   return status;
 }
 
@@ -904,7 +950,6 @@ using UfsStorePublicCb = void (*) (void *ctx, int ok, bool live);
 
 struct UfsAsyncStoreReq {
   UfsSlot slot;
-  bool pooled = false;
   bool write = false;
   bool fua = false;
   bool physPages = false;
@@ -923,7 +968,7 @@ static void hostStoreAsyncComplete (void *rawCtx, int asyncStatus, uint32_t ocsV
 
 static void hostStoreAsyncFinish (UfsAsyncStoreReq *req, IOReturn status, bool live)
 {
-  if (status == kIOReturnSuccess && !req->write && !req->physPages && !req->prds) {
+  if (status == kIOReturnSuccess && !req->write && !req->physPages) {
     memcpy (req->buffer, req->slot.data, req->dataBytes);
   }
   hostAccountStoreOp (req->write, req->storeT0);
@@ -931,25 +976,24 @@ static void hostStoreAsyncFinish (UfsAsyncStoreReq *req, IOReturn status, bool l
   UfsStorePublicCb cb = req->cb;
   void *ctx = req->ctx;
   const UfsSlot slot = req->slot;
-  const bool pooled = req->pooled;
-  hostSlotGive (slot, pooled);
+  hostSlotGive (slot, live);
   if (cb) cb (ctx, status == kIOReturnSuccess ? 1 : 0, live);
 }
 
 // The same command again on its slot (its PRDT rebuilt for a caller's buffer).
 static bool hostStoreAsyncReissue (UfsAsyncStoreReq *req)
 {
+  if (gHost.down || hostAsyncDown ()) return false;
   const uint32_t dir = req->write ? 1U : 2U;
   uint32_t scsi = 0xffff, ocs = 15;
-  UfsPrd *prd = gSlotPrds[req->slot.index];
-  unsigned prds = req->prds;
-  if (!req->physPages && prds) prds = hostBuildPrds (req->buffer, req->dataBytes, prd);
-  if ((req->prds && !prds) || hostScsiPrepare (req->slot, 0, req->cdb, 10, dir, req->dataBytes, prds, &scsi) != kIOReturnSuccess)
+  const unsigned prds = req->prds;
+  if (hostScsiPrepare (req->slot, 0, req->cdb, 10, dir, req->dataBytes, prds, &scsi) != kIOReturnSuccess)
     return false;
+  const UfsPrd *prd = prds ? gSlotPrds[req->slot.index] : nullptr;
   if (req->physPages && !req->write) hostDmaCivacPhys (prd, prds);
   uint64_t deadline = 0;
   return hostIssueAsync (req->slot, dir, req->dataBytes, kUfsScsiTimeoutUs, &deadline, &ocs, hostStoreAsyncComplete, req,
-                         prds ? prd : nullptr, prds, (!req->physPages && prds) ? req->buffer : nullptr, req->physPages) == kIOReturnSuccess;
+                         prd, prds, nullptr, req->physPages) == kIOReturnSuccess;
 }
 
 // A BUSY's queue delay has passed (hostRequeueLater).
@@ -965,7 +1009,7 @@ static void hostStoreAsyncComplete (void *rawCtx, int asyncStatus, uint32_t ocsV
   uint32_t ocs = 15;
   bool live = false;
   IOReturn status = hostCompleteTransfer (req->slot, dir, req->dataBytes, asyncStatus, ocsVal, isLive, &ocs,
-                                          (!req->physPages && req->prds) ? req->buffer : nullptr, req->physPages, &live);
+                                          nullptr, req->physPages, &live);
   if (!req->write && req->physPages && !live) {
     hostDmaInvalPhys (gSlotPrds[req->slot.index], req->prds);
   }
@@ -973,7 +1017,7 @@ static void hostStoreAsyncComplete (void *rawCtx, int asyncStatus, uint32_t ocsV
   if (status == kIOReturnSuccess) {
     status = hostScsiCheckResponse (req->slot, 0, req->dataBytes, &scsi);
   }
-  if (status != kIOReturnSuccess) {
+  if (status != kIOReturnSuccess && !gHost.down && !hostAsyncDown ()) {
     // Not in the delivery thread: a BUSY waits for its queue delay on the slot's own thread call.
     switch (ufsRetryVerdict (status == kIOReturnNotReady && (scsi == 0x08 || scsi == 0x28), status == kIOReturnIOError, live,
                              req->errors, hostMicros (mach_absolute_time () - req->storeT0))) {
@@ -1006,27 +1050,20 @@ static IOReturn hostStoreSubmitAsync (bool write, bool fua, uint64_t lba, uint32
     const uint64_t t0 = mach_absolute_time ();
     IOReturn status = write ? hostWrite4k (0, lba, blocks, buf, fua) : hostRead4k (0, lba, blocks, buf);
     hostAccountStoreOp (write, t0);
+    if (status == kIOReturnNotReady && (gHost.down || hostAsyncDown ())) return status;
     cb (ctx, status == kIOReturnSuccess ? 1 : 0, false);
     return kIOReturnSuccess;
   }
-  bool pooled = false;
-  const UfsSlot slot = hostSlotTake (&pooled);
-  UfsPrd *prd = gSlotPrds[slot.index];
-  const unsigned prds = hostBuildPrds (buf, dataBytes, prd);
-  // Single-command async requires zero-copy PRDs beyond kDataMax; report Unsupported so
-  // callers fall back to the chunked synchronous path instead of flagging a store error.
-  if (!prds && dataBytes > kDataMax) {
-    hostSlotGive (slot, pooled);
-    return kIOReturnUnsupported;
-  }
+  if (dataBytes > kDataMax) return kIOReturnUnsupported;  // callers use the chunked synchronous path
+  UfsSlot slot;
+  if (!hostSlotTake (&slot)) return kIOReturnNotReady;
   UfsAsyncStoreReq &req = gAsyncStoreReqs[slot.index];
   req.slot = slot;
-  req.pooled = pooled;
   req.write = write;
   req.fua = fua;
   req.physPages = false;
   req.dataBytes = dataBytes;
-  req.prds = prds;
+  req.prds = 0;
   req.buffer = buf;
   req.errors = 0;
   req.storeT0 = mach_absolute_time ();
@@ -1043,18 +1080,18 @@ static IOReturn hostStoreSubmitAsync (bool write, bool fua, uint64_t lba, uint32
   req.cdb[8] = static_cast<uint8_t> (blocks);
   req.cdb[9] = 0;
   gRootDiagnostic.lba = lba;
-  if (write && !prds) memcpy (slot.data, buf, dataBytes);
+  if (write) memcpy (slot.data, buf, dataBytes);
   uint32_t scsi = 0xffff, ocs = 15;
   uint64_t deadline = 0;
   hostCpuQosBegin ();
-  IOReturn status = hostScsiPrepare (slot, 0, req.cdb, 10, write ? 1U : 2U, dataBytes, prds, &scsi);
+  IOReturn status = hostScsiPrepare (slot, 0, req.cdb, 10, write ? 1U : 2U, dataBytes, 0, &scsi);
   if (status == kIOReturnSuccess) {
     status = hostIssueAsync (slot, write ? 1U : 2U, dataBytes, kUfsScsiTimeoutUs, &deadline, &ocs,
-                             hostStoreAsyncComplete, &req, prds ? prd : nullptr, prds, prds ? buf : nullptr);
+                             hostStoreAsyncComplete, &req);
   }
   if (status != kIOReturnSuccess) {
     hostCpuQosEnd ();
-    hostSlotGive (slot, pooled);
+    hostSlotGive (slot);
     return status;
   }
   return kIOReturnSuccess;
@@ -1081,13 +1118,14 @@ static int hostStoreSubmitPagesBatchAsync (bool write, bool fua, uint64_t baseLb
     if (!gAllowedData.contains (baseLba, totalBlocks)) return 0;
 #endif
   }
-  if (!hostInterruptMode () || !gDmaLimit) return -1;
+  if (!hostInterruptMode () || !gZeroCopy || !gDmaLimit) return -1;
   const uint32_t maxBlocks = kXferMax / 4096;
   const unsigned numCmds = (totalBlocks + maxBlocks - 1U) / maxBlocks;
   if (numCmds > kMaxBatchCmds) return -1;
 
   unsigned slotIdx[kMaxBatchCmds];
-  if (!hostSlotTryTakeBatch (numCmds, slotIdx)) return -1;
+  const int admitted = hostSlotTryTakeBatch (numCmds, slotIdx);
+  if (admitted <= 0) return admitted;
 
   unsigned prdCounts[kMaxBatchCmds];
   uint32_t chunkBlocks[kMaxBatchCmds];
@@ -1098,8 +1136,8 @@ static int hostStoreSubmitPagesBatchAsync (bool write, bool fua, uint64_t baseLb
     prdCounts[c] = hostPrdsFromSegments (segments, baseOffset + uint64_t (doneBlocks) * 4096,
                                          uint64_t (n) * 4096, gSlotPrds[slotIdx[c]], gDmaLimit);
     if (!prdCounts[c]) {
-      for (unsigned j = 0; j < numCmds; ++j) hostSlotGive (ufsSlot (slotIdx[j]), true);
-      return -1;
+      for (unsigned j = 0; j < numCmds; ++j) hostSlotGive (ufsSlot (slotIdx[j]));
+      return gHost.down || hostAsyncDown () ? 0 : -1;
     }
     doneBlocks += n;
   }
@@ -1119,7 +1157,6 @@ static int hostStoreSubmitPagesBatchAsync (bool write, bool fua, uint64_t baseLb
 
     UfsAsyncStoreReq &req = gAsyncStoreReqs[slot.index];
     req.slot = slot;
-    req.pooled = true;
     req.write = write;
     req.fua = fua;
     req.physPages = true;
@@ -1152,7 +1189,7 @@ static int hostStoreSubmitPagesBatchAsync (bool write, bool fua, uint64_t baseLb
     }
     if (status != kIOReturnSuccess) {
       hostCpuQosEnd ();
-      for (unsigned j = c; j < numCmds; ++j) hostSlotGive (ufsSlot (slotIdx[j]), true);
+      for (unsigned j = c; j < numCmds; ++j) hostSlotGive (ufsSlot (slotIdx[j]));
       return submitted;
     }
     ++submitted;
@@ -1172,9 +1209,9 @@ static IOReturn hostUnmap4k (uint64_t lba, uint32_t blocks, uint32_t *scsi)
   (void) lba; (void) blocks;
   return kIOReturnNotWritable;
 #else
-  if (!gHost.ready || !blocks) return kIOReturnBadArgument;
-  bool pooled;
-  const UfsSlot slot = hostSlotTake (&pooled);
+  if (!blocks) return kIOReturnBadArgument;
+  UfsSlot slot;
+  if (!hostSlotTake (&slot)) return kIOReturnNotReady;
   gRootDiagnostic.lba = lba;
   uint8_t cdb[10];
   ufsUnmapCommand (cdb, slot.data, lba, blocks);
@@ -1185,7 +1222,7 @@ static IOReturn hostUnmap4k (uint64_t lba, uint32_t blocks, uint32_t *scsi)
     status = hostScsiDir (slot, 0, cdb, 10, 1, kUfsUnmapListBytes, kUnmapTimeoutUs, scsi, nullptr, 0, nullptr, false, &live);
     if (!hostRetry (status, *scsi, live, &errors, t0)) break;
   }
-  hostSlotGive (slot, pooled);
+  hostSlotGive (slot, live);
   return status;
 #endif
 }
@@ -1198,9 +1235,9 @@ static IOReturn hostScsiReadShort (uint8_t lun, const uint8_t *cdb, unsigned cdb
 {
   *got = 0;
   *scsi = 0xffff;
-  if (!gHost.ready || !dst || !bytes || bytes > kDataMax || (bytes & 3)) return kIOReturnBadArgument;
-  bool pooled;
-  const UfsSlot slot = hostSlotTake (&pooled);
+  if (!dst || !bytes || bytes > kDataMax || (bytes & 3)) return kIOReturnBadArgument;
+  UfsSlot slot;
+  if (!hostSlotTake (&slot)) return kIOReturnNotReady;
   IOReturn status;
   bool live = false;
   unsigned errors = 0;
@@ -1210,7 +1247,7 @@ static IOReturn hostScsiReadShort (uint8_t lun, const uint8_t *cdb, unsigned cdb
   }
   if (status == kIOReturnSuccess) memcpy (dst, slot.data, *got);
   else *got = 0;
-  hostSlotGive (slot, pooled);
+  hostSlotGive (slot, live);
   return status;
 }
 #endif
@@ -1247,13 +1284,17 @@ static bool hostProbeSnoop (uint8_t *probe, uint64_t phys, const uint8_t *ref, c
     memset (probe, kFills[r % 3], 4096);
     ufsCoherentRelease ();
     const UfsPrd prd = { phys, 4096U };
-    bool pooled = false;
-    const UfsSlot slot = hostSlotTake (&pooled);
+    UfsSlot slot;
+    if (!hostSlotTake (&slot)) {
+      ok = false;
+      outcome = -12;
+      break;
+    }
     const uint8_t cdb[10] = { 0x28, 0, 0, 0, 0, static_cast<uint8_t> (gUfsProbeCommand ? 0 : 1), 0, 0, 1, 0 };
     uint32_t scsi = 0;
     bool live = false;
     const IOReturn st = hostScsiDir (slot, 0, cdb, 10, 2U, 4096U, 1000000U, &scsi, &prd, 1U, probe, false, &live);
-    hostSlotGive (slot, pooled);
+    hostSlotGive (slot, live);
     if (st != kIOReturnSuccess || scsi != 0 || live || faulted () || memcmp (probe, ref, 4096) != 0) {
       ok = false;
       outcome = -static_cast<int> (r + 1);
@@ -1261,7 +1302,7 @@ static bool hostProbeSnoop (uint8_t *probe, uint64_t phys, const uint8_t *ref, c
   }
   gUfsProbing = false;
   gUfsProbeCommand = false;
-  if (!ok) cacheCivac (probe, 4096);
+  if (!ok && !gHost.down) cacheCivac (probe, 4096);
   gUfsCoherent = ok && !gHost.down;
   if (!gUfsCoherent && outcome > 0) outcome = -12;
   if (outcomeOut) *outcomeOut = outcome;

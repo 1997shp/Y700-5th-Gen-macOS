@@ -122,7 +122,11 @@ static constexpr uint32_t kDiskBlocks = 64;
 static std::vector<uint8_t> gDisk (size_t (kDiskBlocks) * 4096U);
 static uint32_t gDoorbell = 0;
 static uint32_t gIsr = 0;
+static uint32_t gSimAhit = 0;
+static unsigned gAhitReadbacks = 0, gUicRuns = 0;
+static bool gClearRequested = false, gInjectLateExit = false, gAhitLocked = false;
 static uint32_t gCommandsRun = 0;
+static bool gExpectSlotDma = false;
 static uint32_t gForceCorruptRound = 0;  // 1-indexed command count to corrupt read data (0 = off)
 
 static uint32_t read32 (uintptr_t, unsigned offset);
@@ -145,6 +149,7 @@ static IOReturn recordTransport (IOReturn result, uint32_t ocs)
   return result;
 }
 static uint64_t gDmaLimit = 1ULL << 36;
+static UfsAhit &hostAhit () { static UfsAhit ahit; return ahit; }
 static bool hostInterruptMode (void) { return false; }
 static bool hostAsyncSubmit (const struct UfsSlot &, uint64_t, UfsAsyncCallback, void *) { return false; }
 static bool hostAsyncSubmitDirect (const struct UfsSlot &, uint64_t) { return false; }
@@ -152,7 +157,7 @@ static void hostAsyncWaitDirect (unsigned, int *, uint32_t *, bool *) {}
 static bool hostAsyncDown (void) { return false; }
 static bool hostAsyncRecovering (void) { return false; }
 static bool hostRecoverOwner (void) { return false; }
-static bool hostRecoverFault (const char *) { return false; }
+static bool hostRecoverFault (const char *, uint32_t) { return false; }
 static void hostRequeueLater (unsigned) {}
 static void hostCpuQosBegin (void) {}
 static void hostCpuQosEnd (void) {}
@@ -162,6 +167,12 @@ static void hostDmaCivacPhys (const struct UfsPrd *, unsigned) {}
 static void hostDmaInvalPhys (const struct UfsPrd *, unsigned) {}
 static unsigned storeMode (void) { return 2; }
 
+static void hostAhitLock () { assert (!gAhitLocked); gAhitLocked = true; }
+static void hostAhitUnlock () { assert (gAhitLocked); gAhitLocked = false; }
+static void hostPowerLog (const char *, ...) {}
+static void rootStage (const char *stage) { gRootDiagnostic.stage = stage; }
+
+#include "RootQueue.h"
 #include "RootCommands.h"
 
 static void executeUfsEntry (unsigned entry)
@@ -198,6 +209,7 @@ static void executeUfsEntry (unsigned entry)
   uint64_t done = 0;
   for (unsigned i = 0; i < prds; ++i) {
     const uint64_t pa = uint64_t (prdt[4 * i]) | (uint64_t (prdt[4 * i + 1]) << 32);
+    if (gExpectSlotDma) assert (pa == slot.dataPhys + done);
     const uint32_t bytes = prdt[4 * i + 3] + 1U;
     uint8_t *diskPtr = gDisk.data () + uint64_t (lba) * 4096U + done;
     if (cdb[0] == 0x28) {
@@ -218,7 +230,14 @@ static void executeUfsEntry (unsigned entry)
 
 static uint32_t read32 (uintptr_t, unsigned offset)
 {
+  if (offset == 0x00) return 1U << 23;
+  if (offset == 0x18) {
+    if (gClearRequested && ++gAhitReadbacks == 2 && gInjectLateExit) gIsr |= 0x20;
+    return gSimAhit;
+  }
   if (offset == 0x20) return gIsr;
+  if (offset == 0x30) return 0x0f;
+  if (offset == 0x98 || offset == 0x9c) return 0;
   assert (offset == 0x58);
   if (gDoorbell) {
     const unsigned entry = static_cast<unsigned> (__builtin_ctz (gDoorbell));
@@ -230,7 +249,11 @@ static uint32_t read32 (uintptr_t, unsigned offset)
 
 static void hostWrite (unsigned offset, uint32_t value)
 {
-  if (offset == 0x20) gIsr &= ~value;
+  if (offset == 0x18) {
+    gSimAhit = value;
+    gClearRequested = !value;
+  } else if (offset == 0x20) gIsr &= ~value;
+  else if (offset == 0x90) { ++gUicRuns; gIsr |= 0x400; }
   else if (offset == 0x58) {
     assert (!(gDoorbell & value));
     gDoorbell |= value;
@@ -249,9 +272,16 @@ static void resetModel (bool readsSnoop, bool writesSnoop, bool identicalLba01 =
   gUfsProbeCommand = false;
   gHost.ready = true;
   gHost.down = false;
+  gHostHeld = false;
+  gPolledOutstanding = 0;
   gDoorbell = 0;
   gIsr = 0;
+  gSimAhit = 0;
+  gAhitReadbacks = gUicRuns = 0;
+  gClearRequested = gInjectLateExit = false;
+  hostAhit () = {};
   gCommandsRun = 0;
+  gExpectSlotDma = false;
   gForceCorruptRound = 0;
   gCacheCleanCalls = gCacheCivacCalls = gCacheInvalCalls = 0;
   gCoherentReleaseCalls = gCoherentAcquireCalls = 0;
@@ -579,6 +609,37 @@ static void testProbeEdgeCases (void)
   assert (outcome == -10 && !gUfsCoherent);
 }
 
+static void testCoherentBorrowedIoUsesOwnedDma ()
+{
+  resetModel (true, true);
+  gUfsCoherent = true;
+  gZeroCopy = true;
+  gExpectSlotDma = true;
+
+  uint8_t *const borrowed = gCpu + (6U << 20);
+  assert (hostRead4k (0, 4, 1, borrowed) == kIOReturnSuccess);
+  assert (memcmp (borrowed, gDisk.data () + 4U * 4096U, 4096) == 0);
+  memset (borrowed, 0xa6, 4096);
+  assert (hostWrite4k (0, 5, 1, borrowed, true) == kIOReturnSuccess);
+  assert (memcmp (borrowed, gDisk.data () + 5U * 4096U, 4096) == 0);
+  assert (gCommandsRun == 2 && gSlotPool.isIdle ());
+}
+
+static void testTakeoverPreservesExitDuringDisarmReadback ()
+{
+  resetModel (false, false);
+  gSimAhit = ufsAhitEncode (5);
+  gIsr = 0x400;
+  gInjectLateExit = true;
+
+  const char *why = nullptr;
+  assert (!hostStartQueue (&why));
+  assert (why && strcmp (why, "auto hibernation disable") == 0);
+  assert (!gSimAhit && gAhitReadbacks == 2 && !gAhitLocked);
+  assert (gIsr == 0x420 && !gUicRuns && !gCommandsRun && !gDoorbell);
+  assert (hostAhit ().pending == 0x20 && hostAhit ().fault == UfsFault::Timer);
+}
+
 int main (void)
 {
   testFreeAsidSelection ();
@@ -586,6 +647,8 @@ int main (void)
   testBootArgOverride ();
   testTwoWayProbeQuadrants ();
   testProbeEdgeCases ();
+  testCoherentBorrowedIoUsesOwnedDma ();
+  testTakeoverPreservesExitDuringDisarmReadback ();
   std::puts ("PASS: ufs-coherent-dma (free ASID, Stage-1 CBAR/S2idle restore, 6-read two-way probe, native-ufs-coherent=0 fallback)");
   return 0;
 }
