@@ -139,6 +139,13 @@ clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-
   -framework AudioToolbox -framework CoreText \
   -Wl,-dead_strip -Wl,-adhoc_codesign \
   -o /work/y700-5th-macos/build/baldur-fw/userland/baldur-osk
+clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
+  -O2 -Wall -Wextra -Werror \
+  -I/work/y700-5th-macos/tools/baldur-pen \
+  /work/y700-5th-macos/tools/baldur-pen/baldur-pen-bridge.c \
+  -framework ApplicationServices -framework IOKit -framework CoreFoundation \
+  -Wl,-adhoc_codesign \
+  -o /work/y700-5th-macos/build/baldur-fw/userland/baldur-pen-bridge
 '
 ```
 

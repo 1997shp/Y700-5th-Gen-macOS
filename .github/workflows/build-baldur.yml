@@ -212,6 +212,13 @@ jobs:
                 -framework AudioToolbox -framework CoreText \
                 -Wl,-dead_strip -Wl,-adhoc_codesign \
                 -o /repo/build/baldur-fw/userland/baldur-osk
+              clang -target arm64-apple-macos15.0 -isysroot /inputs/MacOSX26.1.sdk -fuse-ld=lld \
+                -O2 -Wall -Wextra -Werror \
+                -I/repo/tools/baldur-pen \
+                /repo/tools/baldur-pen/baldur-pen-bridge.c \
+                -framework ApplicationServices -framework IOKit -framework CoreFoundation \
+                -Wl,-adhoc_codesign \
+                -o /repo/build/baldur-fw/userland/baldur-pen-bridge
             '
 
           python3 - "$OUTPUT_DIR" <<'PY'
@@ -224,12 +231,14 @@ jobs:
           machos = [
               root / "build/baldur-fw/metal-addon/GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal",
               out_dir / "utilities/install/System/Library/Video/Plug-Ins/BaldurVideoService.bundle/Contents/MacOS/BaldurVideoService",
+              out_dir / "utilities/install/usr/local/bin/baldur-pen",
               out_dir / "wifi/install/usr/local/libexec/wcn7860-firmware",
               out_dir / "wifi/install/usr/local/libexec/sm8750-wifi-controls",
               out_dir / "wifi/install/usr/local/libexec/sm8750-wifi-supplicant",
               out_dir / "wifi/install/usr/local/libexec/sm8750-wifi-join",
               root / "build/baldur-fw/userland/sm8750-rotated",
               root / "build/baldur-fw/userland/baldur-osk",
+              root / "build/baldur-fw/userland/baldur-pen-bridge",
           ]
           missing = [str(p) for p in machos if not p.is_file()]
           if missing:

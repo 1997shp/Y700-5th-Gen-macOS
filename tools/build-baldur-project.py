@@ -281,11 +281,12 @@ ensure_baldur_secure_token
 # Pre-seed ANSI keyboard types (40) so Keyboard Setup Assistant does not pop up for virtual/USB keyboards
 /usr/bin/defaults write /Library/Preferences/com.apple.keyboardtype keyboardtype -dict-add "1-1575-0" -int 40 "4106-14391-0" -int 40 "64009-13652-0" -int 40 2>/dev/null || :
 
-# Grant TCC Accessibility + PostEvent permissions to baldur-osk (TouchKeys) so virtual keyboard
-# auto-pops up on text input focus and injects Pinyin / Unicode text cleanly on first boot.
+# Grant TCC permissions to baldur-osk (TouchKeys) and baldur-pen-bridge (stylus pressure/tilt/BLE buttons)
+# so virtual keyboard and active stylus work immediately on first boot without TCC prompts.
 TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
 if [ -f "$TCC_DB" ] && [ -x /usr/bin/sqlite3 ]; then
     TCC_CHANGED=0
+    PEN_TCC_CHANGED=0
     for _svc in kTCCServiceAccessibility kTCCServicePostEvent; do
         HAS_PERM=$(/usr/bin/sqlite3 "$TCC_DB" "SELECT auth_value FROM access WHERE service='$_svc' AND client='/opt/baldur/libexec/baldur-osk';" 2>/dev/null || echo "")
         if [ "$HAS_PERM" != "2" ]; then
@@ -294,7 +295,32 @@ if [ -f "$TCC_DB" ] && [ -x /usr/bin/sqlite3 ]; then
             say "granted $_svc to baldur-osk"
         fi
     done
-    [ "$TCC_CHANGED" -eq 1 ] && /usr/bin/killall tccd 2>/dev/null || :
+    if [ -x /opt/baldur/libexec/baldur-pen-bridge ]; then
+        for _svc in kTCCServicePostEvent kTCCServiceListenEvent kTCCServiceAccessibility; do
+            HAS_PERM=$(/usr/bin/sqlite3 "$TCC_DB" "SELECT auth_value FROM access WHERE service='$_svc' AND client='/opt/baldur/libexec/baldur-pen-bridge';" 2>/dev/null || echo "")
+            if [ "$HAS_PERM" != "2" ]; then
+                /usr/bin/sqlite3 "$TCC_DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, flags) VALUES ('$_svc', '/opt/baldur/libexec/baldur-pen-bridge', 1, 2, 4, 1, 0);" 2>/dev/null || :
+                TCC_CHANGED=1
+                PEN_TCC_CHANGED=1
+                say "granted $_svc to baldur-pen-bridge"
+            fi
+        done
+    fi
+    if [ "$TCC_CHANGED" -eq 1 ]; then
+        /usr/bin/killall tccd 2>/dev/null || :
+        [ "$PEN_TCC_CHANGED" -eq 1 ] && /bin/launchctl kickstart -k system/org.baldur.pen-bridge 2>/dev/null || :
+    fi
+fi
+
+# Seed /etc/baldur-pen.conf (never overwrite user customization) and expose baldur-pen CLI
+if [ -f /opt/baldur/etc/baldur-pen.conf ] && [ ! -f /etc/baldur-pen.conf ]; then
+    /bin/cp -f /opt/baldur/etc/baldur-pen.conf /etc/baldur-pen.conf 2>/dev/null || :
+    /bin/chmod 0644 /etc/baldur-pen.conf 2>/dev/null || :
+    say "seeded /etc/baldur-pen.conf"
+fi
+if [ -x /opt/baldur/bin/baldur-pen ]; then
+    /bin/mkdir -p /usr/local/bin 2>/dev/null || :
+    /bin/ln -sf /opt/baldur/bin/baldur-pen /usr/local/bin/baldur-pen 2>/dev/null || :
 fi
 
 # AirDrop & Bluetooth settings (mirrors onepluspad-2pro-macos):
@@ -808,6 +834,8 @@ exit 0
     os.chmod(rot_plist, 0o644)
     add(rot_plist, "System/Library/LaunchAgents/org.baldur.sm8750-rotated.plist", 0o644)
     add(ROOT / "tools/baldur-osk/org.baldur.osk.plist", "System/Library/LaunchAgents/org.baldur.osk.plist", 0o644)
+    add(ROOT / "tools/baldur-pen/org.baldur.pen-bridge.plist", "System/Library/LaunchDaemons/org.baldur.pen-bridge.plist", 0o644)
+    add(ROOT / "tools/baldur-pen/baldur-pen.conf", "opt/baldur/etc/baldur-pen.conf", 0o644)
 
     # 13b. NativeMetal GUI session environment (match Apple Silicon: disable incomplete D24S8 so
     # Chromium/Electron/Skia apps such as QQ & Douyin use Depth32Float_Stencil8 instead of D24S8).
@@ -924,6 +952,14 @@ def main() -> None:
         *((wifi_install / "usr/local/libexec" / b, f"opt/baldur/libexec/{b}", 0o755) for b in wifi_bins),
         *((wifi_fw_dir / f, f"Library/Firmware/WCN7860/{f}", 0o644) for f in wifi_fw_names),
     ]
+    pen_bridge_bin = FW / "userland/baldur-pen-bridge"
+    if pen_bridge_bin.is_file():
+        base_files.append((pen_bridge_bin, "opt/baldur/libexec/baldur-pen-bridge", 0o755))
+    elif args.xnu_output:
+        raise SystemExit(f"Missing baldur-pen-bridge binary: {pen_bridge_bin}")
+    pen_cli_bin = xnu_output / "utilities/install/usr/local/bin/baldur-pen"
+    if pen_cli_bin.is_file():
+        base_files.append((pen_cli_bin, "opt/baldur/bin/baldur-pen", 0o755))
     project_mounts = [
         "System/Library/Extensions",
         "System/Library/LaunchDaemons",
