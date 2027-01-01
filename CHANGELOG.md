@@ -1,5 +1,27 @@
 # 更新日志 (Changelog)
 
+## [v0.3.3] - 2027-01-01
+
+> `v0.3.3` 修复 **外接 DisplayPort `kPrepare` stage 1 失败（#80）**，补齐 **DP / USB-C Host / UCSI 重启与关机清理链路（关联 #91）**，同步 **PR #41 AirPlay 4:2:0 接收端默认设置**，默认开启除摄像头外全部已验证硬件与功耗特性（UFS 自动休眠、面板真休眠、DP 10-bit RGB / 音频、GPU MINBW、自动亮度、microSD 读写、音频空闲静默、双马达触觉与后置 RGB 灯环），并新增可选 **NT36536 双击亮屏（`--with touch-dt2w`）**。全量 52 项 ASan/UBSan 宿主机单元测试与 `check-repo.sh` 已通过；日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### 外接 DisplayPort 与 USB-C 重启稳定性修复（#80 / #91）
+- **修复外接 DP `mode 0 format 0 failed at stage 1 (0xe00002d8, outcome 1)`（#80，`Sm8750Dp.cpp`、`BaldurDpEngine.h`、`BaldurDpMapping.h`、`dp_direct_smmu_host.cpp`）**：
+  - `BaldurKernelHal::readSmmuPte()` 对本驱动零拷贝 `directTable` 范围直接通过内核 VA 读取页表项（附 `dsb ld`），外部地址改用 `ml_phys_read_word_64()`，彻底解决 `IODeviceMemory::withRange()->map()` 在 XNU arm64 上映射托管 DRAM 页失败导致 Stage-1 SMMU 校验恒拒的问题；
+  - `prepareCandidate()` 尊重运行期 `machdep.baldur_dp_direct=0` 开关，并在 `setMode` 被拒时输出具体失败原因（`lastPrepareError()` / `proveDpMapping(..., &why)`），补充 `dp_direct_smmu_host.cpp` 回归测试。
+- **补齐关机与热重启 USB-C / DP / UCSI 清理路径（关联 #91，`Sm8750Dp.cpp`、`Sm8750UsbHost.cpp`、`BaldurPower.cpp`）**：
+  - `Sm8750Dp` 在 `kIOMessageSystemWillPowerOff` / `kIOMessageSystemWillRestart` 时执行 `forceDisconnect()`，关闭 DP/QMP PHY 并将底部口 FSA4480（`0x43`）SBU 开关恢复回 USB-only；
+  - `Sm8750UsbHost` 在关机/重启时静默释放 xHCI 并在 `kHaltRestartAction` 将 TLMM GPIO 30 HS mux 复位回底部口低电平；
+  - `BaldurPower` 新增关机/重启回调，停止轮询并下发 UCSI `SET_NOTIFICATION_ENABLE = 0`（`0x05`），对齐 Linux `ucsi_glink` shutdown 行为。
+
+### 默认启用已合入特性与 PR 链路补全（#8 / #17 / #41）
+- **同步 PR #41 AirPlay 4:2:0 默认配置（`tools/build-baldur-project.py`）**：在 `firstboot.sh` 幂等写入 `/Library/Preferences/com.apple.airplay receiverSupports444 = false`（不覆盖用户手动设置）。
+- **默认开启除摄像头外全部已验证特性（`tools/pack-baldur-esp.py`）**：
+  - 功耗与显示：`native-ufs-ahit=5`（#17 / PR #32，`--ufs-ahit 0` 可关）、`sm8750-dpu-panel=1`（#17 / PR #35，`--without panel-sleep` 可关）、`baldur-dp-rgb10=1`（#8 / PR #30，`--without dp-rgb10` 可关，自动回退 8-bit）、`baldur-dp-audio=1`（`--without dp-audio` 可关）、`gpu-minbw=1`（PR #37/#56，`--without gpu-minbw` 可关）；
+  - 外设与交互：`baldur-backlight-auto=1`（PR #48）、`baldur-sdhc-rw=1`（PR #49）、`baldur-audio-idle-quiesce=1`（PR #59）、`baldur-haptics=2`、`baldur-ring=2`（均支持 `--without <feature>` 单独关闭）；`baldur-camera=1` 仍保持默认关闭（`--with camera` 可选开启）。
+
+### 触控双击亮屏（可选）
+- **新增 NT36536 双击亮屏（DT2W）支持（`BaldurTouchDt2w.h`、`BaldurTouchWake.h`、`Nt36536.cpp`、`BaldurButtons.cpp`、`baldur-s2idle-touch-dt2w.patch`）**：支持息屏软静音双击及 S2idle 下经 SM8850 PDC pin 104（GIC INTID 647）与主机命令 `0x13` 手势包校验唤醒，附 32 次/休眠 IRQ 风暴保护及宿主单测（`dt2w_host.cpp`、`s2idle_pdc_host.cpp`），当前通过 `--with touch-dt2w` 可选开启。
+
 ## [v0.3.2] - 2027-01-01
 
 > `v0.3.2` 修复 **触控解锁（PIN / 手势）电源键息屏唤醒双重锁屏** 问题，并新增 **SHNGDATA v2 零拷贝尾部扩容与 APFS 在线自动扩容**（支持大分区 `macos` 卷开箱自动用满容量）。全量 49 项 ASan/UBSan 宿主机单元测试与仓库静态检查已通过；日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
