@@ -307,9 +307,17 @@ void testSmmuAllocationQuirksAndS2idle()
     baldur_display_smmu::Permit permit;
     CHECK(baldur_display_smmu::acquireRead(permit));
     DpMappingProof proof{};
-    CHECK(proveDpMapping(hal, permit, 0xee000000ull, 0xf0000000ull, proof));
+    const char *why = nullptr;
+    CHECK(proveDpMapping(hal, permit, 0xee000000ull, 0xf0000000ull, proof, &why));
     CHECK(proof.valid && proof.routes.exclusiveDisplayBank(77u));
-    CHECK(proveDpMapping(hal, permit, 0xfc800000ull, 0xff300000ull, proof));
+    CHECK(proveDpMapping(hal, permit, 0xfc800000ull, 0xff300000ull, proof, &why));
+    // Regression test for Issue #80: unreadable PTE in DRAM must fail cleanly with "smmu-pte-walk".
+    const uint64_t *savedWords = hal.tableWords;
+    hal.tableWords = nullptr;
+    why = nullptr;
+    CHECK(!proveDpMapping(hal, permit, 0xee000000ull, 0xf0000000ull, proof, &why));
+    CHECK(why != nullptr && strcmp(why, "smmu-pte-walk") == 0);
+    hal.tableWords = savedWords;
     baldur_display_smmu::release(permit);
 
     // 2. S2idle resume where SMMU state survived intact: fast verify + TLB flush, zero reprograms.

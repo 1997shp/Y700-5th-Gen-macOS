@@ -111,11 +111,13 @@ def main() -> None:
     ap.add_argument("--unique-chip-id", default="0000000042414C44")
     ap.add_argument("--reset-after", type=int, default=0, help="Auto-reset seconds (0 = continuous)")
     ap.add_argument("--with", dest="with_drivers", action="append", default=[],
-                    choices=("torch", "camera", "panel-sleep", "wifi-link", "ufs-suspend", "buttons-sleep", "wifi-sleepoff"),
-                    help="Turn on this opt-in driver or power feature, off by default (repeatable)")
-    ap.add_argument("--ufs-ahit", type=int, default=0,
-                    help="Opt-in UFS auto-hibernate idle timer in ms (native-ufs-ahit=MS, 1..100000; 0 = off)")
-    ap.add_argument("--without", action="append", default=[], choices=("sdhc", "gpu-ifpc", "boot-gui", "menu-memory"),
+                    choices=("torch", "camera", "panel-sleep", "wifi-link", "ufs-suspend", "buttons-sleep", "wifi-sleepoff", "touch-dt2w"),
+                    help="Turn on this opt-in driver or power feature (repeatable; panel-sleep is now enabled by default)")
+    ap.add_argument("--ufs-ahit", type=int, default=5,
+                    help="UFS auto-hibernate idle timer in ms (native-ufs-ahit=MS, 1..100000; default 5, 0 = off)")
+    ap.add_argument("--without", action="append", default=[],
+                    choices=("sdhc", "sdhc-rw", "gpu-ifpc", "gpu-minbw", "panel-sleep", "dp-rgb10", "dp-audio",
+                             "backlight-auto", "audio-idle-quiesce", "haptics", "ring", "boot-gui", "menu-memory"),
                     help="Disable a default feature (repeatable). boot-gui restores UniXNU. "
                          "menu-memory omits the TB323FU SDAM2 preference marker.")
     ap.add_argument("--trustcache", type=Path, default=None, help="Override trustcache path")
@@ -227,6 +229,7 @@ def main() -> None:
     with_set = set(args.with_drivers)
     buttons_sleep_val = 1 if "buttons-sleep" in with_set else 0
     wifi_sleepoff_val = 1 if "wifi-sleepoff" in with_set else 0
+    touch_dt2w_val = 1 if "touch-dt2w" in with_set else 0
 
     adt = board.setdefault("adt", {})
     adt.setdefault("root", {}).setdefault("string", {}).update({
@@ -257,7 +260,7 @@ def main() -> None:
                 " sm8750-wifi-phy=3 sm8750-wifi-sheng=0x7b"
                 " baldur-bt=1 sm8750-bt=1"
                 " sm8750-rtc=1 baldur-thermal=1 baldur-cpufreq=1"
-                f" baldur-cpuidle=1 baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep={buttons_sleep_val} sm8750-wifi-sleepoff={wifi_sleepoff_val}"
+                f" baldur-cpuidle=1 baldur-s2idle=1 baldur-s2idle-state=1 baldur-buttons-sleep={buttons_sleep_val} sm8750-wifi-sleepoff={wifi_sleepoff_val} baldur-touch-dt2w={touch_dt2w_val}"
                 " baldur-port-events=1 baldur-dp=4 native-gop-display-ext=1"
                 f" native-gop-display-ext-fb={EXT_DP_SCANOUT_BASE:#x}"
                 f" native-gop-display-ext-size={EXT_DP_SCANOUT_SIZE:#x}"
@@ -266,17 +269,24 @@ def main() -> None:
                 + "".join(f" {arg}" for name, arg in (
                     ("torch", "baldur-torch=2"),
                     ("camera", "baldur-camera=1"),
-                    ("panel-sleep", "sm8750-dpu-panel=1"),
                     ("wifi-link", "sm8750-wifi-link=2"),
                     ("ufs-suspend", "native-ufs-suspend=1"),
                 ) if name in with_set)
+                + ("" if "panel-sleep" in args.without else " sm8750-dpu-panel=1")
+                + ("" if "dp-rgb10" in args.without else " baldur-dp-rgb10=1")
+                + ("" if "dp-audio" in args.without else " baldur-dp-audio=1")
+                + ("" if "backlight-auto" in args.without else " baldur-backlight-auto=1")
+                + ("" if "audio-idle-quiesce" in args.without else " baldur-audio-idle-quiesce=1")
+                + ("" if "haptics" in args.without else " baldur-haptics=2")
+                + ("" if "ring" in args.without else " baldur-ring=2")
                 + (f" native-ufs-ahit={args.ufs_ahit}" if args.ufs_ahit > 0 else "")
-                + ("" if "sdhc" in args.without else " baldur-sdhc=1") +
+                + ("" if "sdhc" in args.without else (" baldur-sdhc=1" + ("" if "sdhc-rw" in args.without else " baldur-sdhc-rw=1"))) +
                 # The station dozes between beacons once idle (machdep.sm8750_wifi_ps switches it live).
                 " sm8750-wifi-ps=1"
                 + usb_mode_args
                 # The GMU takes the power off the GPU core between two frames, as Android's kernel lets it.
                 + ("" if "gpu-ifpc" in args.without else " gpu-ifpc=1")
+                + ("" if "gpu-minbw" in args.without else " gpu-minbw=1")
                 if project_image else ""
             )
         ),

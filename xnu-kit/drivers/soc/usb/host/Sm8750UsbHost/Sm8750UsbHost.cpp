@@ -3435,7 +3435,9 @@ IOReturn Sm8750UsbHost::sleepWakeEntry(void *, void *, UInt32 messageType, IOSer
   auto *pmNote = static_cast<IOPowerStateChangeNotification *>(messageArgument);
   HostPmCallbackAction act;
   switch (messageType) {
-    case kIOMessageSystemWillSleep: {
+    case kIOMessageSystemWillSleep:
+    case kIOMessageSystemWillPowerOff:
+    case kIOMessageSystemWillRestart: {
       IOLockLock(gBaldurPmLock);
       act = gBaldurPm.onWillSleep(pmNote ? pmNote->powerRef : nullptr);
       IOLockUnlock(gBaldurPmLock);
@@ -3475,6 +3477,7 @@ IOReturn Sm8750UsbHost::callPlatformFunction(const OSSymbol *functionName, bool 
   }
   if (functionName && functionName->isEqualTo(kHaltRestartAction)) {
     gTrace.mark(trace::kHalted);
+    if (gArgs.baldur && gMuxHigh) (void)baldurApplyMux(false);
     return kIOReturnSuccess;
   }
   return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);

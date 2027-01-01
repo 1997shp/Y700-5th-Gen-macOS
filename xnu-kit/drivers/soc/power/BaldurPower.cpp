@@ -22,6 +22,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/IOMessage.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
@@ -51,6 +52,9 @@ static bool portEvents;
 static unsigned chargeLimit;
 static bool inputSuspend;
 static bool pdStop;
+static bool shuttingDown;
+static bool shutdownUcsiCleared;
+static IONotifier *shutdownNotifier;
 static bool refreshNow;
 static uint64_t asleep;            // s2idle time; the charge model runs on awake time
 static IOPMDriverAssertionID awake; // held while the AP supervises a charge
@@ -687,11 +691,43 @@ static void standardCharge(uint64_t now) {
     }
 }
 
+static void sendUcsiDisableOnShutdown(const Sm8750ChargeContract &c) {
+    if (!runtime.channel || !c.linked || !c.version) return;
+    const unsigned bytes = sm8750_contract_buffer_size(c.version);
+    if (!bytes) return;
+    uint8_t out[SM8750_CONTRACT_REQUEST_MAX];
+    const uint32_t length = 12u + bytes + 4u;
+    bzero(out, length);
+    sm8750_contract_put32(out, SM8750_CONTRACT_OWNER);
+    sm8750_contract_put32(out + 4, 1u);
+    sm8750_contract_put32(out + 8, SM8750_CONTRACT_WRITE);
+    // UCSI SET_NOTIFICATION_ENABLE (0x05) with mask 0 (matches Linux ucsi_glink shutdown).
+    sm8750_contract_put32(out + 20, 0x05u);
+    (void)sm8750_adsp_send(runtime.channel, out, length);
+}
+
+static IOReturn shutdownCallback(void *, void *, UInt32 messageType, IOService *, void *, vm_size_t) {
+    if (messageType == kIOMessageSystemWillPowerOff || messageType == kIOMessageSystemWillRestart) {
+        __atomic_store_n(&shuttingDown, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&pdStop, true, __ATOMIC_RELEASE);
+        wakeWorker();
+    }
+    return kIOReturnSuccess;
+}
+
 static void pump(uint64_t now) {
     Session &s = session;
     PbmState &b = s.battery;
     Sm8750ChargeContract &c = s.contract;
     uint8_t bytes[SM8750_CONTRACT_REQUEST_MAX];
+    if (__atomic_load_n(&shuttingDown, __ATOMIC_ACQUIRE)) {
+        if (!shutdownUcsiCleared && (!baldurMode || baldurUcsi)) {
+            shutdownUcsiCleared = true;
+            sendUcsiDisableOnShutdown(c);
+            IOLog("BaldurPower: system restart/poweroff -> disabled UCSI notifications cleanly\n");
+        }
+        return;
+    }
     IOLockLock(runtime.lock);
     const bool recheck = pumpLink.recheck || refreshNow;
     const bool pumping = s.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running;
@@ -1238,6 +1274,7 @@ static bool start(IOService *service) {
     IOLockUnlock(runtime.lock);
     if (!ch) return false;
     __atomic_store_n(&snapshotLock, runtime.lock, __ATOMIC_RELEASE);
+    shutdownNotifier = registerSleepWakeInterest(shutdownCallback, service);
     wakePump();   // a pump that attached before this start hands its report over now
     wakePen();    // a pen charger that attached before this start reads readiness now
     usbcWake.notify();
@@ -1251,7 +1288,13 @@ class BaldurPower : public IOService {
 public:
     void stop(IOService *provider) override {
         // The worker returns to 5 V and drops its sleep assertion on its next decision.
-        __atomic_store_n(&baldurpower::pdStop, true, __ATOMIC_RELAXED);
+        __atomic_store_n(&baldurpower::shuttingDown, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&baldurpower::pdStop, true, __ATOMIC_RELEASE);
+        baldurpower::wakeWorker();
+        if (baldurpower::shutdownNotifier) {
+            baldurpower::shutdownNotifier->remove();
+            baldurpower::shutdownNotifier = nullptr;
+        }
         IOService::stop(provider);
     }
     IOReturn setProperties(OSObject *properties) override {

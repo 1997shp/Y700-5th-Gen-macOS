@@ -42,6 +42,7 @@
 
 extern "C" task_t kernel_task;
 extern "C" void flush_dcache64(addr64_t address, unsigned bytes, int physical);
+extern "C" unsigned int ml_phys_read_word_64(addr64_t paddr);
 // Shared QUP1 SE5 I2C GPIO 52/53 ownership word (BaldurSe5Bus.h; shared with BaldurRing).
 extern "C" volatile uint32_t baldur_se5_owner = 0;
 
@@ -192,6 +193,16 @@ struct BaldurKernelHal {
   BitI2c i2c;
   bool i2cReady = false;
   bool smmuReady = false;
+  const uint64_t *directTableVa = nullptr;
+  uint64_t directTablePa = 0;
+  uint64_t directTableBytes = 0;
+
+  void setDirectTableView(const uint64_t *va, uint64_t pa, uint64_t bytes)
+  {
+    directTableVa = va;
+    directTablePa = pa;
+    directTableBytes = bytes;
+  }
 
   bool init()
   {
@@ -221,6 +232,7 @@ struct BaldurKernelHal {
 
   void close()
   {
+    setDirectTableView(nullptr, 0, 0);
     i2cReady = false;
     smmuReady = false;
     sda.close();
@@ -265,21 +277,18 @@ struct BaldurKernelHal {
   bool readSmmuPte(uint64_t phys, uint64_t &desc) const
   {
     if ((phys & 7u) || phys > UINT64_MAX - 8u) return false;
-    IODeviceMemory *mem = IODeviceMemory::withRange(phys & ~4095ull, 4096u);
-    if (!mem) return false;
-    IOMemoryMap *m = mem->map();
-    mem->release();
-    if (!m) return false;
-    const auto vaAddr = m->getVirtualAddress();
-    if (!vaAddr) {
-      m->release();
-      return false;
+    if (directTableVa && directTableBytes && phys >= directTablePa &&
+        phys - directTablePa <= directTableBytes - 8u) {
+#if defined(__aarch64__)
+      __asm__ volatile("dsb ld" ::: "memory");
+#endif
+      desc = directTableVa[(phys - directTablePa) / 8u];
+      return true;
     }
-    const auto *va = reinterpret_cast<const volatile uint8_t *>(vaAddr);
-    const uint32_t off = uint32_t(phys & 4095u);
-    const uint32_t lo = mmioRd32(const_cast<volatile uint8_t *>(va), off);
-    const uint32_t hi = mmioRd32(const_cast<volatile uint8_t *>(va), off + 4u);
-    m->release();
+    // Managed DRAM pages cannot be reliably mapped through IODeviceMemory::withRange().
+    // Use XNU's physical-address word reader for external SMMU page-table walks.
+    const uint32_t lo = ml_phys_read_word_64(phys);
+    const uint32_t hi = ml_phys_read_word_64(phys + 4u);
     desc = uint64_t(lo) | (uint64_t(hi) << 32);
     return true;
   }
@@ -511,6 +520,8 @@ class Sm8750Dp : public IOService {
     bool kick = false;
     switch (messageType) {
       case kIOMessageSystemWillSleep:
+      case kIOMessageSystemWillPowerOff:
+      case kIOMessageSystemWillRestart:
         IOLockLock(self->queueLock);
         act = self->sleepPm.onWillSleep(pmNote ? pmNote->powerRef : nullptr, self->lastLinkActive);
         kick = act.kickWorker;
@@ -1055,7 +1066,10 @@ class Sm8750Dp : public IOService {
     engine.setScanoutConfig(scanCfg);
     if (baldurLevel >= 4u && !baldurTpg && directArg >= 1u) {
       if (initDirectTable()) {
+        hal.setDirectTableView(directTable.word, directTable.pa,
+                               uint64_t(baldur_dp_direct::kTablePages) * baldur_dp_direct::kPage);
         engine.setDirectTablePa(directTable.pa);
+        engine.setDirectEnabled(true);
         IOLog("Sm8750Dp(baldur): direct scan-out table at %#llx (%u x %u MiB windows, level=%u)\n",
               static_cast<unsigned long long>(directTable.pa),
               baldur_dp_direct::kWindows, baldur_dp_direct::kWindowBytes >> 20, directArg);
@@ -1260,7 +1274,15 @@ class Sm8750Dp : public IOService {
             IOLockUnlock(queueLock);
           }
         }
+        engine.setDirectEnabled(directLevel() >= 1u);
         const bool ok = engine.applyModeRequest(*req, reqLen, *ticket, ticketLen, portQueue);
+        if (!ok) {
+          IOLog("Sm8750Dp(baldur): setMode rejected op=%u idx=%u fmt=%u gen=%u(cur=%u) why=%s direct=%u(active=%u bank=%u why=%s)\n",
+                req->operation, req->modeIndex, req->format, req->generation, engine.generation(),
+                engine.lastPrepareError() ? engine.lastPrepareError() : "unknown",
+                directLevel(), engine.directSmmu().active() ? 1u : 0u, engine.directSmmu().bank,
+                engine.directSmmu().why ? engine.directSmmu().why : "ok");
+        }
         bool needDrain = false;
         if (!engine.busy()) {
           IOLockLock(queueLock);
@@ -1625,6 +1647,7 @@ class Sm8750Dp : public IOService {
       IOFreeData(directPages, baldur_dp_direct::kPagesPerWindow * sizeof(uint64_t));
       directPages = nullptr;
     }
+    hal.setDirectTableView(nullptr, 0, 0);
     if (directTableMem) {
       directTableMem->complete();
       directTableMem->release();

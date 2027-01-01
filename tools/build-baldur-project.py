@@ -306,6 +306,12 @@ _airdrop_pref=/Library/Preferences/com.apple.Sharing
 _music_pref=/Library/Preferences/com.apple.Music
 /usr/bin/defaults read "$_music_pref" noHLS >/dev/null 2>&1 || \
     {{ /usr/bin/defaults write "$_music_pref" noHLS -bool true 2>/dev/null && say "set Music noHLS=true"; }}
+# AirPlay receiver: advertise 4:2:0 only (Iris VPU rejects HEVC 4:4:4 with -12910).
+# Do NOT set AVConfBasedMirroringReceiverAllowAllDevices=false here: macOS 27 senders
+# hide receivers whose /info lacks hasUDPMirroringSupport.
+_airplay_pref=/Library/Preferences/com.apple.airplay
+/usr/bin/defaults read "$_airplay_pref" receiverSupports444 >/dev/null 2>&1 || \
+    {{ /usr/bin/defaults write "$_airplay_pref" receiverSupports444 -bool false 2>/dev/null && say "set AirPlay receiverSupports444=false"; }}
 # Pre-create NMAdrenoMetal AIR shader cache with sticky world-writable perms so both _windowserver
 # (UID 88) and console user apps (UID 501) can populate air-v3 subdirectories without EACCES.
 /bin/mkdir -p /private/var/tmp/NMAdrenoMetal.cache/air-v3 2>/dev/null || :

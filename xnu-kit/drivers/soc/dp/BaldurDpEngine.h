@@ -284,7 +284,9 @@ class BaldurDpEngine {
   void setMaxWidth(uint32_t maxW) { maxWidth_ = maxW; }
   void setScanoutConfig(const ScanoutConfig &cfg) { scanout_ = cfg; }
   void setDirectTablePa(uint64_t pa) { directTablePa_ = pa; }
+  void setDirectEnabled(bool enabled) { directEnabled_ = enabled; }
   void markDirectSmmuNeedsVerify() { directNeedReverify_ = true; }
+  const char *lastPrepareError() const { return lastPrepareError_; }
   void setAudioMode(DpAudioMode mode) { sound_.mode = mode; }
   void setAudioSink(const DpSoundSink &sink) { sound_.sink = sink; }
   EngineLevel level() const { return level_; }
@@ -405,19 +407,41 @@ class BaldurDpEngine {
     using namespace baldurdp;
     using Stage = ModeTransaction::Stage;
     if (!validMessage(&req, length) || ticketLength != sizeof(ticket) || !ownerMatches(req.ownerId) ||
-        req.generation != generation_ || req.modeIndex >= modes_.count || req.format > kRgb10) return false;
+        req.generation != generation_ || req.modeIndex >= modes_.count || req.format > kRgb10) {
+      if (req.operation == kPrepare) {
+        lastPrepareError_ = !validMessage(&req, length) ? "bad-msg"
+                          : ticketLength != sizeof(ticket) ? "bad-ticket-len"
+                          : !ownerMatches(req.ownerId) ? "owner-mismatch"
+                          : req.generation != generation_ ? "gen-mismatch"
+                          : req.modeIndex >= modes_.count ? "mode-oob"
+                                                          : "bad-format";
+      }
+      return false;
+    }
     const auto &mode = modes_.modes[req.modeIndex];
     const auto format = DpPixelFormat(req.format);
     if (req.operation == kPrepare) {
       const uint32_t seq = events.sequence();
       if (busy() || ticket.serviceId || ticket.ownerId || ticket.generation || ticket.serial ||
           ticket.eventSequence || ticket.flags || !events.permits(seq) || !hotplug_.hasTrainedLink() ||
-          !linkPowered_ || quarantined_ || !(allowedFormats(mode) & dpFormatMask(format))) return false;
+          !linkPowered_ || quarantined_ || !(allowedFormats(mode) & dpFormatMask(format))) {
+        lastPrepareError_ = busy() ? "busy"
+                          : (ticket.serviceId || ticket.ownerId || ticket.generation || ticket.serial ||
+                             ticket.eventSequence || ticket.flags) ? "dirty-ticket"
+                          : !events.permits(seq) ? "event-pending"
+                          : !hotplug_.hasTrainedLink() ? "untrained"
+                          : !linkPowered_ ? "link-down"
+                          : quarantined_ ? "quarantined"
+                                         : "format-disallowed";
+        return false;
+      }
       ScanoutPlan candidate{};
       if (!prepareCandidate(mode, format, candidate) || !events.permits(seq)) {
+        if (!events.permits(seq)) lastPrepareError_ = "event-raced";
         if (!dpuActive_) releaseMapping();
         return false;
       }
+      lastPrepareError_ = "ok";
       previous_ = {plan_, activeModeIndex_, dpuActive_};
       const bool keep = sameSink() && content_.mode.horizontal.active == mode.horizontal.active &&
                         content_.mode.vertical.active == mode.vertical.active;
@@ -1063,11 +1087,29 @@ class BaldurDpEngine {
   bool validateMapping(const ScanoutPlan &plan, DpMappingProof &out)
   {
     using namespace baldur_display_smmu;
-    if (quarantined_ || !accessible()) return false;
-    if (permit_.kind == Permit::Kind::none && !acquireRead(permit_)) return false;
-    if (!proveDpMapping(*hal_, permit_, plan.fb.fbIova, uint64_t(plan.fb.fbIova) + plan.bytes, out)) return false;
-    for (const auto &entry : out.routes.streams)
-      if (entry.bank.fsr & kSmmuFsrFaults) return false;
+    if (quarantined_) {
+      lastPrepareError_ = "smmu-quarantined";
+      return false;
+    }
+    if (!accessible()) {
+      lastPrepareError_ = "mdss-inaccessible";
+      return false;
+    }
+    if (permit_.kind == Permit::Kind::none && !acquireRead(permit_)) {
+      lastPrepareError_ = "smmu-permit-busy";
+      return false;
+    }
+    const char *why = "smmu-prove";
+    if (!proveDpMapping(*hal_, permit_, plan.fb.fbIova, uint64_t(plan.fb.fbIova) + plan.bytes, out, &why)) {
+      lastPrepareError_ = why ? why : "smmu-prove";
+      return false;
+    }
+    for (const auto &entry : out.routes.streams) {
+      if (entry.bank.fsr & kSmmuFsrFaults) {
+        lastPrepareError_ = "smmu-fsr-fault";
+        return false;
+      }
+    }
     return true;
   }
 
@@ -1155,17 +1197,28 @@ class BaldurDpEngine {
 
   bool prepareCandidate(const DpExternalTiming &mode, DpPixelFormat format, ScanoutPlan &next)
   {
-    if (directTablePa_ && !useTpg()) (void)ensureDirectSmmu();
+    if (directEnabled_ && directTablePa_ && !useTpg()) (void)ensureDirectSmmu();
     DpStreamParameters stream{};
     DpMappingProof proof{};
-    return computeDpStream(mode, activeLink_, format, false, liveMdpClock(), stream) &&
-           makePlan(mode, format, stream.dualLm, scanoutFor(mode), true, next) &&
-           validateMapping(next, proof) && routeAvailable(*hal_, dpuActive_ ? &plan_ : nullptr, next);
+    if (!computeDpStream(mode, activeLink_, format, false, liveMdpClock(), stream)) {
+      lastPrepareError_ = "stream-params";
+      return false;
+    }
+    if (!makePlan(mode, format, stream.dualLm, scanoutFor(mode), true, next)) {
+      lastPrepareError_ = "make-plan";
+      return false;
+    }
+    if (!validateMapping(next, proof)) return false;
+    if (!routeAvailable(*hal_, dpuActive_ ? &plan_ : nullptr, next)) {
+      lastPrepareError_ = "route-busy";
+      return false;
+    }
+    return true;
   }
 
   bool prepareScanout(const DpExternalTiming &mode, DpPixelFormat format, bool dual)
   {
-    if (directTablePa_ && !useTpg()) (void)ensureDirectSmmu();
+    if (directEnabled_ && directTablePa_ && !useTpg()) (void)ensureDirectSmmu();
     ScanoutPlan next{};
     if (!makePlan(mode, format, dual, scanout_, registeredSource_, next) ||
         !validateMapping(next, mapping_)) return false;
@@ -2722,6 +2775,8 @@ class BaldurDpEngine {
   bool directScanActive_ = false, directNeedReverify_ = false;
   uint32_t directIova_ = 0, directStride_ = 0, directFaults_ = 0;
   uint64_t directTablePa_ = 0;
+  bool directEnabled_ = true;
+  const char *lastPrepareError_ = "ok";
   BaldurDpSmmu directSmmu_{};
   DpSoundController sound_{};
   uint32_t serviceId_ = 0, serial_ = 0;
