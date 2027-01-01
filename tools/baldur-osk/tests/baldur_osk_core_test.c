@@ -54,12 +54,31 @@ static void testPhysicalKeyboardClassifier(void) {
         0x046d, 0xc52b, 0x01, 0x06, 1, true, "USB", "USB Receiver", ""
     };
     assert(baldur_is_physical_external_keyboard(&logiCombo));
+    logiCombo.bootProtocol = 0;
+    assert(baldur_is_physical_external_keyboard(&logiCombo));
+
+    BaldurHidKeyboardInfo mouseReceiver = gamingMouseMacro;
+    mouseReceiver.product = "USB Receiver";
+    assert(!baldur_is_physical_external_keyboard(&mouseReceiver));
+    mouseReceiver.product = "Wireless Keyboard and Mouse Combo";
+    assert(baldur_is_physical_external_keyboard(&mouseReceiver));
 
     // 8. Real Bluetooth / BLE keyboard -> MUST count!
     BaldurHidKeyboardInfo btKbd = {
         0x05ac, 0x029c, 0x01, 0x06, -1, false, "Bluetooth Low Energy", "Magic Keyboard", ""
     };
     assert(baldur_is_physical_external_keyboard(&btKbd));
+    btKbd.hasMouseSiblingOnSameLocation = true;
+    btKbd.product = "Bluetooth Keyboard and Trackpad";
+    assert(baldur_is_physical_external_keyboard(&btKbd));
+
+    // M585/M590 shares a descriptor across keyboard and mouse collections (OnePlus #831).
+    BaldurHidKeyboardInfo btMouse = {
+        0x046d, 0xb01b, 0x01, 0x06, -1, false, "Bluetooth Low Energy", "M585/M590", ""
+    };
+    assert(!baldur_is_physical_external_keyboard(&btMouse));
+    btMouse.transport = "Bluetooth";
+    assert(!baldur_is_physical_external_keyboard(&btMouse));
 
     // 9. BLE Stylus / Pencil -> MUST be excluded!
     BaldurHidKeyboardInfo pen = {
@@ -72,6 +91,598 @@ static void testPhysicalKeyboardClassifier(void) {
         0x046d, 0xb034, 0x01, 0x02, 2, false, "USB", "MX Master", ""
     };
     assert(!baldur_is_physical_external_keyboard(&mouse));
+    mouse.primaryUsage = 0x06;
+    assert(!baldur_is_physical_external_keyboard(&mouse));
+}
+
+static const uint8_t keyboardLEDs[] = {
+    0x05, 0x08, 0x09, 0x02, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x91, 0x02,
+    0x75, 0x07, 0x95, 0x01, 0x91, 0x01,
+};
+
+static void testMouseMacroReportDescriptor(void) {
+    // Keyboard first, followed by a mouse application collection. The keyboard can
+    // emit letter usages for macros, with no LED output (OnePlus #831).
+    const uint8_t keyboardAndMouse[] = {
+        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01, // Keyboard application
+        0x05, 0x07, 0x19, 0x00, 0x29, 0xa4, 0x15, 0x00, 0x26, 0xa4, 0x00,
+        0x75, 0x08, 0x95, 0x06, 0x81, 0x00, 0xc0,
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x02, // Mouse application
+        0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xc0,
+    };
+    assert(baldur_hid_report_is_mouse_macro(keyboardAndMouse, sizeof(keyboardAndMouse)));
+    BaldurHidKeyboardInfo composite = {0, 0, 1, 6, -1, false, "Bluetooth Low Energy", NULL, NULL};
+    assert(!baldur_is_physical_external_keyboard_with_report(&composite, keyboardAndMouse, sizeof(keyboardAndMouse)));
+    assert(baldur_is_physical_external_keyboard(&composite));
+    assert(!baldur_hid_report_is_mouse_macro(keyboardAndMouse, sizeof(keyboardAndMouse) - 1));
+    enum { keyboardEnd = 25 }; // Offset of the keyboard End Collection item.
+    assert(!baldur_hid_report_is_mouse_macro(keyboardAndMouse, keyboardEnd + 1));
+    assert(!baldur_hid_report_is_mouse_macro(NULL, 0));
+
+    BaldurHidKeyboardInfo usbMacro = composite;
+    usbMacro.transport = "USB";
+    usbMacro.bootProtocol = 0;
+    assert(baldur_hid_should_read_keyboard_report(&usbMacro));
+    assert(!baldur_is_physical_external_keyboard_with_report(&usbMacro, keyboardAndMouse, sizeof(keyboardAndMouse)));
+    assert(baldur_is_physical_external_keyboard_with_report(&usbMacro, keyboardAndMouse, sizeof(keyboardAndMouse) - 1));
+    assert(baldur_is_physical_external_keyboard(&usbMacro));
+
+    uint8_t macroWithLEDs[sizeof(keyboardAndMouse) + sizeof(keyboardLEDs)];
+    memcpy(macroWithLEDs, keyboardAndMouse, keyboardEnd);
+    memcpy(macroWithLEDs + keyboardEnd, keyboardLEDs, sizeof(keyboardLEDs));
+    memcpy(macroWithLEDs + keyboardEnd + sizeof(keyboardLEDs), keyboardAndMouse + keyboardEnd,
+           sizeof(keyboardAndMouse) - keyboardEnd);
+    assert(baldur_hid_report_is_mouse_macro(macroWithLEDs, sizeof(macroWithLEDs)));
+    assert(!baldur_is_physical_external_keyboard_with_report(&composite, macroWithLEDs, sizeof(macroWithLEDs)));
+    assert(!baldur_is_physical_external_keyboard_with_report(&usbMacro, macroWithLEDs, sizeof(macroWithLEDs)));
+
+    const uint8_t sparseKeyboard[] = {
+        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01,
+        0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x08, 0x81, 0x02, // Modifiers
+        0x09, 0x04, 0x09, 0x05, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02, // A and B only
+        0x75, 0x06, 0x95, 0x01, 0x81, 0x01,
+    };
+    uint8_t sparseWithLEDs[sizeof(sparseKeyboard) + sizeof(keyboardLEDs) + sizeof(keyboardAndMouse) - keyboardEnd];
+    memcpy(sparseWithLEDs, sparseKeyboard, sizeof(sparseKeyboard));
+    memcpy(sparseWithLEDs + sizeof(sparseKeyboard), keyboardLEDs, sizeof(keyboardLEDs));
+    memcpy(sparseWithLEDs + sizeof(sparseKeyboard) + sizeof(keyboardLEDs), keyboardAndMouse + keyboardEnd,
+           sizeof(keyboardAndMouse) - keyboardEnd);
+    assert(baldur_hid_report_is_mouse_macro(sparseWithLEDs, sizeof(sparseWithLEDs)));
+    assert(!baldur_is_physical_external_keyboard_with_report(&composite, sparseWithLEDs, sizeof(sparseWithLEDs)));
+    composite.transport = "Bluetooth";
+    assert(!baldur_is_physical_external_keyboard_with_report(&composite, sparseWithLEDs, sizeof(sparseWithLEDs)));
+}
+
+static void testKeyboardPointerReportDescriptor(void) {
+    // LED-less ZMK-style keyboard reports with the standard eight modifier bits.
+    const uint8_t keyboard[] = {
+        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01,
+        0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+        0x75, 0x08, 0x95, 0x01, 0x81, 0x01, // Reserved byte
+    };
+    const uint8_t keyInputs[][14] = {
+        {0x19, 0x00, 0x29, 0x65, 0x15, 0x00, 0x25, 0x65, 0x75, 0x08, 0x95, 0x06, 0x81, 0x00}, // Key array
+        {0x19, 0x00, 0x29, 0x73, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x74, 0x81, 0x02}, // NKRO bitmap
+    };
+    const uint8_t pointer[] = {
+        0xc0, // End the keyboard application.
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x02, // Mouse application
+        0x09, 0x01, 0xa1, 0x00, // Physical pointer collection
+        0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x03, 0x81, 0x02, 0x75, 0x05, 0x95, 0x01, 0x81, 0x01,
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7f,
+        0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xc0, 0xc0,
+    };
+    BaldurHidKeyboardInfo toucan = {0, 0, 1, 6, -1, false, "Bluetooth Low Energy", "Toucan", NULL};
+    BaldurHidKeyboardInfo usbKeyboard = {0, 0, 1, 6, 0, false, "USB", NULL, NULL};
+    BaldurHidKeyboardInfo logitech = {0x046d, 0xb01b, 1, 6, -1, false, "Bluetooth Low Energy", "M585/M590", NULL};
+    uint8_t report[sizeof(keyboard) + sizeof(keyInputs[0]) + sizeof(pointer)];
+    uint8_t reportWithLEDs[sizeof(report) + sizeof(keyboardLEDs)];
+    size_t keyboardSize = sizeof(keyboard) + sizeof(keyInputs[0]);
+    memcpy(report, keyboard, sizeof(keyboard));
+    memcpy(report + keyboardSize, pointer, sizeof(pointer));
+    memcpy(reportWithLEDs + keyboardSize, keyboardLEDs, sizeof(keyboardLEDs));
+    memcpy(reportWithLEDs + keyboardSize + sizeof(keyboardLEDs), pointer, sizeof(pointer));
+    for (size_t i = 0; i < sizeof(keyInputs) / sizeof(keyInputs[0]); ++i) {
+        memcpy(report + sizeof(keyboard), keyInputs[i], sizeof(keyInputs[i]));
+        assert(!baldur_hid_report_is_mouse_macro(report, sizeof(report)));
+        assert(baldur_is_physical_external_keyboard_with_report(&toucan, report, sizeof(report)));
+        assert(baldur_is_physical_external_keyboard_with_report(&usbKeyboard, report, sizeof(report)));
+        assert(!baldur_is_physical_external_keyboard_with_report(&logitech, report, sizeof(report)));
+        memcpy(reportWithLEDs, report, keyboardSize);
+        assert(baldur_hid_report_traits(reportWithLEDs, sizeof(reportWithLEDs)).typingKeyboardWithLEDs);
+        assert(baldur_is_physical_external_keyboard_with_report(&toucan, reportWithLEDs, sizeof(reportWithLEDs)));
+        assert(baldur_is_physical_external_keyboard_with_report(&usbKeyboard, reportWithLEDs, sizeof(reportWithLEDs)));
+        assert(!baldur_is_physical_external_keyboard_with_report(&logitech, reportWithLEDs, sizeof(reportWithLEDs)));
+    }
+}
+
+static void testUsbReceiverReportDescriptor(void) {
+    // The receiver's keyboard interface is non-boot and its mouse is a separate IOKit device.
+    const uint8_t keyboard[] = {
+        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01, // Keyboard application, report ID 1
+        0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x08, 0x81, 0x02, // Eight modifier bits
+        0x75, 0x08, 0x95, 0x01, 0x81, 0x01, // Reserved byte
+        0x19, 0x00, 0x29, 0x65, 0x15, 0x00, 0x25, 0x65,
+        0x75, 0x08, 0x95, 0x06, 0x81, 0x00, // Six-key array
+    };
+    const uint8_t leds[] = {
+        0x05, 0x08, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x03, 0x91, 0x02, // Num Lock, Caps Lock, Scroll Lock
+        0x75, 0x05, 0x95, 0x01, 0x91, 0x01, 0xc0,
+    };
+    const uint8_t sparseMacro[] = {
+        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01,
+        0x05, 0x07, 0x09, 0x04, 0x09, 0x05, 0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x02, 0x81, 0x02, // Two keys for programmable mouse buttons
+        0x75, 0x06, 0x95, 0x01, 0x81, 0x01,
+    };
+    const uint8_t arrayKeyboard[] = {
+        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01,
+        0x05, 0x07, 0x19, 0x00, 0x29, 0xe7, 0x15, 0x00, 0x26, 0xe7, 0x00,
+        0x75, 0x08, 0x95, 0x06, 0x81, 0x00, // One array for ordinary keys and modifiers
+    };
+    BaldurHidKeyboardInfo receiver = {0x3938, 0x1031, 1, 6, 0, true, "USB", "USB Receiver", NULL};
+    uint8_t report[sizeof(keyboard) + sizeof(leds)];
+    memcpy(report, keyboard, sizeof(keyboard));
+    memcpy(report + sizeof(keyboard), leds, sizeof(leds));
+    assert(baldur_hid_should_read_keyboard_report(&receiver));
+    assert(baldur_is_physical_external_keyboard_with_report(&receiver, report, sizeof(report)));
+    report[sizeof(keyboard) - 11] = 0xe7; // Usage Maximum includes modifiers, but their bits are reported separately.
+    assert(baldur_is_physical_external_keyboard_with_report(&receiver, report, sizeof(report)));
+    report[sizeof(keyboard) - 11] = 0x65;
+    receiver.bootProtocol = -1;
+    assert(baldur_is_physical_external_keyboard_with_report(&receiver, report, sizeof(report)));
+
+    for (size_t length = 0; length < sizeof(report); ++length) {
+        assert(!baldur_is_physical_external_keyboard_with_report(&receiver, report, length));
+    }
+    receiver.primaryUsage = kBaldurHidUsageMouse;
+    assert(!baldur_is_physical_external_keyboard_with_report(&receiver, report, sizeof(report)));
+    receiver.primaryUsage = kBaldurHidUsageKeyboard;
+    receiver.bootProtocol = 2;
+    assert(!baldur_is_physical_external_keyboard_with_report(&receiver, report, sizeof(report)));
+    receiver.bootProtocol = 0;
+
+    report[sizeof(keyboard) - 5] = 0x01; // A one-bit Array selector cannot address the key range.
+    assert(!baldur_is_physical_external_keyboard_with_report(&receiver, report, sizeof(report)));
+    report[sizeof(keyboard) - 5] = 0x08;
+    report[sizeof(keyboard) - 1] = 0x02; // Six Variable fields cannot carry the full declared range.
+    assert(!baldur_is_physical_external_keyboard_with_report(&receiver, report, sizeof(report)));
+    report[sizeof(keyboard) - 1] = 0x00;
+    report[sizeof(keyboard)] = 0xc0;
+    assert(!baldur_is_physical_external_keyboard_with_report(&receiver, report, sizeof(keyboard) + 1));
+
+    const size_t applicationHeaderLength = 8;
+    uint8_t separateLEDApplication[sizeof(keyboard) + 1 + applicationHeaderLength + sizeof(leds)];
+    memcpy(separateLEDApplication, report, sizeof(keyboard) + 1);
+    memcpy(separateLEDApplication + sizeof(keyboard) + 1, keyboard, applicationHeaderLength);
+    separateLEDApplication[sizeof(keyboard) + applicationHeaderLength] = 0x02; // Report ID 2
+    memcpy(separateLEDApplication + sizeof(keyboard) + 1 + applicationHeaderLength, leds, sizeof(leds));
+    assert(!baldur_is_physical_external_keyboard_with_report(&receiver, separateLEDApplication,
+                                                             sizeof(separateLEDApplication)));
+
+    memcpy(report, sparseMacro, sizeof(sparseMacro));
+    memcpy(report + sizeof(sparseMacro), leds, sizeof(leds));
+    assert(!baldur_is_physical_external_keyboard_with_report(&receiver, report, sizeof(sparseMacro) + sizeof(leds)));
+    memcpy(report + applicationHeaderLength, leds, sizeof(leds));
+    assert(!baldur_is_physical_external_keyboard_with_report(&receiver, report, applicationHeaderLength + sizeof(leds)));
+
+    uint8_t arrayReport[sizeof(arrayKeyboard) + sizeof(leds)];
+    memcpy(arrayReport, arrayKeyboard, sizeof(arrayKeyboard));
+    memcpy(arrayReport + sizeof(arrayKeyboard), leds, sizeof(leds));
+    assert(baldur_is_physical_external_keyboard_with_report(&receiver, arrayReport, sizeof(arrayReport)));
+    arrayReport[sizeof(arrayKeyboard) - 8] = 0x65; // Letters remain reachable, but this report has no modifier bits.
+    assert(!baldur_is_physical_external_keyboard_with_report(&receiver, arrayReport, sizeof(arrayReport)));
+    arrayReport[sizeof(arrayKeyboard) - 8] = 0x01; // Logical Maximum 1 makes the wide usage list unreachable.
+    assert(!baldur_is_physical_external_keyboard_with_report(&receiver, arrayReport, sizeof(arrayReport)));
+}
+
+static void testFocusElementOwnership(void) {
+    const int32_t ownerPID = 101;
+    const int32_t remotePID = 202;
+    const int32_t oskPID = 303;
+    assert(baldur_osk_focus_belongs_to_owner(ownerPID, ownerPID, oskPID, true));
+    assert(baldur_osk_focus_belongs_to_owner(ownerPID, ownerPID, oskPID, false));
+    assert(baldur_osk_focus_belongs_to_owner(ownerPID, remotePID, oskPID, true));
+    assert(!baldur_osk_focus_belongs_to_owner(ownerPID, remotePID, oskPID, false));
+    assert(!baldur_osk_focus_belongs_to_owner(ownerPID, oskPID, oskPID, true));
+    assert(!baldur_osk_focus_belongs_to_owner(ownerPID, oskPID, oskPID, false));
+    assert(!baldur_osk_focus_belongs_to_owner(oskPID, oskPID, oskPID, false));
+    assert(!baldur_osk_focus_belongs_to_owner(oskPID, remotePID, oskPID, true));
+    assert(!baldur_osk_focus_belongs_to_owner(0, remotePID, oskPID, true));
+    assert(!baldur_osk_focus_belongs_to_owner(-1, remotePID, oskPID, true));
+    assert(!baldur_osk_focus_belongs_to_owner(ownerPID, 0, oskPID, true));
+    assert(!baldur_osk_focus_belongs_to_owner(ownerPID, -1, oskPID, true));
+}
+
+static void testFocusAndDismissal(void) {
+    BaldurOskState state = {0};
+    BaldurOskGuards guards = { .automaticEnabled = true };
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(baldur_osk_should_read_focus(&state));
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusNonText, 101, 1, false) == kBaldurOskNoChange);
+    assert(!state.visible && state.focusPID == 0);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    assert(state.visible && state.focusPID == 101);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 101, 1, false) == kBaldurOskNoChange);
+    assert(state.visible && state.focusPID == 101);
+
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    // A moved element compares equal. A transient failure times out before element equality is available.
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, true) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 101, 1, false) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, true) == kBaldurOskNoChange);
+    assert(!state.visible && state.dismissed && state.focusPID == 101);
+
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 202, 1, true) == kBaldurOskShow);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 101, 1, false) == kBaldurOskNoChange);
+    assert(!state.dismissed && state.focusPID == 0);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusNonText, 101, 1, false) == kBaldurOskHide);
+    assert(state.focusPID == 0 && !state.dismissed);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, true) == kBaldurOskShow);
+
+    assert(baldur_osk_manual_show(&state) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusNonText, 101, 1, false) == kBaldurOskNoChange);
+    assert(state.visible && state.visibility == kBaldurOskManual);
+}
+
+static void testDismissalAfterFocusQueryTimeout(void) {
+    BaldurOskState state = {.guards = {.automaticEnabled = true}};
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    baldur_osk_await_dismissal_confirmation(&state, 101, 1);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    // No notification and no element identity from either the confirmation or the next poll.
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 101, 1, false) == kBaldurOskNoChange);
+    assert(!state.pendingDismissalPID && !state.pendingDismissalGeneration);
+    assert(state.dismissed && !state.visible && state.focusPID == 101);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 101, 1, false) == kBaldurOskNoChange);
+
+    // Recover directly on B in the same application. Only the first poll should show the keyboard.
+    BaldurOskState onB = state;
+    assert(baldur_osk_apply_focus(&onB, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    assert(onB.visible && !onB.dismissed);
+    assert(baldur_osk_apply_focus(&onB, kBaldurOskFocusText, 101, 1, true) == kBaldurOskNoChange);
+
+    // Recovering on A instead must preserve its dismissal.
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, true) == kBaldurOskNoChange);
+    assert(!state.visible && state.dismissed && state.focusPID == 101);
+}
+
+static void testDismissalBeforeFocusResolution(void) {
+    BaldurOskState state = {.guards = {.automaticEnabled = true}};
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    // B's focus notification arrived before dismissal, but AX has not identified B yet.
+    state.unresolvedFocusEvent = true;
+    baldur_osk_await_dismissal_confirmation(&state, 101, 1);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    assert(!state.visible && state.dismissed);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 101, 1, false) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 101, 1, false) == kBaldurOskNoChange);
+    assert(state.pendingDismissalPID == 101 && state.pendingDismissalGeneration == 1 && !state.visible);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskNoChange);
+    assert(!state.pendingDismissalPID && !state.pendingDismissalGeneration && state.dismissed && !state.visible);
+    assert(!state.unresolvedFocusEvent);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, true) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+}
+
+static void testDismissalBoundBeforeClassification(void) {
+    BaldurOskState state = {.guards = {.automaticEnabled = true}};
+    assert(baldur_osk_manual_show(&state) == kBaldurOskShow);
+    baldur_osk_await_dismissal_confirmation(&state, 101, 1);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    assert(!state.focusPID && !state.dismissed);
+
+    // The confirmation resolves the element's identity before its classification is available.
+    assert(baldur_osk_bind_pending_dismissal(&state, 101, 1));
+    assert(!state.pendingDismissalPID && !state.pendingDismissalGeneration);
+    assert(state.focusPID == 101 && state.dismissed && !state.visible);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 101, 1, false) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, true) == kBaldurOskNoChange);
+    assert(state.dismissed && !state.visible);
+
+    // An unavailable confirmation for a new element binds the dismissal before the next field appears.
+    baldur_osk_await_dismissal_confirmation(&state, 101, 1);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskNoChange);
+    assert(baldur_osk_bind_pending_dismissal(&state, 101, 1));
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 101, 1, false) == kBaldurOskNoChange);
+    assert(!baldur_osk_bind_pending_dismissal(&state, 101, 1));
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    assert(state.visible && !state.dismissed);
+}
+
+static void testPendingDismissalGeneration(void) {
+    BaldurOskState state = {.guards = {.automaticEnabled = true}};
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    baldur_osk_await_dismissal_confirmation(&state, 101, 1);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 2, false) == kBaldurOskShow);
+    assert(!state.pendingDismissalPID && !state.pendingDismissalGeneration && !state.dismissed);
+
+    baldur_osk_await_dismissal_confirmation(&state, 101, 2);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    assert(!baldur_osk_bind_pending_dismissal(&state, 101, 1));
+    assert(!baldur_osk_bind_pending_dismissal(&state, 202, 2));
+    assert(state.pendingDismissalPID == 101 && state.pendingDismissalGeneration == 2);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 101, 3, false) == kBaldurOskNoChange);
+    assert(!state.pendingDismissalPID && !state.pendingDismissalGeneration);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 3, true) == kBaldurOskNoChange);
+    assert(state.dismissed && !state.visible);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 3, false) == kBaldurOskShow);
+}
+
+static void testPendingDismissalCancellation(void) {
+    BaldurOskState state = {.guards = {.automaticEnabled = true}};
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    baldur_osk_await_dismissal_confirmation(&state, 101, 1);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    baldur_osk_cancel_pending_dismissal(&state); // A newer focus event supersedes the confirmation.
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, true) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+
+    baldur_osk_await_dismissal_confirmation(&state, 101, 1);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusNonText, 101, 1, false) == kBaldurOskNoChange);
+    assert(!state.pendingDismissalPID && !state.pendingDismissalGeneration && !state.dismissed);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+
+    baldur_osk_await_dismissal_confirmation(&state, 101, 1);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    assert(baldur_osk_change_focus_owner(&state, 0) == kBaldurOskNoChange);
+    assert(!state.pendingDismissalPID && !state.pendingDismissalGeneration && state.dismissed);
+    baldur_osk_await_dismissal_confirmation(&state, 101, 1);
+    assert(baldur_osk_change_focus_owner(&state, 202) == kBaldurOskNoChange);
+    assert(!state.pendingDismissalPID && !state.pendingDismissalGeneration && !state.dismissed);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 202, 2, false) == kBaldurOskShow);
+
+    baldur_osk_await_dismissal_confirmation(&state, 202, 2);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    assert(baldur_osk_manual_show(&state) == kBaldurOskShow);
+    assert(!state.pendingDismissalPID && !state.pendingDismissalGeneration);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 202, 2, false) == kBaldurOskNoChange);
+    assert(state.visible && !state.dismissed);
+}
+
+static void testPendingDismissalWithExternalKeyboard(void) {
+    BaldurOskGuards guards = {.automaticEnabled = true};
+    BaldurOskState state = {.guards = guards};
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    baldur_osk_await_dismissal_confirmation(&state, 101, 1);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+
+    guards.externalKeyboard = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(!state.pendingDismissalPID && !state.pendingDismissalGeneration && state.dismissed);
+    assert(!baldur_osk_bind_pending_dismissal(&state, 101, 1));
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskNoChange);
+
+    guards.externalKeyboard = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 2, false) == kBaldurOskShow);
+    assert(state.visible && !state.dismissed);
+}
+
+static void testFocusOwnerChanges(void) {
+    BaldurOskState state = {0};
+    BaldurOskGuards guards = { .automaticEnabled = true };
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    assert(baldur_osk_change_focus_owner(&state, 0) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 101, 1, false) == kBaldurOskNoChange);
+    assert(state.visible && state.focusPID == 101);
+    assert(baldur_osk_change_focus_owner(&state, 202) == kBaldurOskHide);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 202, 1, false) == kBaldurOskNoChange);
+    assert(!state.visible && !state.focusPID);
+
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 202, 1, false) == kBaldurOskShow);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    assert(baldur_osk_change_focus_owner(&state, 0) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 202, 1, true) == kBaldurOskNoChange);
+    assert(state.dismissed && state.focusPID == 202);
+    assert(baldur_osk_change_focus_owner(&state, 101) == kBaldurOskNoChange);
+    assert(!state.dismissed && !state.focusPID);
+
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    assert(baldur_osk_manual_show(&state) == kBaldurOskNoChange);
+    assert(baldur_osk_change_focus_owner(&state, 202) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 202, 1, false) == kBaldurOskNoChange);
+    assert(state.visible && state.visibility == kBaldurOskManual);
+}
+
+static void testSecureInputWithoutAx(void) {
+    BaldurOskState state = {0};
+    BaldurOskGuards guards = { .automaticEnabled = true };
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 101, 1, false) == kBaldurOskNoChange);
+    guards.secureInput = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskShow);
+    assert(state.visible && state.visibility == kBaldurOskSecureInput);
+    assert(!baldur_osk_should_read_focus(&state));
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskNoChange);
+    assert(state.focusPID == 0);
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    guards.secureInput = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskHide);
+    assert(baldur_osk_should_read_focus(&state));
+
+    guards.secureInput = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskShow);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    guards.secureInput = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    guards.secureInput = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    guards.secureInput = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(state.visible && state.visibility == kBaldurOskTextFocus);
+
+    // Secure input may rise before the password prompt takes activation.
+    guards.secureInput = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(baldur_osk_change_focus_owner(&state, 202) == kBaldurOskNoChange);
+    assert(state.visible && state.visibility == kBaldurOskSecureInput && !state.focusPID);
+    guards.secureInput = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskHide);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    guards.secureInput = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskShow);
+    guards.secureInput = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskHide);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, true) == kBaldurOskNoChange);
+    assert(state.dismissed && !state.visible);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+
+    guards.displayAsleep = true;
+    guards.secureInput = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskHide);
+    guards.displayAsleep = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskShow);
+    assert(!baldur_osk_should_read_focus(&state));
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    guards.displayAsleep = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    guards.displayAsleep = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+
+    guards.secureInput = false;
+    guards.systemLocked = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskShow);
+    guards.secureInput = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(state.visibility == kBaldurOskNativeLock);
+    guards.systemLocked = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(state.visible && state.visibility == kBaldurOskSecureInput);
+    guards.secureInput = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskHide);
+
+    guards.externalKeyboard = true;
+    guards.secureInput = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    guards.externalKeyboard = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskShow);
+    assert(!baldur_osk_should_read_focus(&state));
+    assert(baldur_osk_change_focus_owner(&state, 202) == kBaldurOskNoChange);
+    assert(state.visible && !state.focusPID && state.visibility == kBaldurOskSecureInput);
+    assert(baldur_osk_manual_show(&state) == kBaldurOskNoChange);
+    guards.secureInput = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(state.visible && state.visibility == kBaldurOskManual);
+}
+
+static void testLockAndDisplayGuards(void) {
+    BaldurOskState state = {0};
+    BaldurOskGuards guards = { .externalKeyboard = true, .automaticEnabled = true };
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusUnavailable, 101, 1, false) == kBaldurOskNoChange);
+
+    guards.systemLocked = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskShow);
+    assert(state.visible && state.visibility == kBaldurOskNativeLock && !baldur_osk_should_read_focus(&state));
+    assert(baldur_osk_manual_dismiss(&state) == kBaldurOskHide);
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskShow);
+    guards.displayAsleep = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskHide);
+    assert(baldur_osk_manual_show(&state) == kBaldurOskNoChange);
+    assert(!baldur_osk_should_read_focus(&state));
+    guards.displayAsleep = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskShow);
+    guards.systemLocked = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskHide);
+
+    guards.externalKeyboard = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+    guards.touchLocked = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskHide);
+    assert(baldur_osk_manual_show(&state) == kBaldurOskNoChange);
+    assert(!baldur_osk_should_read_focus(&state));
+    guards.touchLocked = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(baldur_osk_should_read_focus(&state));
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, true) == kBaldurOskShow);
+}
+
+static void testExternalKeyboardVisibility(void) {
+    BaldurOskState state = {0};
+    BaldurOskGuards guards = { .automaticEnabled = true };
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, false) == kBaldurOskShow);
+
+    guards.externalKeyboard = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskHide);
+    assert(!baldur_osk_should_read_focus(&state));
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, true) == kBaldurOskNoChange);
+    guards.secureInput = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(baldur_osk_manual_show(&state) == kBaldurOskShow);
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+
+    guards.secureInput = false;
+    guards.externalKeyboard = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    guards.automaticEnabled = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(state.visible && !baldur_osk_should_read_focus(&state));
+    baldur_osk_sync_visibility(&state, false);
+    assert(!state.visible && !state.dismissed);
+    guards.automaticEnabled = true;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskNoChange);
+    assert(baldur_osk_apply_focus(&state, kBaldurOskFocusText, 101, 1, true) == kBaldurOskShow);
+    guards.automaticEnabled = false;
+    assert(baldur_osk_apply_guards(&state, guards) == kBaldurOskHide);
+}
+
+static int fixtureMainActivity;
+static int fixtureChildActivity;
+
+static int recordFixtureMainActivity(int argc, const char *const argv[]) {
+    assert(argc == 1 && strcmp(argv[0], "baldur-osk-focus-test") == 0 && !argv[1]);
+    ++fixtureMainActivity;
+    return 0;
+}
+
+static int recordFixtureChildActivity(void) {
+    ++fixtureChildActivity;
+    return 0;
+}
+
+static void testFixtureEntryGuards(void) {
+    const char *const commands[][4] = {
+        { "baldur-osk-focus-test", "--force-slot-a", NULL },
+        { "baldur-osk-focus-test", "--probe-slot-a", NULL },
+        { "baldur-osk-focus-test", "--reboot-android", NULL },
+        { "baldur-osk-focus-test", "--root-screenlock", "off", NULL },
+    };
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
+        int argc = commands[i][2] ? 3 : 2;
+        assert(baldur_osk_fixture_main_entry(argc, commands[i], recordFixtureMainActivity) == 2);
+        assert(fixtureMainActivity == 0);
+        assert(baldur_osk_fixture_child_entry(argc, commands[i], recordFixtureChildActivity) == 2);
+        assert(fixtureChildActivity == 0);
+    }
+
+    const char *const argv[] = { "baldur-osk-focus-test", NULL };
+    assert(baldur_osk_fixture_main_entry(1, argv, recordFixtureMainActivity) == 0);
+    assert(fixtureMainActivity == 1 && fixtureChildActivity == 0);
+    assert(baldur_osk_fixture_child_entry(1, argv, recordFixtureChildActivity) == 0);
+    assert(fixtureMainActivity == 1 && fixtureChildActivity == 1);
+    assert(baldur_osk_fixture_child_role('1') == kBaldurOskFixtureChildOne);
+    assert(baldur_osk_fixture_child_role('2') == kBaldurOskFixtureChildTwo);
+    assert(baldur_osk_fixture_child_role('\0') == kBaldurOskFixtureNoChild);
+    assert(baldur_osk_fixture_child_role('3') == kBaldurOskFixtureNoChild);
 }
 
 static void testDynamicVolumeKeys(void) {
@@ -414,6 +1025,22 @@ static void testTouchKeysBoardLayouts(void) {
 
 int main(void) {
     testPhysicalKeyboardClassifier();
+    testMouseMacroReportDescriptor();
+    testKeyboardPointerReportDescriptor();
+    testUsbReceiverReportDescriptor();
+    testFocusElementOwnership();
+    testFocusAndDismissal();
+    testDismissalAfterFocusQueryTimeout();
+    testDismissalBeforeFocusResolution();
+    testDismissalBoundBeforeClassification();
+    testPendingDismissalGeneration();
+    testPendingDismissalCancellation();
+    testPendingDismissalWithExternalKeyboard();
+    testFocusOwnerChanges();
+    testSecureInputWithoutAx();
+    testLockAndDisplayGuards();
+    testExternalKeyboardVisibility();
+    testFixtureEntryGuards();
     testDynamicVolumeKeys();
     testPatternMidpointsAndPin();
     testCryptoAndLockout();

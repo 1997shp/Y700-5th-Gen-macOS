@@ -68,6 +68,8 @@ static inline bool baldur_str_contains_ci(const char *haystack, const char *need
 // -----------------------------------------------------------------------------
 enum {
     kBaldurHidPageGenericDesktop = 0x01u,
+    kBaldurHidPageKeyboard       = 0x07u,
+    kBaldurHidPageLEDs           = 0x08u,
     kBaldurHidUsageMouse         = 0x02u,
     kBaldurHidUsageKeyboard      = 0x06u,
 };
@@ -84,7 +86,178 @@ typedef struct {
     const char *serial;
 } BaldurHidKeyboardInfo;
 
-static inline bool baldur_is_physical_external_keyboard(const BaldurHidKeyboardInfo *info) {
+static inline bool baldur_hid_is_bluetooth_transport(const char *transport) {
+    return baldur_str_eq_ci(transport, "Bluetooth") || baldur_str_eq_ci(transport, "Bluetooth Low Energy");
+}
+
+static inline uint32_t baldur_hid_keyboard_range_mask(uint32_t minimum, uint32_t maximum,
+                                                      uint32_t first, uint32_t last, uint32_t selectorOffset,
+                                                      uint32_t *requiredSelectors) {
+    if ((minimum >> 16) != kBaldurHidPageKeyboard || (maximum >> 16) != kBaldurHidPageKeyboard) return 0;
+    uint32_t rangeMinimum = minimum;
+    if (minimum < first) minimum = first;
+    if (maximum > last) maximum = last;
+    if (minimum > maximum) return 0;
+    *requiredSelectors = selectorOffset + (maximum - rangeMinimum) + 1;
+    return ((1u << (maximum - minimum + 1)) - 1u) << (minimum - first);
+}
+
+typedef struct {
+    bool hasMouseApplication;
+    bool mouseMacro;
+    bool typingKeyboard;
+    bool typingKeyboardWithLEDs;
+} BaldurHidReportTraits;
+
+static inline int64_t baldur_hid_signed_item(uint32_t value, size_t size) {
+    uint64_t range = UINT64_C(1) << (size * 8);
+    return value & (range >> 1) ? (int64_t)value - (int64_t)range : (int64_t)value;
+}
+
+static inline BaldurHidReportTraits baldur_hid_report_traits(const uint8_t *report, size_t length) {
+    const BaldurHidReportTraits unknown = {0};
+    if (!report || length > UINT16_MAX) return unknown;
+    struct {
+        uint32_t page, reportSize, reportCount;
+        int64_t logicalMinimum, logicalMaximum;
+    } globals = {0}, savedGlobals[8];
+    size_t savedGlobalCount = 0;
+    uint32_t usage = 0, usageMinimum = 0, localUsageCount = 0;
+    uint32_t localLetterSelectors = 0, localModifierSelectors = 0;
+    size_t collectionDepth = 0, keyboardDepth = 0;
+    uint32_t localLetters = 0, localModifiers = 0, letters = 0, modifiers = 0;
+    bool localLEDUsage = false, applicationLEDs = false;
+    bool mouse = false, keyboardApplication = false, typingKeyboard = false;
+    bool typingKeyboardWithLEDs = false;
+    for (size_t index = 0; index < length;) {
+        uint8_t item = report[index++];
+        size_t size = item & 3u;
+        if (size == 3) size = 4;
+        if (item == 0xfe || size > length - index) return unknown;
+        uint32_t value = 0;
+        for (size_t byte = 0; byte < size; ++byte) value |= (uint32_t)report[index++] << (byte * 8);
+
+        uint8_t tag = item & 0xfcu;
+        switch (tag) {
+            case 0x04: globals.page = value; break; // Usage Page
+            case 0x14: globals.logicalMinimum = baldur_hid_signed_item(value, size); break;
+            case 0x24:
+                globals.logicalMaximum = globals.logicalMinimum < 0 ? baldur_hid_signed_item(value, size) : value;
+                break;
+            case 0x74: globals.reportSize = value; break; // Report Size
+            case 0x94: globals.reportCount = value; break; // Report Count
+            case 0x18: usageMinimum = size == 4 ? value : (globals.page << 16) | value; break; // Usage Minimum
+            case 0x08: // Usage
+            case 0x28: { // Usage Maximum
+                uint32_t maximum = size == 4 ? value : (globals.page << 16) | value;
+                uint32_t minimum = usageMinimum;
+                if (tag == 0x08) {
+                    usage = maximum;
+                    minimum = maximum;
+                }
+                if ((minimum >> 16) != (maximum >> 16) || minimum > maximum) break;
+                localLetters |= baldur_hid_keyboard_range_mask(minimum, maximum, 0x00070004u, 0x0007001du,
+                                                               localUsageCount, &localLetterSelectors); // A–Z
+                localModifiers |= baldur_hid_keyboard_range_mask(minimum, maximum, 0x000700e0u, 0x000700e7u,
+                                                                 localUsageCount, &localModifierSelectors);
+                localUsageCount += maximum - minimum + 1;
+                localLEDUsage |= (minimum >> 16) == kBaldurHidPageLEDs && (maximum & 0xffffu) != 0;
+                break;
+            }
+            case 0xa4: // Push global state
+                if (savedGlobalCount == sizeof(savedGlobals) / sizeof(savedGlobals[0])) return unknown;
+                savedGlobals[savedGlobalCount++] = globals;
+                break;
+            case 0xb4: // Pop global state
+                if (!savedGlobalCount) return unknown;
+                globals = savedGlobals[--savedGlobalCount];
+                break;
+            case 0x80: // Data, Absolute Input
+                if (keyboardDepth && globals.reportSize && globals.reportCount && !(value & 5u)) {
+                    if (!(value & 2u)) {
+                        // Letters and modifiers can occupy different selector ranges or use separate Input items.
+                        int64_t logicalCount = globals.logicalMaximum - globals.logicalMinimum + 1;
+                        int64_t fieldCount = INT64_C(1) << (globals.reportSize < 32 ? globals.reportSize : 32);
+                        int64_t selectorCount = logicalCount < fieldCount ? logicalCount : fieldCount;
+                        if (selectorCount >= localLetterSelectors) letters |= localLetters;
+                        if (selectorCount >= localModifierSelectors) modifiers |= localModifiers;
+                    } else if (globals.reportCount >= localUsageCount) {
+                        letters |= localLetters;
+                        modifiers |= localModifiers;
+                    }
+                }
+                break;
+            case 0x90: // Output
+                applicationLEDs |= keyboardDepth && localLEDUsage && globals.reportSize &&
+                    globals.reportCount && !(value & 5u) &&
+                    (!(value & 2u) || globals.reportCount >= localUsageCount);
+                break;
+            case 0xa0: // Collection
+                ++collectionDepth;
+                if (value == 1 && (usage >> 16) == kBaldurHidPageGenericDesktop) {
+                    mouse |= (usage & 0xffffu) == kBaldurHidUsageMouse;
+                    if (!keyboardDepth && (usage & 0xffffu) == kBaldurHidUsageKeyboard) {
+                        keyboardDepth = collectionDepth;
+                    }
+                }
+                break;
+            case 0xc0: // End Collection
+                if (!collectionDepth) return unknown;
+                if (keyboardDepth == collectionDepth) {
+                    bool applicationTyping = letters == 0x03ffffffu && modifiers == 0xffu;
+                    keyboardApplication = true;
+                    typingKeyboard |= applicationTyping;
+                    typingKeyboardWithLEDs |= applicationTyping && applicationLEDs;
+                    keyboardDepth = 0;
+                    letters = 0;
+                    modifiers = 0;
+                    applicationLEDs = false;
+                }
+                --collectionDepth;
+                break;
+        }
+        if ((item & 0x0cu) == 0) { // Local items expire after a Main item.
+            usage = 0;
+            usageMinimum = 0;
+            localUsageCount = 0;
+            localLetterSelectors = 0;
+            localModifierSelectors = 0;
+            localLetters = 0;
+            localModifiers = 0;
+            localLEDUsage = false;
+        }
+    }
+    if (collectionDepth || savedGlobalCount) return unknown;
+    // Bluetooth composite keyboards need letter and modifier input coverage. Macro collections may expose LEDs.
+    BaldurHidReportTraits traits = {
+        .hasMouseApplication = mouse,
+        .mouseMacro = mouse && keyboardApplication && !typingKeyboard,
+        .typingKeyboard = typingKeyboard,
+        .typingKeyboardWithLEDs = typingKeyboardWithLEDs,
+    };
+    return traits;
+}
+
+static inline bool baldur_hid_report_is_mouse_macro(const uint8_t *report, size_t length) {
+    return baldur_hid_report_traits(report, length).mouseMacro;
+}
+
+static inline bool baldur_hid_should_read_keyboard_report(const BaldurHidKeyboardInfo *info) {
+    return baldur_hid_is_bluetooth_transport(info->transport) ||
+        (baldur_str_eq_ci(info->transport, "USB") && info->bootProtocol != 1 && info->bootProtocol != 2);
+}
+
+static inline bool baldur_hid_is_known_usb_combo(const BaldurHidKeyboardInfo *info) {
+    return (info->vendorId == 0x046du && info->productId == 0xc52bu) ||
+        baldur_str_contains_ci(info->product, "Keyboard") ||
+        baldur_str_contains_ci(info->product, "Kbd") ||
+        baldur_str_contains_ci(info->product, "Unifying") ||
+        baldur_str_contains_ci(info->product, "Bolt") ||
+        baldur_str_contains_ci(info->product, "Combo");
+}
+
+static inline bool baldur_is_physical_external_keyboard_with_report(const BaldurHidKeyboardInfo *info,
+                                                                    const uint8_t *report, size_t length) {
     if (!info) return false;
     // Must be a primary Generic Desktop Keyboard (0x01 / 0x06).
     if (info->primaryUsagePage != kBaldurHidPageGenericDesktop ||
@@ -97,6 +270,13 @@ static inline bool baldur_is_physical_external_keyboard(const BaldurHidKeyboardI
     if (info->vendorId == 0x1af4u && info->productId == 0x5042u) return false; // BaldurButtonsHID
     if (info->vendorId == 0x1af4u && info->productId == 0x5055u) return false; // USB debug HID
     if (info->vendorId == 0x00d2u && info->productId == 0x0580u) return false; // BLE Pencil button
+
+    // M585/M590 advertises a full typing report and may lack a descriptor in IOKit.
+    if (baldur_hid_is_bluetooth_transport(info->transport) &&
+        ((info->vendorId == 0x046du && info->productId == 0xb01bu) ||
+         baldur_hid_report_is_mouse_macro(report, length))) {
+        return false;
+    }
 
     // Exclude virtual and internal bus transports.
     if (info->transport && info->transport[0]) {
@@ -124,24 +304,22 @@ static inline bool baldur_is_physical_external_keyboard(const BaldurHidKeyboardI
         }
     }
 
-    // Composite gaming mice (e.g. MCHOSE A7 V2 Pro on USB) often expose a secondary
-    // non-boot (BootProtocol == 0) keyboard endpoint for macro/DPI hotkeys alongside
-    // a Mouse endpoint on the same LocationID. Real USB keyboards & combo receivers
-    // either advertise BootProtocol == 1, have no mouse sibling, or carry a keyboard/
-    // receiver/combo product name.
-    if (info->transport && baldur_str_eq_ci(info->transport, "USB") &&
-        info->hasMouseSiblingOnSameLocation && info->bootProtocol != 1) {
-        const bool namedKbdOrCombo = info->product &&
-            (baldur_str_contains_ci(info->product, "Keyboard") ||
-             baldur_str_contains_ci(info->product, "Kbd") ||
-             baldur_str_contains_ci(info->product, "Receiver") ||
-             baldur_str_contains_ci(info->product, "Unifying") ||
-             baldur_str_contains_ci(info->product, "Bolt") ||
-             baldur_str_contains_ci(info->product, "Combo"));
-        if (!namedKbdOrCombo) return false;
+    if (baldur_str_eq_ci(info->transport, "USB")) {
+        if (info->bootProtocol == 2) return false;
+        if (info->bootProtocol != 1) {
+            BaldurHidReportTraits traits = baldur_hid_report_traits(report, length);
+            // A shared report can identify a full typing keyboard directly. Separate interfaces also need LED output.
+            bool fullKeyboard = traits.hasMouseApplication ? traits.typingKeyboard : traits.typingKeyboardWithLEDs;
+            if ((traits.hasMouseApplication || info->hasMouseSiblingOnSameLocation) &&
+                !fullKeyboard && !baldur_hid_is_known_usb_combo(info)) return false;
+        }
     }
 
     return true;
+}
+
+static inline bool baldur_is_physical_external_keyboard(const BaldurHidKeyboardInfo *info) {
+    return baldur_is_physical_external_keyboard_with_report(info, NULL, 0);
 }
 
 // -----------------------------------------------------------------------------
@@ -165,6 +343,216 @@ static inline bool baldur_should_swap_volume_keys(int rotDeg, bool dynamicEnable
     if (!dynamicEnabled) return false;
     int norm = baldur_normalize_rotation_deg(rotDeg);
     return (norm == 180 || norm == 270);
+}
+
+// -----------------------------------------------------------------------------
+// On-screen keyboard focus and visibility. The caller owns the retained AX element
+// and compares it with the new element before delivering a focus result.
+// -----------------------------------------------------------------------------
+typedef enum {
+    kBaldurOskFocusUnavailable,
+    kBaldurOskFocusNonText,
+    kBaldurOskFocusText,
+} BaldurOskFocusKind;
+
+static inline bool baldur_osk_focus_belongs_to_owner(int32_t ownerPID, int32_t elementPID,
+                                                     int32_t oskPID, bool fromOwnerApplication) {
+    // The owner's AX application can identify a focus element hosted in another process.
+    return ownerPID > 0 && ownerPID != oskPID && elementPID > 0 && elementPID != oskPID &&
+        (fromOwnerApplication || elementPID == ownerPID);
+}
+
+typedef enum {
+    kBaldurOskNoChange,
+    kBaldurOskShow,
+    kBaldurOskHide,
+} BaldurOskAction;
+
+typedef enum {
+    kBaldurOskHidden,
+    kBaldurOskManual,
+    kBaldurOskTextFocus,
+    kBaldurOskSecureInput,
+    kBaldurOskNativeLock,
+} BaldurOskVisibility;
+
+typedef struct {
+    bool displayAsleep;
+    bool systemLocked;
+    bool touchLocked;
+    bool automaticEnabled;
+    bool externalKeyboard;
+    bool secureInput;
+} BaldurOskGuards;
+
+typedef struct {
+    BaldurOskGuards guards;
+    int32_t focusPID;
+    int32_t pendingDismissalPID;
+    uint64_t pendingDismissalGeneration;
+    bool unresolvedFocusEvent;
+    bool dismissed;
+    bool secureDismissed;
+    bool visible;
+    BaldurOskVisibility visibility;
+} BaldurOskState;
+
+static inline BaldurOskAction baldur_osk_set_visibility(BaldurOskState *state,
+                                                       BaldurOskVisibility visibility) {
+    bool wasVisible = state->visible;
+    state->visibility = visibility;
+    state->visible = visibility != kBaldurOskHidden;
+    if (wasVisible == state->visible) return kBaldurOskNoChange;
+    return state->visible ? kBaldurOskShow : kBaldurOskHide;
+}
+
+static inline void baldur_osk_sync_visibility(BaldurOskState *state, bool visible) {
+    if (state->visible != visible) {
+        baldur_osk_set_visibility(state, visible ? kBaldurOskManual : kBaldurOskHidden);
+    }
+}
+
+static inline bool baldur_osk_should_read_focus(const BaldurOskState *state) {
+    const BaldurOskGuards *g = &state->guards;
+    return !g->displayAsleep && !g->systemLocked && !g->touchLocked &&
+        g->automaticEnabled && !g->externalKeyboard && !g->secureInput;
+}
+
+static inline void baldur_osk_await_dismissal_confirmation(BaldurOskState *state, int32_t pid,
+                                                          uint64_t generation) {
+    state->pendingDismissalPID = pid;
+    state->pendingDismissalGeneration = generation;
+}
+
+static inline void baldur_osk_cancel_pending_dismissal(BaldurOskState *state) {
+    baldur_osk_await_dismissal_confirmation(state, 0, 0);
+}
+
+// The caller retains the validated element when this consumes a confirmation.
+static inline bool baldur_osk_bind_pending_dismissal(BaldurOskState *state, int32_t pid,
+                                                     uint64_t generation) {
+    if (!baldur_osk_should_read_focus(state) || pid <= 0 || state->pendingDismissalPID != pid ||
+        state->pendingDismissalGeneration != generation) return false;
+    baldur_osk_cancel_pending_dismissal(state);
+    state->unresolvedFocusEvent = false;
+    state->focusPID = pid;
+    state->dismissed = true;
+    return true;
+}
+
+static inline BaldurOskAction baldur_osk_change_focus_owner(BaldurOskState *state, int32_t pid) {
+    if (state->pendingDismissalPID != pid) baldur_osk_cancel_pending_dismissal(state);
+    if (pid <= 0 || !state->focusPID || state->focusPID == pid) return kBaldurOskNoChange;
+    state->focusPID = 0;
+    state->dismissed = false;
+    if (state->visibility == kBaldurOskTextFocus) {
+        // A password prompt can take activation while the previous field's keyboard is up.
+        return baldur_osk_set_visibility(state, state->guards.secureInput ? kBaldurOskSecureInput : kBaldurOskHidden);
+    }
+    return kBaldurOskNoChange;
+}
+
+static inline BaldurOskAction baldur_osk_apply_guards(BaldurOskState *state, BaldurOskGuards guards) {
+    BaldurOskGuards previous = state->guards;
+    state->guards = guards;
+    if (state->pendingDismissalPID && !baldur_osk_should_read_focus(state)) {
+        baldur_osk_cancel_pending_dismissal(state);
+    }
+    if (!guards.secureInput || !previous.secureInput) state->secureDismissed = false;
+    if (guards.displayAsleep) return baldur_osk_set_visibility(state, kBaldurOskHidden);
+    if (guards.systemLocked) return baldur_osk_set_visibility(state, kBaldurOskNativeLock);
+    if (guards.touchLocked || (guards.externalKeyboard && !previous.externalKeyboard)) {
+        return baldur_osk_set_visibility(state, kBaldurOskHidden);
+    }
+
+    bool automatic = state->visibility == kBaldurOskTextFocus || state->visibility == kBaldurOskSecureInput;
+    if (!guards.automaticEnabled || guards.externalKeyboard) {
+        return (automatic || previous.systemLocked) ? baldur_osk_set_visibility(state, kBaldurOskHidden) : kBaldurOskNoChange;
+    }
+    if (guards.secureInput && !state->secureDismissed && (!state->visible || previous.systemLocked)) {
+        // A password prompt can temporarily cover a dismissed field without changing it.
+        return baldur_osk_set_visibility(state, kBaldurOskSecureInput);
+    }
+    if (previous.systemLocked || (!guards.secureInput && state->visibility == kBaldurOskSecureInput)) {
+        return baldur_osk_set_visibility(state, kBaldurOskHidden);
+    }
+    return kBaldurOskNoChange;
+}
+
+static inline BaldurOskAction baldur_osk_apply_focus(BaldurOskState *state, BaldurOskFocusKind kind,
+                                                      int32_t pid, uint64_t generation, bool sameElement) {
+    if (!baldur_osk_should_read_focus(state)) return kBaldurOskNoChange;
+    if (state->pendingDismissalPID && state->pendingDismissalGeneration != generation) {
+        baldur_osk_cancel_pending_dismissal(state);
+    }
+    if (kind == kBaldurOskFocusUnavailable) {
+        // Without a newer focus event, the retained field already owns the dismissal.
+        // A failed confirmation must not let a later poll bind it to a different field.
+        if (state->pendingDismissalPID && !state->unresolvedFocusEvent && state->focusPID == pid) {
+            baldur_osk_cancel_pending_dismissal(state);
+        }
+        return baldur_osk_change_focus_owner(state, pid);
+    }
+    state->unresolvedFocusEvent = false;
+    if (kind == kBaldurOskFocusNonText) {
+        state->focusPID = 0;
+        state->dismissed = false;
+        baldur_osk_cancel_pending_dismissal(state);
+        if (state->visibility == kBaldurOskTextFocus) return baldur_osk_set_visibility(state, kBaldurOskHidden);
+    } else if (pid > 0) {
+        if (!baldur_osk_bind_pending_dismissal(state, pid, generation)) {
+            state->dismissed = state->dismissed && state->focusPID == pid && sameElement;
+            baldur_osk_cancel_pending_dismissal(state);
+            state->focusPID = pid;
+        }
+        if (!state->visible && !state->dismissed) return baldur_osk_set_visibility(state, kBaldurOskTextFocus);
+    }
+    return kBaldurOskNoChange;
+}
+
+static inline BaldurOskAction baldur_osk_manual_show(BaldurOskState *state) {
+    if (state->guards.displayAsleep || (state->guards.touchLocked && !state->guards.systemLocked)) {
+        return kBaldurOskNoChange;
+    }
+    baldur_osk_cancel_pending_dismissal(state);
+    return baldur_osk_set_visibility(state, state->guards.systemLocked ? kBaldurOskNativeLock : kBaldurOskManual);
+}
+
+static inline BaldurOskAction baldur_osk_manual_dismiss(BaldurOskState *state) {
+    if (!state->guards.systemLocked) {
+        if (state->focusPID > 0) state->dismissed = true;
+        if (state->guards.secureInput) state->secureDismissed = true;
+    }
+    return baldur_osk_set_visibility(state, kBaldurOskHidden);
+}
+
+// The fixture's public invocation and internal child dispatch both require an empty
+// argument list. Only the inherited pipes select a child role.
+typedef enum {
+    kBaldurOskFixtureNoChild,
+    kBaldurOskFixtureChildOne,
+    kBaldurOskFixtureChildTwo,
+} BaldurOskFixtureChildRole;
+
+static inline bool baldur_osk_fixture_no_arguments(int argc, const char *const argv[]) {
+    return argc == 1 && argv && argv[0] && argv[0][0] != '\0' && !argv[1];
+}
+
+static inline int baldur_osk_fixture_main_entry(int argc, const char *const argv[],
+                                                 int (*run)(int, const char *const [])) {
+    if (!baldur_osk_fixture_no_arguments(argc, argv)) return 2;
+    return run(argc, argv);
+}
+
+static inline int baldur_osk_fixture_child_entry(int argc, const char *const argv[], int (*run)(void)) {
+    if (!baldur_osk_fixture_no_arguments(argc, argv)) return 2;
+    return run();
+}
+
+static inline BaldurOskFixtureChildRole baldur_osk_fixture_child_role(char selector) {
+    if (selector == '1') return kBaldurOskFixtureChildOne;
+    if (selector == '2') return kBaldurOskFixtureChildTwo;
+    return kBaldurOskFixtureNoChild;
 }
 
 // -----------------------------------------------------------------------------
