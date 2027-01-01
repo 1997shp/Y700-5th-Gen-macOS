@@ -1,5 +1,21 @@
 # 更新日志 (Changelog)
 
+## [v0.3.5] - 2027-01-01
+
+> `v0.3.5` 将 `baldur-osk` 内置虚拟键盘引擎全面升级为 **`liouly/TouchKeys`（指间键盘）**，开箱支持 **九宫格拼音、26 键悬浮/停靠全键盘、English 布局、`libmecabra` 原生拼音候选、`BaldurHaptics` 震动反馈与内置 `sherpa-onnx` 离线语音引擎**（语音模型按需通过 `/opt/baldur/bin/baldur-voice-model install` 下载，ESP 仅增约 6 MB 保持 48 MB 轻量），同时完整保留 **PIN / 手势触控锁屏、下拉控制中心、悬浮触控板、重启回安卓及零 TCC 锁屏 HID 输入**。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### 虚拟键盘引擎升级（TouchKeys）
+- **集成 `liouly/TouchKeys` 键盘引擎至 `baldur-osk`（`tools/baldur-osk/touchkeys/`、`baldur-osk.m`、`BaldurControlCenter.h`）**：
+  - 替换旧版 Liquid Glass 键面为 TouchKeys 的 **九宫格拼音**、**悬浮/底部停靠 26 键拼音** 与 **English** 布局，支持长按「中/英」切换布局与自动弹出、长按空格滑动光标、拖角缩放及 `BaldurHaptics` 触觉反馈；
+  - 完整保留 `baldur-osk` 既有的 **PIN / 手势触控锁屏**、**下拉控制中心**（停靠/悬浮、自动弹出与外接键盘自动隐藏双向同步）、**悬浮触控板** 与 **重启到安卓** 能力；
+  - LoginWindow（`uid=0`）、原生锁屏、安全密码框及无 `PostEvent` 权限时的 ASCII/功能键自动经 `BaldurHidKbd`（`0x1af4:0x4b42` 零 TCC 虚拟 HID 键盘）注入，原生锁屏解锁后自动调用 `baldurKeysRecreatePanel()` 重建桌面空间面板，防止滞留 SkyLight 锁屏空间。
+- **内置 `sherpa-onnx` 离线语音引擎与按需模型管理（`tools/baldur-osk/baldur-voice-model.sh`）**：
+  - 静态链接 `sherpa-onnx` v1.12.23（不打入 228 MB 模型以控制 ESP 体积在 ~48 MB），自动扫描 `~/Library/Application Support/org.baldur.osk/voice`、`/Library/Application Support/org.baldur.osk/voice` 及 `/Applications/TouchKeys.app/Contents/Resources`；
+  - 未安装模型时自动隐藏底部语音区并在长按菜单提供引导入口；新增 `/opt/baldur/bin/baldur-voice-model`（`install` / `status` / `uninstall`，SHA-256 校验 SenseVoice int8 模型），下载后重新打开键盘即自动激活「按住说 → 预览划选修改 → 一键填入」离线语音输入。
+- **TCC 预授权与构建链同步（`tools/build-baldur-project.py`、`.github/workflows/build-baldur.yml`、`docs/BUILD_FROM_SOURCE.md`、`baldur_osk_core_test.c`）**：
+  - `firstboot.sh` 为 `/opt/baldur/libexec/baldur-osk` 同步预授 `kTCCServiceAccessibility` 与 `kTCCServicePostEvent`，开箱即支持中文拼音与跨应用输入；
+  - 补充 TouchKeys 布局/语音区高度/旋转坐标 ASan+UBSan 单测，重编并签名 `baldur-osk`，同步刷新 `baldur.trustcache`（11 Mach-Os）与 12 / 16 / 24 GB 三版本 ESP 镜像。
+
 ## [v0.3.4] - 2027-01-01
 
 > `v0.3.4` 彻底修复 **外接 DisplayPort `kPrepare` `why=smmu-walk-cfg` 无画面问题（#80）**，合入 **12 项社区与核心 PR**，涵盖 **NativeMetal 渲染修复（#77 / #81，重编签名 `NMAdrenoMetal.bundle`）**、**触控 PIN/手势锁屏息屏唤醒防失效（#92，重编 `baldur-osk`）**、**BaldurStatus HiDPI 刷新率切换修复（#93）**、**完整 ESP 沙盒视频解码插件与 TrustCache 打包修复（#79）**、**VideoVT / Wi-Fi 驱动稳定性修复（#84 / #85）**、**16 GB 默认 UEFI 防误重打包保护（#78）** 及 **诊断 / 基准 / 回归测试增强（#82 / #83 / #86 / #87）**。全量 52 项 ASan/UBSan 宿主机单元测试与 `check-repo.sh` 已通过；日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
