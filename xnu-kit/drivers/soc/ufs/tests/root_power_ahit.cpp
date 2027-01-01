@@ -456,7 +456,7 @@ void hostCpuQosResume () {}
 struct UfsSlot;
 struct UfsPrd;
 bool writableStore = false;
-unsigned storeMode () { return writableStore ? 2 : 0; }
+static unsigned storeMode () { return writableStore ? 2 : 0; }
 uint64_t gDmaLimit = UINT64_MAX;
 void cacheCivac (const void *, size_t) {}
 void cacheClean (const void *, size_t) {}
