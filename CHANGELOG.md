@@ -1,5 +1,16 @@
 # 更新日志 (Changelog)
 
+## [v0.3.8] - 2027-01-02
+
+> `v0.3.8` 修复 **外接 DisplayPort `stage 3`（`mode 0 format 1 failed at stage 3`, `stm=6 s6=0x20 q=1`）无画面与 quarantine 问题**，对齐 SM8850（DPU 13.0）原厂 `msm_drm.ko` 的 `MDP_DP_PHY_INTF_SEL`、`CTL_PERIPH_FLUSH` 与 `VBIF_XIN_HALT_CTRL1` 硬件寄存器契约，并补全 `activeScanoutValid()` 细分诊断位。全量宿主机 ASan/UBSan 单元测试与 `check-repo.sh` 已通过，已重编 `kernelcollection.bin` 并重打 12 / 16 / 24 GB 三版本 ESP 镜像。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+
+### 外接 DisplayPort Stage 3 硬件契约修复（#80 后续）
+- **修复 SM8850 DPU 13.0 实机 `routeAvailable()` / `disableDpu13Scanout()` 误判导致 `stm=6 s6=0x20 q=1`（`DpHw.h`、`BaldurDpScanout.h`、`BaldurDpEngine.h`、`Sm8750Dp.cpp`、`baldur_dp_host.cpp`）**：
+  - **允许 `MDP_DP_PHY_INTF_SEL`（`+0x460`）为 `0`**：SM8850（DPU 13.0 / Kaanapali）固定由 INTF0 连接 DP0，原厂 `msm_drm.ko` 未使用 `+0x460`（实机 `BaldurDpSurvey` 恒为 `dp_sel=0x0`）；`routeAvailable()` 此前在 `owned != nullptr` 时强制要求回读 `0x41`，导致 stage 3 `activeScanoutValid()` 与回滚 `disableDpu13Scanout()` 同步失败并留下 `BaldurDpDpuActive=Yes` 与 `q=1`，现仅拒绝非零冲突路由。
+  - **移除未启用 SDE Peripheral Flush 时的 `CTL_PERIPH_FLUSH` / `CTL_FLUSH` bit 30**：`DP_MAINLINK_CTRL` 明确清零 `kMainlinkFlushSdePeriph`（`dp=ml:2000001`），与原厂 `sde_encoder_phys_vid_enable` 及 Linux `msm_dp_needs_periph_flush()` 对齐，在 `enableDpu13Scanout()` 与 `disableDpu13Scanout()` 中不再置位 `kCtlPeriphFlush` / `CTL_FLUSH` bit 30，避免 bit 30 滞留阻塞 `CTL1_FLUSH` 清零检查。
+  - **修正 `VBIF_XIN_HALT_CTRL1`（`+0x204`）Halt ACK 位偏移为 `[31:16]`**：对齐原厂 `sde_hw_get_xin_halt_status`（`>> 16`）与 Linux `dpu_hw_vbif.c`，定义 `kVbifXinHaltAckShift = 16u`，修复 `routeAvailable()` 误将低 16 位状态当 Halt ACK 以及 RGB10 `releaseExperimentalXins()` / `haltAndRelease()` 必然超时触发 quarantine 的问题。
+  - **细分诊断与回归测试**：在 `BaldurDpDetail` 与 `setMode rejected` 日志新增 `asv=0x%x/r:0x%x/l:0x%x` 子位掩码；在 `baldur_dp_host.cpp` 新增 `testSm8850Dpu13Stage3HardwareQuirks()` 回归测试，覆盖上述三项 SM8850 硬件特征下的 RGB10 提交、RGB10 → RGB8 切换与干净拔线。
+
 ## [v0.3.7] - 2027-01-02
 
 > `v0.3.7` 修复 **息屏与过夜充电停滞、充电限制写入 `0 uA` 导致充电芯片锁死及 `s2idle` 唤醒状态漏刷新** 问题，为 `baldur-osk` **嵌入 `Info.plist`、预授用户级麦克风 TCC 权限并新增 TouchKeys 虚拟键盘设置面板**，同时合入 **7 项 PR（`#88` / `#89` / `#90` / `#96` / `#97` / `#98` / `#99`）**，覆盖 **UFS Auto-Hibern8 异常恢复、OSK 文本焦点事件追踪与锁屏唤醒修复、横竖屏保留 HiDPI 缩放与刷新率、睡眠关闭无线模块并在唤醒后自动重连、以及 Adreno 840 Mesa IR3 计算占用率优化**。全量 53 项宿主机 ASan/UBSan 单元测试、`baldur_standard_charge`、`ufs-reset` 与 `check-repo.sh` 已通过，并已重编更新内核、`sm8750-rotated`、`baldur-osk`、`NMAdrenoMetal.bundle` 及 12 / 16 / 24 GB 三版本 ESP 镜像。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
