@@ -1426,7 +1426,8 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
     BOOL _rotationFadeAnim;
     BOOL _displayAsleep;
     BOOL _systemScreenLocked;
-    NSTimeInterval _lastWakeTime;
+    BaldurNativeKeyboardMode _nativeKeyboardMode;
+    NSTimeInterval _nativeLockAwakeSince;
     NSTimeInterval _lastUnlockTime;
     BaldurNativeScreenLockState _nativeScreenLockState;
     BOOL _nativeScreenLockImmediate;
@@ -2559,7 +2560,10 @@ static BOOL baldurRestartMenuEnabled(void) {
 }
 
 - (void)handleSystemScreenLockChanged:(BOOL)locked source:(const char *)src {
-    if (locked == _systemScreenLocked) return;
+    if (locked == _systemScreenLocked) {
+        if (locked) [self updateLockScreenKeyboard];
+        return;
+    }
     _systemScreenLocked = locked;
     oskLog("baldur-osk: systemScreenLocked=%d source=%s", (int)locked, src ? src : "?");
     if (locked) {
@@ -2570,15 +2574,40 @@ static BOOL baldurRestartMenuEnabled(void) {
         [_controlCenter hide];
         [_unlockSetup close];
         [_oskSettings close];
-        // Fresh panels above the native lock screen, and force visible even if an external USB
+    }
+    [self updateLockScreenKeyboard];
+    if (locked && _nativeKeyboardMode == kBaldurNativeKeyboardHidden)
+        oskLog("baldur-osk: touch lock pending, native keyboard hidden");
+}
+
+- (void)updateLockScreenKeyboard {
+    if (_systemScreenLocked) {
+        BaldurNativeKeyboardMode mode = baldur_native_keyboard_mode(
+            _lockScreen.locked, _nativeScreenLockState, !_screenOff && !_displayAsleep,
+            NSProcessInfo.processInfo.systemUptime, &_nativeLockAwakeSince);
+        if (mode == kBaldurNativeKeyboardHidden) {
+            _nativeKeyboardMode = mode;
+            if (_visible || _pillPanel.isVisible) [self hideKeyboard];
+            [self refreshFocusPolicy];
+            return;
+        }
+        if (mode == _nativeKeyboardMode) {
+            if (mode == kBaldurNativeKeyboardAuto && !_visible && !_screenOff && !_displayAsleep) [self showKeyboard];
+            return;
+        }
+        _nativeKeyboardMode = mode;
+        // Fresh lock-screen panels. In automatic mode show keys even if an external USB
         // keyboard was attached before sleep (never strand user at an un-typeable password screen!)
         baldurKeysRecreatePanel();
         [self buildPanels];
         _pillPanel.level = (NSWindowLevel)(CGShieldingWindowLevel() + 1);
-        _visible = !_screenOff && !_displayAsleep;
+        _visible = (mode == kBaldurNativeKeyboardAuto) && !_screenOff && !_displayAsleep;
         [self positionPanels];
         if (_visible) [self showKeyboard];
+        [self refreshControlCenter];
     } else {
+        _nativeLockAwakeSince = 0;
+        _nativeKeyboardMode = kBaldurNativeKeyboardHidden;
         if (!_lockScreen.locked) _lastUnlockTime = NSProcessInfo.processInfo.systemUptime;
         [self updateTouchLockForEvent:kBaldurSessionUnlocked];
         baldurKeysRecreatePanel();
@@ -2654,9 +2683,7 @@ static BOOL baldurRestartMenuEnabled(void) {
 
     // Distributed notifications usually lead. The timer also covers delayed notifications.
     BOOL sysLocked = baldurIsSystemScreenLocked();
-    if (sysLocked != _systemScreenLocked) {
-        [self handleSystemScreenLockChanged:sysLocked source:"cg_session_poll"];
-    }
+    [self handleSystemScreenLockChanged:sysLocked source:"cg_session_poll"];
     [_focusController tick];
     [_focusController updateOwnerPID:NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier];
 }
@@ -2722,6 +2749,7 @@ static BOOL baldurRestartMenuEnabled(void) {
 
 - (void)screenTurnedOff {
     oskLog("baldur-osk: screen off by the power key");
+    if (_systemScreenLocked) [self updateLockScreenKeyboard];
     if (!_screenOffActivity) {   // the timers of this background process must not be throttled while nothing is on screen
         _screenOffActivity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
                                                                             reason:@"follow the power key"];
@@ -2912,6 +2940,7 @@ static BOOL baldurRestartMenuEnabled(void) {
 // Lock screen: into the space above it once the windows exist in the window server. Without SkyLight's space the raised level is all
 // there is (enough on the login window, not on the lock screen).
 - (void)raisePanelsAboveLockScreen {
+    if (_nativeKeyboardMode == kBaldurNativeKeyboardHidden) return;
     if (getuid() == 0 || !_systemScreenLocked) return;
     if (_pillPanel) {
         BOOL ok = baldurShowAboveLockScreen(@[ _pillPanel ]);
@@ -2919,9 +2948,9 @@ static BOOL baldurRestartMenuEnabled(void) {
     }
 }
 
-// The touch lock screen covers the desktop and brings its own keys; the native lock screen covers both and needs this keyboard.
+// Suppress both the keyboard and its summon button during a passwordless transition.
 - (BOOL)touchLockOwnsScreen {
-    return _lockScreen.locked && !_systemScreenLocked;
+    return _lockScreen.locked && (!_systemScreenLocked || _nativeKeyboardMode == kBaldurNativeKeyboardHidden);
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -3078,8 +3107,8 @@ static BOOL baldurRestartMenuEnabled(void) {
     _oskSettings.onShowKeyboardTest = ^{
         BaldurOskApp *s = weakSelf;
         if (!s) return;
-        s->_autoShown = NO;
-        [s showKeyboard];
+        if (s->_focusController) [s->_focusController manualShow];
+        else [s showKeyboard];
     };
     _oskSettings.onRequestGrantMicTcc = ^{
         BaldurOskApp *s = weakSelf;
@@ -3208,6 +3237,7 @@ static BOOL baldurRestartMenuEnabled(void) {
         [s refreshFocusPolicy];
         if (s->_pillPanel.isVisible) [s hideKeyboard];
         oskLog("baldur-osk: sleep event=%s", n.name.UTF8String);
+        if (s->_systemScreenLocked) [s updateLockScreenKeyboard];
         // Pre-lock BEFORE sleep when Touch Lock Screen owns wake -> zero desktop flash on wake!
         [s updateTouchLockForEvent:kBaldurDisplaySleep];
     };
@@ -3215,7 +3245,6 @@ static BOOL baldurRestartMenuEnabled(void) {
         BaldurOskApp *s = weakSelf;
         if (!s) return;
         s->_displayAsleep = NO;
-        s->_lastWakeTime = [NSDate timeIntervalSinceReferenceDate];
         if (s->_screenOff) {
             [s pollHardwareButtons];
             if (s->_screenOff && [n.name isEqualToString:NSWorkspaceScreensDidWakeNotification]) {
@@ -3230,7 +3259,6 @@ static BOOL baldurRestartMenuEnabled(void) {
         oskLog("baldur-osk: wake event=%s screenOff=%d", n.name.UTF8String, (int)s->_screenOff);
         if (baldurIsSystemScreenLocked()) {
             [s handleSystemScreenLockChanged:YES source:"wake_locked"];
-            [s showKeyboard];
         } else {
             [s updateTouchLockForEvent:kBaldurDisplayWake];
         }
@@ -3242,9 +3270,8 @@ static BOOL baldurRestartMenuEnabled(void) {
             BaldurOskApp *s2 = weakSelf;
             if (!s2) return;
             [s2->_extKbdMonitor scheduleRescan];
-            if (baldurIsSystemScreenLocked()) {
+            if (!s2->_displayAsleep && !s2->_screenOff && baldurIsSystemScreenLocked()) {
                 [s2 handleSystemScreenLockChanged:YES source:"post_wake_locked"];
-                [s2 showKeyboard];
             }
         });
     };
