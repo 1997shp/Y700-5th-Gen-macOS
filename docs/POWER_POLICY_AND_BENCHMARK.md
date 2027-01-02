@@ -68,7 +68,7 @@
 | **脱离电源**（默认 Quiet） | **120 Hz** | **`Quiet (2)`** | 不额外限频 | 不自动强开系统低电量模式；`displaysleep 3`、`sleep 10`、`lessbright 1` |
 | **手动开启低电量模式** *(系统设置或 Status Trio 开关)* | **120 Hz（保持不变）** | **`Quiet (2)`** | **极限省电封顶 `1.11 / 1.38 GHz`** (`1113600 / 1382400 kHz`) | `lowpowermode=1` 原生后台/App Nap/Metal 调度降级 + `displaysleep 2` + Wi-Fi 保持 `wifi_ps=1 & awdl0 down` |
 
-> 说明：不修改 `baldur-buttons-sleep` 与 `sm8750-wifi-sleepoff`——短按电源键保持纯息屏不杀后台下载/音乐，休眠期间 Wi-Fi 不断电。
+> 电源策略脚本不修改 ESP 启动参数。短按电源键默认只关闭屏幕。进入系统睡眠时，完整镜像默认使用 `sm8750-wifi-sleepoff=2`，关闭无线模块并在唤醒后重新连接，恢复网络需要几秒。打包时可用 `--without wifi-sleepoff` 保留睡眠供电。
 > 实测底层补充说明：在 `v0.2.8` 默认配置下，离电静置亮屏功耗约 **3.95 W**（操作时 ~5 W）、息屏底噪约 **3.14 W**，主要受两项内核硬件策略限制——① Adreno 840 默认未开启 `gpu-ifpc=1` 帧间断电（`BaldurGpuGxOn=1`）；② 内核针对本机 `TB323FU SM8850` 勘误将运行期 `cpuidle` 封顶在 Level 1 `ret`（不建议强开 `baldur-cpuidle-allow-cluster=1`）。因此日常离电限频主要削减操作时的中高电压频率尖峰。
 
 ---

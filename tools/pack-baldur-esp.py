@@ -112,19 +112,22 @@ def main() -> None:
     ap.add_argument("--reset-after", type=int, default=0, help="Auto-reset seconds (0 = continuous)")
     ap.add_argument("--with", dest="with_drivers", action="append", default=[],
                     choices=("torch", "camera", "panel-sleep", "wifi-link", "ufs-suspend", "buttons-sleep", "wifi-sleepoff", "touch-dt2w"),
-                    help="Turn on this opt-in driver or power feature (repeatable; panel-sleep is now enabled by default)")
+                    help="Turn on this opt-in driver or power feature (repeatable; panel-sleep and wifi-sleepoff are on by default)")
     ap.add_argument("--ufs-ahit", type=int, default=5,
                     help="UFS auto-hibernate idle timer in ms (native-ufs-ahit=MS, 1..100000; default 5, 0 = off)")
     ap.add_argument("--without", action="append", default=[],
-                    choices=("sdhc", "sdhc-rw", "gpu-ifpc", "gpu-minbw", "panel-sleep", "dp-rgb10", "dp-audio",
+                    choices=("sdhc", "sdhc-rw", "gpu-ifpc", "gpu-minbw", "wifi-sleepoff", "panel-sleep", "dp-rgb10", "dp-audio",
                              "backlight-auto", "audio-idle-quiesce", "haptics", "ring", "boot-gui", "menu-memory"),
-                    help="Disable a default feature (repeatable). boot-gui restores UniXNU. "
+                    help="Disable a default feature (repeatable). wifi-sleepoff keeps the radio on during sleep. boot-gui restores UniXNU. "
                          "menu-memory omits the TB323FU SDAM2 preference marker.")
     ap.add_argument("--trustcache", type=Path, default=None, help="Override trustcache path")
     ap.add_argument("--project-image", type=Path, default=None, help="Packed APFS project image appended to scratch-disk.img")
     ap.add_argument("--usb-mode", choices=("dual-role", "host", "device"), default="dual-role",
                     help="USB controller policy: dual-role (DWC3 CDC-NCM + AppleUSBXHCI handoff), host (standalone), or device (CDC-NCM only)")
     args = ap.parse_args()
+
+    if "wifi-sleepoff" in args.with_drivers and "wifi-sleepoff" in args.without:
+        ap.error("wifi-sleepoff cannot be both enabled and disabled")
 
     if args.ufs_ahit != 0 and not (1 <= args.ufs_ahit <= 100000):
         raise SystemExit("--ufs-ahit must be 0 (off) or in 1..100000 ms")
@@ -228,7 +231,8 @@ def main() -> None:
 
     with_set = set(args.with_drivers)
     buttons_sleep_val = 1 if "buttons-sleep" in with_set else 0
-    wifi_sleepoff_val = 1 if "wifi-sleepoff" in with_set else 0
+    # Level 8 parks the radio on sleep and restarts it on wake. Mode 1 stops it until reboot.
+    wifi_sleepoff_val = 0 if "wifi-sleepoff" in args.without else 2
     touch_dt2w_val = 1 if "touch-dt2w" in with_set else 0
 
     adt = board.setdefault("adt", {})
