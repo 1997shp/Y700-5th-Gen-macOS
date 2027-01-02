@@ -272,61 +272,41 @@ static int mpBool(id display, SEL sel, int fallback)
     return ((BOOL (*)(id, SEL))objc_msgSend)(display, sel) ? 1 : 0;
 }
 
-static void baldurApplyHiDpiScale(CGDirectDisplayID d)
+// Preserve the active mode, including changes made outside the control center.
+// MonitorPanel may choose a different default when it changes orientation.
+static bool matchesRotatedMode(CGDisplayModeRef mode, CGDisplayModeRef previous, bool transpose)
 {
-    int pct = 200;
-    CFPropertyListRef pref = CFPreferencesCopyAppValue(CFSTR("BaldurScalePercentV2"), CFSTR("org.baldur.osk"));
-    if (pref) {
-        if (CFGetTypeID(pref) == CFNumberGetTypeID()) {
-            int v = 0;
-            if (CFNumberGetValue((CFNumberRef)pref, kCFNumberIntType, &v) && v >= 100 && v <= 250) pct = v;
-        }
-        CFRelease(pref);
-    }
-    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
-    if (!cur) return;
-    const size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
-    const bool landscape = (cw > ch);
-    CGDisplayModeRelease(cur);
+    if (!mode) return false;
+    return CGDisplayModeGetWidth(mode) == (transpose ? CGDisplayModeGetHeight(previous) : CGDisplayModeGetWidth(previous)) &&
+           CGDisplayModeGetHeight(mode) == (transpose ? CGDisplayModeGetWidth(previous) : CGDisplayModeGetHeight(previous)) &&
+           CGDisplayModeGetPixelWidth(mode) == (transpose ? CGDisplayModeGetPixelHeight(previous) : CGDisplayModeGetPixelWidth(previous)) &&
+           CGDisplayModeGetPixelHeight(mode) == (transpose ? CGDisplayModeGetPixelWidth(previous) : CGDisplayModeGetPixelHeight(previous)) &&
+           fabs(CGDisplayModeGetRefreshRate(mode) - CGDisplayModeGetRefreshRate(previous)) < 0.5;
+}
 
-    const double shortTarget = 1904.0 * 100.0 / (double)pct;
-    const double longTarget  = 3040.0 * 100.0 / (double)pct;
-    const double tw = landscape ? longTarget : shortTarget;
-    const double th = landscape ? shortTarget : longTarget;
+static void preserveDisplayMode(CGDirectDisplayID d, CGDisplayModeRef previous, bool transpose)
+{
+    CGDisplayModeRef current = CGDisplayCopyDisplayMode(d);
+    if (!current) return;
+    const bool unchanged = matchesRotatedMode(current, previous, transpose);
+    CGDisplayModeRelease(current);
+    if (unchanged) return;
 
     NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
     CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts);
     if (!modes) return;
-
-    CGDisplayModeRef best = NULL;
-    double bestDiff = 1e9;
-    const bool wantNative1x = (pct <= 105);
-    const CFIndex cnt = CFArrayGetCount(modes);
-    for (CFIndex i = 0; i < cnt; ++i) {
-        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
-        const size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
-        const size_t pw = CGDisplayModeGetPixelWidth(m);
-        if (wantNative1x) {
-            if (pw != w) continue;
-        } else {
-            if (pw < w * 2) continue;
+    for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (!matchesRotatedMode(mode, previous, transpose)) continue;
+        CGDisplayConfigRef cfg = NULL;
+        CGError err = CGBeginDisplayConfiguration(&cfg);
+        if (err == kCGErrorSuccess) {
+            err = CGConfigureDisplayWithDisplayMode(cfg, d, mode, NULL);
+            if (err == kCGErrorSuccess) err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+            else CGCancelDisplayConfiguration(cfg);
         }
-        if ((landscape && w <= h) || (!landscape && h <= w)) continue;
-        const double diff = fabs((double)w - tw) + fabs((double)h - th);
-        if (diff < bestDiff) {
-            bestDiff = diff;
-            best = m;
-        }
-    }
-    if (best && bestDiff < 40.0) {
-        const size_t bw = CGDisplayModeGetWidth(best), bh = CGDisplayModeGetHeight(best);
-        if (bw != cw || bh != ch) {
-            CGDisplayConfigRef cfg = NULL;
-            if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
-                CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL);
-                CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently);
-            }
-        }
+        if (err != kCGErrorSuccess) os_log_error(gLog, "restoring rotated mode failed (%d)", err);
+        break;
     }
     CFRelease(modes);
 }
@@ -355,13 +335,17 @@ static int applyRotation(CGDirectDisplayID d, int degrees, char *why, size_t cap
     if (doFade) {
         CGDisplayFade(fadeTok, 0.09f, kCGDisplayBlendNormal, kCGDisplayBlendSolidColor, 0.0f, 0.0f, 0.0f, true);
     }
+    CGDisplayModeRef previous = before >= 0 && before != degrees ? CGDisplayCopyDisplayMode(d) : NULL;
     ((void (*)(id, SEL, int))objc_msgSend)(display, gMp.set, degrees);
     if (before >= 0 && before != degrees) {
         for (int i = 0; i < 40; ++i) {
             if (degreesShown(d) == degrees) break;
             usleep(15000);
         }
-        baldurApplyHiDpiScale(d);
+        if (previous) {
+            if (degreesShown(d) == degrees) preserveDisplayMode(d, previous, (before - degrees) % 180 != 0);
+            CGDisplayModeRelease(previous);
+        }
         usleep(50000);
     }
     if (doFade) {
