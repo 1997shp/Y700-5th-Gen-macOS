@@ -1448,7 +1448,8 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
     uint32_t _lastPowerShort;
     BOOL _pwrInitDone;
     BOOL _screenOff;                    // baldur-screen-off as last followed
-    NSTimeInterval _sleepCheckAt;       // when to put the tablet to sleep with the screen off; 0 never
+    BaldurScreenOffSleep _screenOffSleep;
+    dispatch_block_t _pendingDisplaySleep;
     NSString *_lastSleepBlocker;
     id<NSObject> _screenOffActivity;
     io_service_t _buttonsSvc;
@@ -2731,42 +2732,56 @@ static BOOL baldurRestartMenuEnabled(void) {
     } else if (!off && pressed) {
         [self wakeDisplayIfAsleep];
     }
-    if (_screenOff && _sleepCheckAt && [NSDate timeIntervalSinceReferenceDate] >= _sleepCheckAt) [self sleepIfIdle];
+    if (_screenOff && baldur_screen_off_sleep_due(&_screenOffSleep, NSProcessInfo.processInfo.systemUptime))
+        [self sleepIfIdle];
 }
 
-- (void)runDisplayTool:(NSString *)path arguments:(NSArray<NSString *> *)arguments {
+- (dispatch_block_t)runDisplayTool:(NSString *)path arguments:(NSArray<NSString *> *)arguments {
     // One queue, in order: the last press wins.
     static dispatch_queue_t queue;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{ queue = dispatch_queue_create("org.baldur.osk.display", DISPATCH_QUEUE_SERIAL); });
-    dispatch_async(queue, ^{
+    dispatch_block_t request = dispatch_block_create(0, ^{
         NSTask *t = [[NSTask alloc] init];
         t.executableURL = [NSURL fileURLWithPath:path];
         t.arguments = arguments;
         if ([t launchAndReturnError:nil]) [t waitUntilExit];
     });
+    dispatch_async(queue, request);
+    return request;
+}
+
+- (void)cancelPendingDisplaySleep {
+    // A previous caffeinate can keep pmset queued past the main-thread check.
+    if (_pendingDisplaySleep) dispatch_block_cancel(_pendingDisplaySleep);
+    _pendingDisplaySleep = nil;
 }
 
 - (void)screenTurnedOff {
+    [self cancelPendingDisplaySleep];
     oskLog("baldur-osk: screen off by the power key");
     if (_systemScreenLocked) [self updateLockScreenKeyboard];
     if (!_screenOffActivity) {   // the timers of this background process must not be throttled while nothing is on screen
         _screenOffActivity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
                                                                             reason:@"follow the power key"];
     }
-    if (kScreenOffSleepSec > 0) _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + kScreenOffSleepSec;
+    baldur_schedule_screen_off_sleep(&_screenOffSleep, NSProcessInfo.processInfo.systemUptime, kScreenOffSleepSec);
+    uint64_t generation = _screenOffSleep.generation;
     BOOL lock = [self updateTouchLockForEvent:kBaldurDisplaySleep] == kBaldurTouchLockArm;
     // The lock window's 0.16 s fade ends before the display sleeps, so the desktop does not show at the next press.
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((lock ? 250 : 0) * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         BaldurOskApp *s = weakSelf;
-        if (s && s->_screenOff) [s runDisplayTool:@"/usr/bin/pmset" arguments:@[ @"displaysleepnow" ]];
+        if (!s || !baldur_display_request_current(&s->_screenOffSleep, generation,
+                                                   s->_screenOff, s->_displayAsleep)) return;
+        s->_pendingDisplaySleep = [s runDisplayTool:@"/usr/bin/pmset" arguments:@[ @"displaysleepnow" ]];
     });
 }
 
 - (void)screenTurnedOn {
     oskLog("baldur-osk: screen on");
-    _sleepCheckAt = 0;
+    [self cancelPendingDisplaySleep];
+    baldur_cancel_screen_off_sleep(&_screenOffSleep);
     _lastSleepBlocker = nil;
     if (_screenOffActivity) {
         [[NSProcessInfo processInfo] endActivity:_screenOffActivity];
@@ -2802,26 +2817,29 @@ static BOOL baldurRestartMenuEnabled(void) {
     NSString *blocker = extPower ? nil : [self systemSleepBlocker];
     const BOOL wasExt = [_lastSleepBlocker isEqualToString:kExtPowerBlocker];
     const BaldurScreenOffSleepAction act = baldur_screen_off_sleep_action(extPower, blocker != nil, wasExt);
+    const double now = NSProcessInfo.processInfo.systemUptime;
     if (act == kBaldurScreenOffDeferExternalPower) {
         if (!wasExt) oskLog("baldur-osk: staying awake with the screen off: external power connected");
         _lastSleepBlocker = kExtPowerBlocker;
-        _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + 30.0;
+        baldur_schedule_screen_off_sleep(&_screenOffSleep, now, 30.0);
         return;
     }
     if (act == kBaldurScreenOffDeferBlocker) {
         if (![blocker isEqualToString:_lastSleepBlocker]) oskLog("baldur-osk: staying awake with the screen off: %s", blocker.UTF8String);
         _lastSleepBlocker = blocker;
-        _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + 30.0;
+        baldur_schedule_screen_off_sleep(&_screenOffSleep, now, 30.0);
         return;
     }
     if (act == kBaldurScreenOffResetIdleTimer) {
         oskLog("baldur-osk: external power removed while screen off -> arming %ds idle sleep timer", (int)kScreenOffSleepSec);
         _lastSleepBlocker = nil;
-        _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + kScreenOffSleepSec;
+        baldur_schedule_screen_off_sleep(&_screenOffSleep, now, kScreenOffSleepSec);
         return;
     }
+    // Retry a refused sleep in five minutes. A successful sleep cancels this
+    // retry in NSWorkspaceWillSleepNotification.
     _lastSleepBlocker = nil;
-    _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + kScreenOffSleepSec;   // again if this one is refused
+    baldur_schedule_screen_off_sleep(&_screenOffSleep, now, kScreenOffSleepSec);
     io_connect_t pm = IOPMFindPowerManagement(MACH_PORT_NULL);
     IOReturn rc = pm ? IOPMSleepSystem(pm) : kIOReturnNotFound;
     if (pm) IOServiceClose(pm);
@@ -3232,6 +3250,15 @@ static BOOL baldurRestartMenuEnabled(void) {
     void (^onSleepEvent)(NSNotification *) = ^(NSNotification *n) {
         BaldurOskApp *s = weakSelf;
         if (!s) return;
+        // The first button poll after resume can precede both the wake
+        // notification and BaldurButtons clearing its screen-off property.
+        if ([n.name isEqualToString:NSWorkspaceWillSleepNotification]) {
+            if (s->_screenOffSleep.checkAt > 0)
+                oskLog("baldur-osk: system will sleep, cancelled screen-off deadline");
+            baldur_cancel_screen_off_sleep(&s->_screenOffSleep);
+            s->_lastSleepBlocker = nil;
+        }
+        [s cancelPendingDisplaySleep];
         s->_displayAsleep = YES;
         juniorCancelVoice();
         [s refreshFocusPolicy];
@@ -3249,7 +3276,9 @@ static BOOL baldurRestartMenuEnabled(void) {
             [s pollHardwareButtons];
             if (s->_screenOff && [n.name isEqualToString:NSWorkspaceScreensDidWakeNotification]) {
                 s->_screenOff = NO;
-                s->_sleepCheckAt = 0;
+                [s cancelPendingDisplaySleep];
+                baldur_cancel_screen_off_sleep(&s->_screenOffSleep);
+                s->_lastSleepBlocker = nil;
                 if (s->_screenOffActivity) {
                     [[NSProcessInfo processInfo] endActivity:s->_screenOffActivity];
                     s->_screenOffActivity = nil;
