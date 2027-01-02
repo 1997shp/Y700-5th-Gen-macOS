@@ -9,7 +9,24 @@ struct StoreLayout {
   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
   uint8_t macosGuid[16];                  // UniquePartitionGUID, as stored (BaldurUnitSeed.h)
+  PartitionRange diagnostic;             // optional write window on macos_nvram
 };
+
+static constexpr uint32_t kBaldurDiagBlocks = 64U;   // 256 KiB at start of unused macos_nvram (sda16)
+
+struct StoreGeometry {
+  uint64_t entriesLba;
+  uint32_t headerCrc, entriesCrc, entryCount;
+};
+static StoreGeometry gStoreGeometry;
+static bool gLayoutReady;
+static int gRootOutcome;   // 0 undecided, 1 ready, -1 unavailable
+
+static bool rootRecordFailure ()
+{
+  int undecided = 0;
+  return __atomic_compare_exchange_n (&gRootOutcome, &undecided, -1, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
 
 // UniXNU-piano: allocated in NativeUfs::start (k27 links native kexts into gaps of the kernel collection, where a 128 KiB
 // __bss does not fit).
@@ -48,11 +65,14 @@ static bool rootEntryUsed (const uint8_t *entry)
 // Find the Apple APFS partition named "macos" in LUN 0's primary GPT (4096-byte sectors). Read-only. Fails, with the reason in
 // *why, when the GPT is unusable or there is no such partition (a tablet with the separate system and Data partitions of earlier
 // versions has none: it installs anew).
-static bool findStoreLayout (StoreLayout *layout, const char **why)
+// Keep the read result separate from validation. An unrelated transport
+// fault can arrive while the CPU is checking an already completed read.
+static bool findStoreLayout (StoreLayout *layout, const char **why, IOReturn &readStatus)
 {
   rootStage ("GPT header");
   bzero (layout, sizeof (*layout));
-  if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {
+  readStatus = hostRead4k (0, 1, 1, gScratch);
+  if (readStatus != kIOReturnSuccess) {
     *why = "GPT header read";
     return false;
   }
@@ -87,7 +107,8 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
     return false;
   }
   rootStage ("GPT entries");
-  if (hostRead4k (0, entriesLba, blocks, gScratch) != kIOReturnSuccess) {
+  readStatus = hostRead4k (0, entriesLba, blocks, gScratch);
+  if (readStatus != kIOReturnSuccess) {
     *why = "GPT entries read";
     return false;
   }
@@ -136,4 +157,96 @@ static bool findStoreLayout (StoreLayout *layout, const char **why)
   gRootDiagnostic.first = layout->macos.first;
   gRootDiagnostic.last = layout->macos.last;
   return true;
+}
+
+enum class RootTransport { Ready, Pending, Failed };
+
+// A completed GPT read can race a later fatal status. FinishRecovery sets
+// the final failure under the host lock after changing the IRQ engine state.
+template <class Queue, class Port>
+static RootTransport rootCheckTransport (Queue &queue, Port &port, const StoreLayout *layout, UfsFault &cause)
+{
+  const bool irq = hostInterruptMode ();
+  IOLockLock (gHost.lock);
+  if (irq) port.lockIrq ();
+  const bool irqDown = hostAsyncDown ();
+  const bool usable = hostPowerUsableLocked ();
+  UfsAhit &ahit = hostAhit ();
+  const uint32_t is = usable ? queue.readInterruptStatus () : 0;
+  const bool paInit = usable && hostCaptureUecdl (is, true);
+  const uint32_t hcs = usable ? queue.readHostStatus () : 0;
+  const bool listLost = usable && !ufsTransferListReady (hcs);
+  if (paInit || listLost) {
+    if (listLost) gRootDiagnostic.hcs = hcs;
+    gRootDiagnostic.isSeen |= is;
+    ahit.reject (UfsFault::Link);
+  }
+  const bool pending = usable && (hostAsyncRecovering () || ahit.unsafe () || (is & ahit.fatalMask ()));
+  if (pending && !irq) {
+    // Polling has no worker to close admission after the final read.
+    ahit.pending |= is & ahit.fatalMask ();
+    gRootDiagnostic.isSeen |= is;
+    hostFailLocked ();
+  }
+  if (usable && !pending && layout) {
+    gAllowedData = layout->macos;
+    gAllowedDiag = layout->diagnostic;
+    gStoreGeometry = { layout->gptEntriesLba, layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
+    __atomic_store_n (&gLayoutReady, true, __ATOMIC_RELEASE);
+    __atomic_store_n (&gRootOutcome, 1, __ATOMIC_RELEASE);
+  }
+  cause = (irqDown ? gPower.timerFailed : ahit.timerOnly (is)) ? UfsFault::Timer : UfsFault::None;
+  if (irq) port.unlockIrq ();
+  IOLockUnlock (gHost.lock);
+  return !usable ? RootTransport::Failed : pending ? RootTransport::Pending : RootTransport::Ready;
+}
+
+template <class Queue, class Port>
+static bool rootVerifyTransport (Queue &queue, Port &port, const StoreLayout *layout, UfsFault &cause)
+{
+  RootTransport state = rootCheckTransport (queue, port, layout, cause);
+  if (state == RootTransport::Pending && hostInterruptMode ()) {
+    hostRecoverFault ("controller fault before root publication", ~0U);
+    state = rootCheckTransport (queue, port, layout, cause);
+  }
+  return state == RootTransport::Ready;
+}
+
+template <class Queue, class Port, class Start, class FindPartition, class PreparePower, class Stop, class Publish>
+static bool startRootLayout (Queue &queue, Port &port, Start start, FindPartition findPartition,
+                             PreparePower preparePower, Stop stop, Publish publish)
+{
+  const char *why = "";
+  StoreLayout layout;
+  IOReturn readStatus;
+  if (!findStoreLayout (&layout, &why, readStatus)) {
+    rootDiagnosticFailure (why, hostStartupFault (readStatus != kIOReturnSuccess));
+    IOLog ("NativeUfs: system disk partition: %s\n", why);
+    return false;
+  }
+  const char *unavailable = "transport unavailable before root publication";
+  UfsFault cause;
+  if (!rootVerifyTransport (queue, port, nullptr, cause)) {
+    rootDiagnosticFailure (unavailable, cause);
+    return false;
+  }
+  if (!start ()) {
+    rootDiagnosticFailure ("IOService start failed", UfsFault::None);
+    return false;
+  }
+  // The diagnostic partition lookup can also raise a transport fault.
+  uint32_t lun = 0;
+  uint64_t first = 0, blocks = 0;
+  if (findPartition ("macos_nvram", &lun, &first, &blocks) && lun == 0 && blocks >= kBaldurDiagBlocks)
+    layout.diagnostic = { first, first + kBaldurDiagBlocks - 1 };
+  if (rootVerifyTransport (queue, port, nullptr, cause)) {
+    preparePower ();
+    if (rootVerifyTransport (queue, port, &layout, cause)) {
+      publish (layout);
+      return true;
+    }
+  }
+  stop ();
+  rootDiagnosticFailure (unavailable, cause);
+  return false;
 }

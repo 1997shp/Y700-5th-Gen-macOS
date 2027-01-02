@@ -16,8 +16,11 @@ struct Model {
   std::map<uint16_t, uint32_t> attr, peerAttr;
   std::vector<std::string> log;
   bool hceSticks = false;           // HCE never reads 0
+  bool timerFault = false;
+  unsigned stops = 0;
   unsigned startupFailures = 0;     // DME_LINKSTARTUP refusals before one succeeds
   unsigned nopSilent = 0;           // NOP OUTs that go unanswered
+  uint32_t nopEvent = 0;
   unsigned deviceInitPolls = 2;     // READ FLAG fDeviceInit reads 1 this often
   unsigned unitAttentions = 1;      // TEST UNIT READYs answered CHECK CONDITION
   bool linked = false, queued = false;
@@ -36,6 +39,15 @@ struct Model {
   }
   void delayUs (unsigned) {}
   void sleepMs (unsigned) {}
+  void stopped () { assert (!reg[0x34]); ++stops; }
+  bool timerOnly (uint32_t is, uint32_t) const { return UfsAhit {}.timerOnly (is); }
+  bool independentPowerError (uint32_t hcs) const { return UfsAhit {}.independentPowerError (hcs); }
+  bool beforeStopTimerOnly (uint32_t is, uint32_t hcs, bool priorTimerFault) const
+  {
+    return priorTimerFault && !(is & kUfsFatalStatus) && !independentPowerError (hcs);
+  }
+  bool paInit (uint32_t is) { return UfsAhit {}.captureUecdl (is, [&] { return read32 (kUfsUecdlOffset); }); }
+  bool timerOff () { return !reg[0x18] && !(reg[0x20] & (kIsUhxs | kIsUhes)); }
   bool waitRegister (unsigned o, uint32_t mask, uint32_t value, unsigned) { return (reg[o] & mask) == value; }
   bool uic (uint32_t cmd, uint32_t arg1, uint32_t arg3, uint32_t *value, uint32_t follow, const char **why)
   {
@@ -58,7 +70,13 @@ struct Model {
     return false;
   }
   bool startQueue (const char **) { assert (attr[kAttrPwrMode] == 0x11); queued = true; log.push_back ("queue"); return true; }
-  bool nop (uint32_t timeoutUs) { assert (queued && timeoutUs == kNopTimeoutUs); if (nopSilent) { --nopSilent; return false; } log.push_back ("nop"); return true; }
+  bool nop (uint32_t timeoutUs) {
+    assert (queued && timeoutUs == kNopTimeoutUs);
+    if (nopEvent) { reg[0x20] |= nopEvent; return false; }
+    if (nopSilent) { --nopSilent; return false; }
+    log.push_back ("nop");
+    return true;
+  }
   bool query (uint8_t op, uint8_t idn, uint32_t *v)
   {
     if (op == 0x06 && idn == 1) { log.push_back ("devinit"); return true; }
@@ -74,7 +92,7 @@ struct Model {
     *status = 0;
     return 0;
   }
-  void failed (unsigned, const char *, const char *) { ++failedCalls; }
+  void failed (unsigned, const char *, const char *, uint32_t, uint32_t) { ++failedCalls; }
 };
 
 Model booted ()
@@ -143,7 +161,32 @@ void testAttempts ()
   Model dead = booted ();
   const Snapshot d = take (dead);
   dead.hceSticks = true;
+  dead.reg[0x20] = kIsUhxs;  // evidence from before the failed stop
   assert (!resetAndRestore (dead, d, &step, &why, &stopped, &attempts) && attempts == kHostResets && !stopped);
+  assert (!dead.timerFault && !dead.stops && m.stops == 2);
+  for (uint32_t fatal : { 0U, 0x80U }) {
+    Model timer = booted ();
+    timer.hceSticks = true;
+    timer.reg[0x20] = fatal;
+    assert (!resetAndRestore (timer, d, &step, &why, &stopped, &attempts, true));
+    assert (!stopped && !timer.stops && attempts == kHostResets && timer.failedCalls == kHostResets);
+    assert (timer.timerFault == !fatal);
+  }
+  Model physical = booted ();
+  physical.nopSilent = kNops * kHostResets;
+  assert (!resetAndRestore (physical, d, &step, &why, &stopped, &attempts, true));
+  assert (stopped && physical.stops == kHostResets && attempts == kHostResets && !physical.timerFault);
+  for (uint32_t uh : {kIsUhxs, kIsUhes, kIsUhxs | kIsUhes}) {
+    Model pending = booted ();
+    pending.reg[0x20] = uh;
+    assert (!resetAndRestore (pending, d, &step, &why, &stopped, &attempts));
+    assert (stopped && pending.stops == 1 && attempts == 1 && pending.timerFault);
+    assert (pending.reg[0x20] == uh && !pending.linked && !pending.queued);
+    Model owner = booted ();
+    owner.nopEvent = uh;
+    assert (!resetAndRestore (owner, d, &step, &why, &stopped, &attempts));
+    assert (stopped && attempts == 1 && owner.timerFault && owner.queued && owner.reg[0x20] == uh);
+  }
 }
 
 struct LinkPort {

@@ -45,3 +45,19 @@ static_assert ((kUcdStride & 127) == 0 && (kDataOffset & 4095) == 0 && (kRegionB
                "UCD and data region alignments");
 static_assert (ufsSlotUcdOffset (kRegionSlots - 1) + kUcdStride <= kExtraDataOffset, "slot descriptors overlap data");
 static_assert (ufsSlotUtrdOffset (kRegionSlots - 1) + 32 <= kUcdOffset, "request list overlaps slot 0's descriptor");
+
+// A single-slot host has no reserved recovery slot. Slot 0 may still be in
+// software completion or preparation, so run the reset's no-data commands
+// in region A's padding with their own list. UFSHCI requires 1 KiB list
+// and 128-byte UCD alignment (Linux ufshcd_memory_alloc).
+template <class Slot> static uint64_t ufsRecoveryList (Slot &slot, unsigned count)
+{
+  if (count != 1) return 0;
+  constexpr unsigned list = kSlots * 32, ucd = 2 * list;
+  static_assert (!(list & 1023) && !(ucd & 127) && ucd + kPrdtOffset + 16 <= kUcdOffset, "reset descriptors");
+  const uint64_t base = slot.ucdPhys - kUcdOffset;
+  slot.ucd = slot.utrd + ucd;
+  slot.ucdPhys = base + ucd;
+  slot.utrd += list;
+  return base + list;
+}
