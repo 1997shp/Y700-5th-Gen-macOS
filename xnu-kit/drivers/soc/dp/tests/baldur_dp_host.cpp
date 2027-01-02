@@ -45,6 +45,8 @@ struct MockBaldurHal {
   bool sinkLinkHealthy = true;
   bool smmuEnabled = true;
   bool simulatePartialSplashSmmuFault = false;
+  bool dpPhySelRazWi = false;
+  bool keepPeriphFlushStuck = false;
   bool fsaFailRead = false, fsaFailWrite = false, fsaCorruptReadback = false;
   unsigned fsaWrites = 0, mmioWrites = 0, qmpWrites = 0, smmuWrites = 0;
   unsigned dpCoreAccesses = 0, dpLinkAccesses = 0, dpP0Accesses = 0;
@@ -443,6 +445,7 @@ struct MockBaldurHal {
       return;
     }
     ++mmioWrites;
+    if (off == kMdpTopDpPhyIntfSel && dpPhySelRazWi) return;
     mdss[off] = v;
     if (off == kDma0Rec0 + kRecSrc0Addr) mdss[kDma0Rec0 + kRecCurrentSrc0Addr] = v;
     if (off == kDma1Rec0 + kRecSrc0Addr) mdss[kDma1Rec0 + kRecCurrentSrc0Addr] = v;
@@ -472,7 +475,9 @@ struct MockBaldurHal {
     }
     ++mmioWrites;
     vbif[off] = v;
-    if (off == kVbifXinHaltRequest) vbif[kVbifXinHaltAck] = v;
+    if (off == kVbifXinHaltRequest) {
+      vbif[kVbifXinHaltAck] = (vbif[kVbifXinHaltAck] & 0xffffu) | (v << kVbifXinHaltAckShift);
+    }
   }
 
   std::unordered_map<uint64_t, uint64_t> ptes;
@@ -538,13 +543,20 @@ struct MockBaldurHal {
   {
     delays.push_back(us);
     // Simulate 60 Hz INTF0 frame advancement & CTL1 latch.
+    const auto latchCtl1Flush = [&]() {
+      if (keepPeriphFlushStuck && !(dpLink[kLinkMainlinkCtrl] & kMainlinkFlushSdePeriph)) {
+        mdss[kCtl1 + kCtlFlush] &= (1u << 30);
+      } else {
+        mdss[kCtl1 + kCtlFlush] = 0u;
+      }
+    };
     if (us == 1000u) {
       if (mdss[kIntf0 + kIntfTimingEn] & 1u) mdss[kIntf0 + kIntfFrameCount] += 1u;
-      mdss[kCtl1 + kCtlFlush] = 0u;
+      latchCtl1Flush();
     }
     if (us == 50000u && mdss[kIntf0 + kIntfTimingEn] == 1u) {
       mdss[kIntf0 + kIntfFrameCount] += 3u;
-      mdss[kCtl1 + kCtlFlush] = 0u;
+      latchCtl1Flush();
       mdss[kMdpTopIntrStatus] |= kMdpTopIntrIntf0Vsync;
       if (simulatePartialSplashSmmuFault && (smmu[0x83000u + kSmmuCbSctlr] & kSmmuSctlrM) &&
           mdss[kDma0Rec0 + kRecCurrentSrc0Addr] >= 0xfde20000u) {
@@ -1641,6 +1653,81 @@ void testRgb10EndToEndAndFallback()
   }
 }
 
+void testSm8850Dpu13Stage3HardwareQuirks()
+{
+  // Regression test for v0.3.5 real TB-323FU (SM8850 / DPU 13.0) stage 3 stm=6 s6=0x20 q=1:
+  //   1. MDP_DP_PHY_INTF_SEL (+0x460) is unused / RAZ-WI on SM8850 (BaldurDpSurvey dp_sel=0x0).
+  //   2. DP_MAINLINK_CTRL clears kMainlinkFlushSdePeriph (3<<23), so CTL1_FLUSH bit 30 (PERIPH_FLUSH)
+  //      must not be asserted (or it stays stuck and fails routeAvailable/disableDpu13Scanout).
+  //   3. VBIF_XIN_HALT_CTRL1 (+0x204) reports halt ACKs in [31:16] (sde_hw_get_xin_halt_status >> 16),
+  //      while low [15:0] status bits may be non-zero during active DMA scanout.
+  const sm8750dp::test::Descriptor qhd60{
+      0x56, 0x5e, 0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 48, 32, 0x35, 0, 0, 0, 0, 0, 0, 0x1e};
+  std::vector<uint8_t> edid10 = makeEdid(qhd60);
+  edid10[20] = 0xb5u; // digital DP, 10 bpc
+  unsigned sum = 0;
+  for (size_t i = 0; i < 127; ++i) sum += edid10[i];
+  edid10[127] = uint8_t(0u - sum);
+
+  auto dummyCb = +[](void *, uint32_t, uint32_t) {};
+
+  MockBaldurHal hal;
+  hal.sinkEdid = edid10;
+  hal.dpcdBase = {0x14, 0x1e, 0xc4, 0x81, 0x00, 0x00, 0x01, 0x01};
+  hal.sinkMaxTrainRateKhz = kDpHbr3Khz;
+  hal.sinkMaxTrainLanes = 4;
+  hal.dpPhySelRazWi = true;
+  hal.keepPeriphFlushStuck = true;
+  hal.vbif[kVbifXinHaltAck] = 0x0000003fu; // non-zero low [15:0] bits, zero [31:16] halt ACKs
+
+  BaldurDpEngine<MockBaldurHal> eng(hal);
+  eng.setLevel(EngineLevel::DpuScanout);
+  eng.setTpg(false);
+  eng.setRgb10(true);
+  baldurdp::Registration reg{sizeof(baldurdp::Registration), baldurdp::kContractVersion, 0u,
+                             baldurdp::kReservedWindow, baldurdp::kReservedBase, baldurdp::kReservedBytes,
+                             0xfc800000ull, 0x01620000ull, dummyCb, &eng, 0u, 0u};
+  CHECK(eng.registerDisplay(reg, sizeof(reg), 1u, 1u));
+  eng.survey();
+
+  CHECK(eng.handlePortEvent(makeBaldurPortEvent(0, kMuxDp4, 3, true)) == EngineStatus::Pending);
+
+  PortQueue events{};
+  auto runTx = [&](uint32_t fmt) {
+    baldurdp::BaldurDpModeRequest req{sizeof(req), baldurdp::kContractVersion, reg.ownerId,
+                                      eng.generation(), 0u, 0u, fmt};
+    baldurdp::Transaction ticket{};
+    for (uint32_t op : {baldurdp::kPrepare, baldurdp::kQuiesce, baldurdp::kApply,
+                        baldurdp::kPublish, baldurdp::kCommit}) {
+      req.operation = op;
+      if (!eng.applyModeRequest(req, sizeof(req), ticket, sizeof(ticket), events)) return false;
+    }
+    return true;
+  };
+
+  // Stage 1..5 RGB10 commit must succeed even with RAZ/WI dp_sel=0, stuck-bit-30 model, and dirty VBIF[15:0].
+  CHECK(runTx(baldurdp::kRgb10));
+  CHECK(eng.dpuActive() && !eng.quarantined() && eng.activeFormat() == baldurdp::kRgb10);
+  CHECK(hal.mdss[kMdpTopDpPhyIntfSel] == 0u);
+  CHECK(hal.mdss[kCtl1 + kCtlFlush] == 0u);
+  CHECK(eng.lastStm6Flags() == 0u && eng.lastScanoutFailMask() == 0u);
+
+  // Switch RGB10 -> RGB8 exercises disableDpu13Scanout() + releaseExperimentalXins() (VBIF CTRL1[31:16] ACK!).
+  CHECK(runTx(baldurdp::kRgb8));
+  CHECK(eng.dpuActive() && !eng.quarantined() && eng.activeFormat() == baldurdp::kRgb8);
+
+  // Clean unplug must tear down DPU without quarantine.
+  CHECK(eng.handlePortEvent(makeBaldurPortEvent(0, kMuxNone, 0, false)) == EngineStatus::Idle);
+  CHECK(!eng.dpuActive() && !eng.quarantined());
+
+  // Negative check: a non-zero conflicting MDP_DP_PHY_INTF_SEL (0x42) is still rejected by routeAvailable().
+  hal.mdss[kMdpTopDpPhyIntfSel] = 0x42u;
+  uint32_t routeWhy = 0;
+  ScanoutPlan dummyPlan{};
+  CHECK(!routeAvailable(hal, nullptr, dummyPlan, &routeWhy) && routeWhy == (1u << 10));
+  hal.mdss[kMdpTopDpPhyIntfSel] = 0u;
+}
+
 }  // namespace
 }  // namespace sm8750dp::baldur
 
@@ -1658,6 +1745,7 @@ int main()
   testXiaomiMiMonitorEdidRegression();
   testHighRefreshSingleWidthDualLm();
   testRgb10EndToEndAndFallback();
+  testSm8850Dpu13Stage3HardwareQuirks();
   std::puts("Sm8850 (baldur) DP host tests: passed");
   return 0;
 }

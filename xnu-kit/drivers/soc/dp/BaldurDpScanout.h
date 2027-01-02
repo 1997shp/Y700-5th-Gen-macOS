@@ -65,27 +65,34 @@ struct ScanoutPlan {
   }
 
   template <class Hal>
-  bool latchedAt(Hal &hal, uint32_t expectedIova, uint32_t expectedStride) const
+  bool latchedAt(Hal &hal, uint32_t expectedIova, uint32_t expectedStride, uint32_t *whyOut = nullptr) const
   {
+    uint32_t fail = 0;
     for (unsigned n = 0; n < (dual ? 2u : 1u); ++n) {
       const uint32_t base = n ? kDma1Rec0 : kDma0Rec0;
       const auto &p = pipes[n];
-      if (hal.rdMdss(base + kRecCurrentSrc0Addr) != expectedIova ||
-          hal.rdMdss(base + kRecSrcFormat) != srcFormat || hal.rdMdss(base + kRecUnpackPattern) != unpack ||
-          hal.rdMdss(base + kRecYStride0) != expectedStride ||
-          hal.rdMdss(base + kRecImgSize) != ((fb.fbHeight << 16) | fb.fbWidth) ||
-          hal.rdMdss(base + kRecSrcSize) != p.size() || hal.rdMdss(base + kRecOutSize) != p.size() ||
-          hal.rdMdss(base + kRecSrcXy) != p.srcX || hal.rdMdss(base + kRecOutXy) != p.output() ||
-          hal.rdMdss(base + kRecOpMode) || hal.rdMdss(base + kRecDecimation) ||
-          hal.rdMdss(base + kRecCdpCntl) != (experimental ? 0u : kRecCdpPreload64Enable)) return false;
+      if (hal.rdMdss(base + kRecCurrentSrc0Addr) != expectedIova) fail |= 1u << 0;
+      if (hal.rdMdss(base + kRecSrcFormat) != srcFormat) fail |= 1u << 1;
+      if (hal.rdMdss(base + kRecUnpackPattern) != unpack) fail |= 1u << 2;
+      if (hal.rdMdss(base + kRecYStride0) != expectedStride) fail |= 1u << 3;
+      if (hal.rdMdss(base + kRecImgSize) != ((fb.fbHeight << 16) | fb.fbWidth)) fail |= 1u << 4;
+      if (hal.rdMdss(base + kRecSrcSize) != p.size()) fail |= 1u << 5;
+      if (hal.rdMdss(base + kRecOutSize) != p.size()) fail |= 1u << 6;
+      if (hal.rdMdss(base + kRecSrcXy) != p.srcX) fail |= 1u << 7;
+      if (hal.rdMdss(base + kRecOutXy) != p.output()) fail |= 1u << 8;
+      if (hal.rdMdss(base + kRecOpMode)) fail |= 1u << 9;
+      if (hal.rdMdss(base + kRecDecimation)) fail |= 1u << 10;
+      if (hal.rdMdss(base + kRecCdpCntl) != (experimental ? 0u : kRecCdpPreload64Enable)) fail |= 1u << 11;
     }
-    return hal.rdMdss(kIntf0 + kIntfPanelFormat) == dpPixelFormatInfo(format).panelFormat;
+    if (hal.rdMdss(kIntf0 + kIntfPanelFormat) != dpPixelFormatInfo(format).panelFormat) fail |= 1u << 12;
+    if (whyOut) *whyOut = fail;
+    return fail == 0u;
   }
 
   template <class Hal>
-  bool latched(Hal &hal) const
+  bool latched(Hal &hal, uint32_t *whyOut = nullptr) const
   {
-    return latchedAt(hal, fb.fbIova, fb.fbStride);
+    return latchedAt(hal, fb.fbIova, fb.fbStride, whyOut);
   }
 
   // Retarget active DMA pipe(s) to `iova` / `stride` and trigger a CTL1 DMA-only flush.
@@ -128,9 +135,14 @@ struct ScanoutPlan {
 // CTL1 is dedicated to INTF0 only while the saved route matches. Other CTLs
 // may run the panel concurrently, including its DSI and DSC resources.
 template <class Hal>
-bool routeAvailable(Hal &hal, const ScanoutPlan *owned, const ScanoutPlan &next)
+bool routeAvailable(Hal &hal, const ScanoutPlan *owned, const ScanoutPlan &next, uint32_t *whyOut = nullptr)
 {
-  if (!hal.displayAccessible()) return false;
+  const auto fail = [&](uint32_t bit) {
+    if (whyOut) *whyOut = bit;
+    return false;
+  };
+  if (whyOut) *whyOut = 0;
+  if (!hal.displayAccessible()) return fail(1u << 0);
   const uint32_t dma = next.dmaMask() | (owned ? owned->dmaMask() : 0u);
   const uint32_t layers = dma << 2;
   const uint32_t flush = (dma << 11) | (dma << 8);
@@ -147,31 +159,37 @@ bool routeAvailable(Hal &hal, const ScanoutPlan *owned, const ScanoutPlan &next)
       if (((intfs | master) & 1u) || ((pipes | fetch) & dma) || (lm & layers) ||
           (merge & 2u) || (pending & flush) ||
           ((pending & (1u << 23)) && (hal.rdMdss(ctl + kCtlMerge3dFlush) & 2u)) ||
-          ((pending & (1u << 31)) && (hal.rdMdss(ctl + kCtlIntfFlush) & 1u))) return false;
+          ((pending & (1u << 31)) && (hal.rdMdss(ctl + kCtlIntfFlush) & 1u))) return fail(1u << 1);
       continue;
     }
     const uint32_t ourDma = owned ? owned->dmaMask() : 0u;
-    if (pending || intfs != unsigned(owned != nullptr) || master != intfs || pipes != ourDma || fetch != ourDma ||
-        lm != (ourDma << 2) || merge != (owned && owned->dual ? 2u : 0u) || hal.rdMdss(ctl + kCtlWbActive) ||
-        hal.rdMdss(ctl + kCtlCwbActive) || hal.rdMdss(ctl + kCtlDscActive) || hal.rdMdss(ctl + kCtlCdmActive))
-      return false;
+    if (pending) return fail(1u << 2);
+    if (intfs != unsigned(owned != nullptr) || master != intfs) return fail(1u << 3);
+    if (pipes != ourDma || fetch != ourDma) return fail(1u << 4);
+    if (lm != (ourDma << 2) || merge != (owned && owned->dual ? 2u : 0u)) return fail(1u << 5);
+    if (hal.rdMdss(ctl + kCtlWbActive) || hal.rdMdss(ctl + kCtlCwbActive) ||
+        hal.rdMdss(ctl + kCtlDscActive) || hal.rdMdss(ctl + kCtlCdmActive)) return fail(1u << 6);
   }
   // Both sides of an INTF mux can claim a PP. Never modify a PP still
   // referenced by a different interface, even when its CTL is quiescent.
   for (unsigned n = 1; n < 4; ++n) {
     const uint32_t mux = hal.rdMdss(kIntf0 + n * (kIntf1 - kIntf0) + kIntfMux);
-    if (((1u << (mux & 15u)) | (1u << ((mux >> 16) & 15u))) & layers) return false;
+    if (((1u << (mux & 15u)) | (1u << ((mux >> 16) & 15u))) & layers) return fail(1u << 7);
   }
   const uint32_t mux = hal.rdMdss(kIntf0 + kIntfMux) & kIntfMuxMask;
   if (mux != (owned ? kIntfMuxPp2 : kIntfMuxNone) ||
-      (hal.rdMdss(kIntf0 + kIntfTimingEn) & 1u) != unsigned(owned != nullptr)) return false;
+      (hal.rdMdss(kIntf0 + kIntfTimingEn) & 1u) != unsigned(owned != nullptr)) return fail(1u << 8);
   if (hal.rdMdss(kMerge3d1 + kMerge3dMux) ||
-      hal.rdMdss(kMerge3d1 + kMerge3dMode) != (owned && owned->dual ? kMerge3dModeHRowInt : 0u)) return false;
-  // dpu_hw_top.c: two bits select INTF0's PHY, three select PHY0's INTF.
+      hal.rdMdss(kMerge3d1 + kMerge3dMode) != (owned && owned->dual ? kMerge3dModeHRowInt : 0u)) return fail(1u << 9);
+  // On SM8850 (DPU 13.0 / kaanapali), MDP_DP_PHY_INTF_SEL (+0x460) is unused / RAZ-WI
+  // (dp_sel=0x0; INTF0 is fixed to DP0). Reject only a non-zero conflicting route.
   const uint32_t route = hal.rdMdss(kMdpTopDpPhyIntfSel) & kDp0RouteMask;
-  if (route != kMdpDpPhyIntfSelDp0 && (route || owned)) return false;
+  if (route && route != kMdpDpPhyIntfSelDp0) return fail(1u << 10);
   const uint32_t xins = next.xinMask() | (owned ? owned->xinMask() : 0u);
-  return !((hal.rdVbif(kVbifXinHaltRequest) | hal.rdVbif(kVbifXinHaltAck)) & xins);
+  const uint32_t haltReq = hal.rdVbif(kVbifXinHaltRequest);
+  const uint32_t haltAck = hal.rdVbif(kVbifXinHaltAck) >> kVbifXinHaltAckShift;
+  if ((haltReq | haltAck) & xins) return fail(1u << 11);
+  return true;
 }
 
 // Per-XIN halt is an experimental stop handshake, not proof that a dynamic
@@ -181,11 +199,12 @@ template <class Hal, class Accessible>
 bool haltAndRelease(Hal &hal, bool dual, Accessible accessible)
 {
   constexpr uint32_t bits[] = {1u << kDma0XinId, 1u << kDma1XinId};
+  const auto ackBits = [&]() { return hal.rdVbif(kVbifXinHaltAck) >> kVbifXinHaltAckShift; };
   const auto wait = [&](uint32_t bit, bool set) {
     for (unsigned i = 0; i < 0x4000u; ++i) {
       if (!accessible()) return false;
       if (bool(hal.rdVbif(kVbifXinHaltRequest) & bit) == set &&
-          bool(hal.rdVbif(kVbifXinHaltAck) & bit) == set) return true;
+          bool(ackBits() & bit) == set) return true;
       hal.delayUs(1);
     }
     return false;
@@ -196,7 +215,7 @@ bool haltAndRelease(Hal &hal, bool dual, Accessible accessible)
     const uint32_t bit = bits[owned];
     if (!accessible()) { ok = false; break; }
     const uint32_t request = hal.rdVbif(kVbifXinHaltRequest);
-    if ((request | hal.rdVbif(kVbifXinHaltAck)) & bit) { ok = false; break; }
+    if ((request | ackBits()) & bit) { ok = false; break; }
     hal.wrVbif(kVbifXinHaltRequest, request | bit);
     ++owned;
     if (!wait(bit, true)) { ok = false; break; }

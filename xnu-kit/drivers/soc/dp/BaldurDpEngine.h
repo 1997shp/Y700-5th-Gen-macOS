@@ -325,6 +325,9 @@ class BaldurDpEngine {
   uint8_t lastPhyStage() const { return lastPhyStage_; }
   uint8_t lastStreamStage() const { return lastStreamStage_; }
   uint32_t lastStm6Flags() const { return lastStm6Flags_; }
+  uint32_t lastScanoutFailMask() const { return lastScanoutFailMask_; }
+  uint32_t lastRouteFailMask() const { return lastRouteFailMask_; }
+  uint32_t lastLatchFailMask() const { return lastLatchFailMask_; }
 
   void setManaged(bool enable) { managed_ = enable; }
   void setRgb10(bool enable) { rgb10_ = enable; }
@@ -2255,19 +2258,35 @@ class BaldurDpEngine {
 
   bool activeScanoutValid()
   {
-    const bool latchedOk = directScanActive_
-        ? plan_.latchedAt(*hal_, directIova_, directStride_)
-        : plan_.latched(*hal_);
-    if (!dpuActive_ || !accessible() || !readClockGates().canAccessDpP0() ||
-        !baldur_display_smmu::current(permit_) || mapping_.generation != permit_.generation ||
-        !routeAvailable(*hal_, &plan_, plan_) || !latchedOk ||
-        !(hal_->rdMdss(kIntf0 + kIntfStatus) & 1u) ||
-        !(hal_->rdDpLink(kLinkMainlinkReady) & kMainlinkReadyForVideo)) return false;
-    DpMappingRoutes current{};
-    if (!readDpMappingRoutes(*hal_, current) || !sameDpMappingRoutes(mapping_.routes, current)) return false;
-    for (const auto &entry : current.streams)
-      if (entry.bank.fsr & kSmmuFsrFaults) return false;
-    return true;
+    uint32_t fail = 0, routeFail = 0, latchFail = 0;
+    if (!dpuActive_) fail |= 1u << 0;
+    if (!accessible()) fail |= 1u << 1;
+    if (!readClockGates().canAccessDpP0()) fail |= 1u << 2;
+    if (!baldur_display_smmu::current(permit_)) fail |= 1u << 3;
+    if (mapping_.generation != permit_.generation) fail |= 1u << 4;
+    if (!(fail & ((1u << 0) | (1u << 1)))) {
+      if (!routeAvailable(*hal_, &plan_, plan_, &routeFail)) fail |= 1u << 5;
+      const bool latchedOk = directScanActive_
+          ? plan_.latchedAt(*hal_, directIova_, directStride_, &latchFail)
+          : plan_.latched(*hal_, &latchFail);
+      if (!latchedOk) fail |= 1u << 6;
+      if (!(hal_->rdMdss(kIntf0 + kIntfStatus) & 1u)) fail |= 1u << 7;
+    }
+    if (!readClockGates().canAccessDpLink() ||
+        !(hal_->rdDpLink(kLinkMainlinkReady) & kMainlinkReadyForVideo)) fail |= 1u << 8;
+    if (!fail) {
+      DpMappingRoutes current{};
+      if (!readDpMappingRoutes(*hal_, current)) fail |= 1u << 9;
+      else if (!sameDpMappingRoutes(mapping_.routes, current)) fail |= 1u << 10;
+      else {
+        for (const auto &entry : current.streams)
+          if (entry.bank.fsr & kSmmuFsrFaults) fail |= 1u << 11;
+      }
+    }
+    lastScanoutFailMask_ = fail;
+    lastRouteFailMask_ = routeFail;
+    lastLatchFailMask_ = latchFail;
+    return fail == 0u;
   }
 
   bool soleSplashUser(const DpMappingRoutes &routes) const
@@ -2633,7 +2652,9 @@ class BaldurDpEngine {
 
     // 3. Program DMA SSPP(s) and Layer Mixer(s) (LM2 alone or LM2 + LM3 + MERGE_3D_1).
     if (!programDpu13PipesAndMixers(outW, outH)) return false;
-    const uint32_t flushMask = (1u << 17) | (1u << 30) | (1u << 31) | plan_.flushMask();
+    // DP_MAINLINK_CTRL clears kMainlinkFlushSdePeriph (3 << 23), matching Linux msm_dp_needs_periph_flush()==false
+    // and stock SM8850 sde_encoder_phys_vid_enable; do not assert CTL_FLUSH bit 30 (PERIPH_FLUSH) or it stays stuck.
+    const uint32_t flushMask = (1u << 17) | (1u << 31) | plan_.flushMask();
 
     // 4. Program INTF0 (MDSS +0x18e000, DP video mode timing engine matching dpu_encoder_phys_vid + dpu_hw_intf).
     uint32_t intfW = outW;
@@ -2707,7 +2728,6 @@ class BaldurDpEngine {
     hal_->wrMdss(kCtl1 + kCtlLayerActive, plan_.layerMask());
     if (dualLm) hal_->wrMdss(kCtl1 + kCtlMerge3dFlush, 1u << 1);
     hal_->wrMdss(kCtl1 + kCtlIntfFlush, 1u << kIntfDp);
-    hal_->wrMdss(kCtl1 + kCtlPeriphFlush, 1u << kIntfDp);
     hal_->wrMdss(kCtl1 + kCtlFlush, flushMask);
     hal_->wrMdss(kIntf0 + kIntfTimingEn, 1u);
     hal_->wrMdss(kIntf0 + kIntfTimingAlignCtrl, kIntfTimingAlignVideo);
@@ -2759,8 +2779,7 @@ class BaldurDpEngine {
     hal_->wrMdss(kCtl1 + kCtlIntfActive, 0u);
     hal_->wrMdss(kCtl1 + kCtlIntfMaster, 0u);
     hal_->wrMdss(kCtl1 + kCtlIntfFlush, 1u << kIntfDp);
-    hal_->wrMdss(kCtl1 + kCtlPeriphFlush, 1u << kIntfDp);
-    hal_->wrMdss(kCtl1 + kCtlFlush, (1u << 17) | (1u << 30) | (1u << 31) | (dualLmActive_ ? (1u << 23) : 0u));
+    hal_->wrMdss(kCtl1 + kCtlFlush, (1u << 17) | (1u << 31) | (dualLmActive_ ? (1u << 23) : 0u));
     if (!wait(84, [&] { return !hal_->rdMdss(kCtl1 + kCtlFlush); })) return false;
     xinPending_ = plan_.experimental;
     dualLmActive_ = wideBusActive_ = dpuActive_ = false;
@@ -2842,6 +2861,9 @@ class BaldurDpEngine {
   uint8_t lastPhyStage_ = 0;
   uint8_t lastStreamStage_ = 0;
   uint32_t lastStm6Flags_ = 0;
+  uint32_t lastScanoutFailMask_ = 0;
+  uint32_t lastRouteFailMask_ = 0;
+  uint32_t lastLatchFailMask_ = 0;
 };
 
 }  // namespace sm8750dp::baldur

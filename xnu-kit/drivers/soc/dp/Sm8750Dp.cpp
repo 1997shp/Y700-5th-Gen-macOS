@@ -875,13 +875,15 @@ class Sm8750Dp : public IOService {
     const auto &td = engine.trainDiag();
     if (td.valid || td.d0Attempted || td.auxErrors) {
       snprintf(buf, sizeof(buf),
-               "gen=%u idx=%u hp=%u edid=%u phy=%u stm=%u s6=0x%x q=%u caps=0x%02x/%ukHz/x%u enh=%u eq=%u ds=%u dual_lm=%u wide=%u "
+               "gen=%u idx=%u hp=%u edid=%u phy=%u stm=%u s6=0x%x asv=0x%x/r:0x%x/l:0x%x q=%u caps=0x%02x/%ukHz/x%u enh=%u eq=%u ds=%u dual_lm=%u wide=%u "
                "d0=%u(0x%02x->0x%02x) tr=att:%u/ret:%u/fb:%u/pat:%u/tps1:%u/cr:%u/eq:%u/sw:%u/pe:%u/r:%u->%u/x%u/aux:%u(%u) "
                "f:%02x%02x%02x%02x%02x%02x l:%02x%02x%02x%02x%02x%02x",
                engine.generation(), engine.activeModeIndex(),
                unsigned(engine.lastHotplugStatus()), unsigned(engine.lastEdidStatus()),
                unsigned(engine.lastPhyStage()), unsigned(engine.lastStreamStage()),
-               engine.lastStm6Flags(), engine.quarantined() ? 1u : 0u,
+               engine.lastStm6Flags(), engine.lastScanoutFailMask(),
+               engine.lastRouteFailMask(), engine.lastLatchFailMask(),
+               engine.quarantined() ? 1u : 0u,
                caps.revision, caps.maxRateKhz, caps.maxLanes,
                caps.enhancedFraming, unsigned(caps.eqPattern), unsigned(caps.downstream),
                engine.dualLmActive(), engine.wideBusActive(),
@@ -1278,9 +1280,12 @@ class Sm8750Dp : public IOService {
         const bool ok = engine.applyModeRequest(*req, reqLen, *ticket, ticketLen, portQueue);
         if (!ok) {
           const auto &sm = engine.directSmmu();
-          IOLog("Sm8750Dp(baldur): setMode rejected op=%u idx=%u fmt=%u gen=%u(cur=%u) why=%s direct=%u(active=%u bank=%u pa=%u idr2=0x%x tcr2=0x%x why=%s)\n",
+          IOLog("Sm8750Dp(baldur): setMode rejected op=%u idx=%u fmt=%u gen=%u(cur=%u) why=%s stm=%u s6=0x%x asv=0x%x/r:0x%x/l:0x%x q=%u direct=%u(active=%u bank=%u pa=%u idr2=0x%x tcr2=0x%x why=%s)\n",
                 req->operation, req->modeIndex, req->format, req->generation, engine.generation(),
                 engine.lastPrepareError() ? engine.lastPrepareError() : "unknown",
+                unsigned(engine.lastStreamStage()), engine.lastStm6Flags(),
+                engine.lastScanoutFailMask(), engine.lastRouteFailMask(), engine.lastLatchFailMask(),
+                engine.quarantined() ? 1u : 0u,
                 directLevel(), sm.active() ? 1u : 0u, sm.bank, sm.paBits, sm.idr2, sm.programmedTcr2,
                 sm.why ? sm.why : "ok");
         }

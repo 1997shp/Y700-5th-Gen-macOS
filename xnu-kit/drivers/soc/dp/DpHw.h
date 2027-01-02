@@ -297,8 +297,9 @@ constexpr uint64_t kVbif = 0x09b16000ULL;
 constexpr uint32_t kVbifBytes = 0x2008;
 constexpr uint32_t kVbifInRdLimConf0 = 0x0b0, kVbifOutAxiAmemtypeConf0 = 0x160,
                    kVbifQosRpRemapBase = 0x550, kVbifQosLvlRemapBase = 0x590;
-// Linux dpu_hw_vbif.c:32–33,130–156. Separate request and acknowledgement bitmaps.
+// Linux dpu_hw_vbif.c / stock SM8850 sde_hw_get_xin_halt_status: request in CTRL0[15:0], ack in CTRL1[31:16].
 constexpr uint32_t kVbifXinHaltRequest = 0x200, kVbifXinHaltAck = 0x204;
+constexpr unsigned kVbifXinHaltAckShift = 16u;
 constexpr uint32_t kVbifDefaultOtRdLimit = 0x28u, kVbifMemtypeNc = 3u;
 constexpr uint32_t kDma0XinId = 1u, kDma1XinId = 5u;
 
