@@ -417,6 +417,19 @@ static void testTouchKeysBoardLayouts(void) {
     assert(globeY - menuH - 8.0 >= 4.0);
 }
 
+static void testScreenOffSleepArbitration(void) {
+    // External power always prevents forced s2idle sleep while screen is off.
+    assert(baldur_screen_off_sleep_action(true, false, false) == kBaldurScreenOffDeferExternalPower);
+    assert(baldur_screen_off_sleep_action(true, true, true) == kBaldurScreenOffDeferExternalPower);
+    // Unplugging while screen is off resets the idle grace timer instead of sleeping immediately.
+    assert(baldur_screen_off_sleep_action(false, false, true) == kBaldurScreenOffResetIdleTimer);
+    // App assertion defers sleep on battery.
+    assert(baldur_screen_off_sleep_action(false, true, false) == kBaldurScreenOffDeferBlocker);
+    assert(baldur_screen_off_sleep_action(false, true, true) == kBaldurScreenOffDeferBlocker);
+    // Unplugged, idle, no blocker -> allowed to enter s2idle.
+    assert(baldur_screen_off_sleep_action(false, false, false) == kBaldurScreenOffSleepNow);
+}
+
 int main(void) {
     testPhysicalKeyboardClassifier();
     testDynamicVolumeKeys();
@@ -428,6 +441,7 @@ int main(void) {
     testScreenLockSyncAndArbitration();
     testTouchLockSurvivesSessionNotifications();
     testTouchKeysBoardLayouts();
+    testScreenOffSleepArbitration();
     printf("baldur_osk_core_test: all checks passed\n");
     return 0;
 }

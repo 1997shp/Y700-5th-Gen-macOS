@@ -824,6 +824,25 @@ static inline BaldurTouchLockAction baldur_touch_lock_action(const BaldurLockArb
     return kBaldurTouchLockArm;
 }
 
+typedef enum {
+    kBaldurScreenOffSleepNow = 0,
+    kBaldurScreenOffDeferExternalPower,
+    kBaldurScreenOffDeferBlocker,
+    kBaldurScreenOffResetIdleTimer,
+} BaldurScreenOffSleepAction;
+
+// Screen-off auto-sleep arbitration: never force IOPMSleepSystem while external AC power is
+// connected (honoring pmset -c sleep 0 and preventing s2idle from stalling overnight charging).
+// When unplugged while the screen is still dark, grant a fresh idle grace period before sleeping.
+static inline BaldurScreenOffSleepAction baldur_screen_off_sleep_action(bool externalPower,
+                                                                        bool hasSystemBlocker,
+                                                                        bool wasDeferredByExternalPower) {
+    if (externalPower) return kBaldurScreenOffDeferExternalPower;
+    if (hasSystemBlocker) return kBaldurScreenOffDeferBlocker;
+    if (wasDeferredByExternalPower) return kBaldurScreenOffResetIdleTimer;
+    return kBaldurScreenOffSleepNow;
+}
+
 #ifdef __cplusplus
 }
 #endif

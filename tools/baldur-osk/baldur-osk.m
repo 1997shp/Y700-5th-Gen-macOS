@@ -852,6 +852,27 @@ static void baldurReadBypassChargeState(int *outLimitPct, BOOL *outHeld, BOOL *o
     }
 }
 
+static BOOL baldurIsExternalPowerConnected(void) {
+    BOOL ext = NO;
+    baldurReadBypassChargeState(NULL, NULL, &ext);
+    if (ext) return YES;
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("BaldurPower"));
+    if (svc) {
+        CFTypeRef onlineRef = IORegistryEntryCreateCFProperty(svc, CFSTR("ExternalOnline"), kCFAllocatorDefault, 0);
+        if (onlineRef) {
+            if (CFGetTypeID(onlineRef) == CFNumberGetTypeID()) {
+                int32_t v = 0;
+                if (CFNumberGetValue((CFNumberRef)onlineRef, kCFNumberSInt32Type, &v) && v != 0) ext = YES;
+            } else if (CFGetTypeID(onlineRef) == CFBooleanGetTypeID()) {
+                ext = CFBooleanGetValue((CFBooleanRef)onlineRef) ? YES : NO;
+            }
+            CFRelease(onlineRef);
+        }
+        IOObjectRelease(svc);
+    }
+    return ext;
+}
+
 static BOOL baldurApplyBypassChargeLimit(int pct) {
     if (pct != 0 && (pct < 55 || pct > 100)) return NO;
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("BaldurPower"));
@@ -2171,6 +2192,7 @@ static BOOL baldurRestartMenuEnabled(void) {
 - (void)screenTurnedOn {
     oskLog("baldur-osk: screen on");
     _sleepCheckAt = 0;
+    _lastSleepBlocker = nil;
     if (_screenOffActivity) {
         [[NSProcessInfo processInfo] endActivity:_screenOffActivity];
         _screenOffActivity = nil;
@@ -2200,11 +2222,27 @@ static BOOL baldurRestartMenuEnabled(void) {
 }
 
 - (void)sleepIfIdle {
-    NSString *blocker = [self systemSleepBlocker];
-    if (blocker) {
+    static NSString *const kExtPowerBlocker = @"external-power";
+    const BOOL extPower = baldurIsExternalPowerConnected();
+    NSString *blocker = extPower ? nil : [self systemSleepBlocker];
+    const BOOL wasExt = [_lastSleepBlocker isEqualToString:kExtPowerBlocker];
+    const BaldurScreenOffSleepAction act = baldur_screen_off_sleep_action(extPower, blocker != nil, wasExt);
+    if (act == kBaldurScreenOffDeferExternalPower) {
+        if (!wasExt) oskLog("baldur-osk: staying awake with the screen off: external power connected");
+        _lastSleepBlocker = kExtPowerBlocker;
+        _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + 30.0;
+        return;
+    }
+    if (act == kBaldurScreenOffDeferBlocker) {
         if (![blocker isEqualToString:_lastSleepBlocker]) oskLog("baldur-osk: staying awake with the screen off: %s", blocker.UTF8String);
         _lastSleepBlocker = blocker;
         _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + 30.0;
+        return;
+    }
+    if (act == kBaldurScreenOffResetIdleTimer) {
+        oskLog("baldur-osk: external power removed while screen off -> arming %ds idle sleep timer", (int)kScreenOffSleepSec);
+        _lastSleepBlocker = nil;
+        _sleepCheckAt = [NSDate timeIntervalSinceReferenceDate] + kScreenOffSleepSec;
         return;
     }
     _lastSleepBlocker = nil;

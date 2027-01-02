@@ -54,6 +54,7 @@ static bool inputSuspend;
 static bool pdStop;
 static bool shuttingDown;
 static bool shutdownUcsiCleared;
+static bool systemWoke;
 static IONotifier *shutdownNotifier;
 static bool refreshNow;
 static uint64_t asleep;            // s2idle time; the charge model runs on awake time
@@ -668,6 +669,8 @@ static void standardCharge(uint64_t now) {
     sf.online = has(PbmUsbOnline) && b.value[PbmUsbOnline] != 0;
     sf.capacityKnown = has(PbmCapacity) && b.value[PbmCapacity] >= 0 && b.value[PbmCapacity] <= 10000;
     sf.capacity = sf.capacityKnown ? uint32_t(b.value[PbmCapacity]) : 0;
+    sf.full = sf.online && ((has(PbmStatus) && b.value[PbmStatus] == 4) ||
+                            (sf.capacityKnown && sf.capacity >= 10000u && (!has(PbmStatus) || b.value[PbmStatus] != 1)));
     sf.fccKnown = has(PbmChargeLimit) && b.value[PbmChargeLimit] >= 0;
     sf.fccUA = sf.fccKnown ? uint32_t(b.value[PbmChargeLimit]) : 0;
     sf.fccMaxKnown = has(PbmChargeLimitMax) && b.value[PbmChargeLimitMax] > 0;
@@ -680,9 +683,11 @@ static void standardCharge(uint64_t now) {
         if (pagani_bm_set(&b, w.opcode, w.property, w.value, 0x100u + unsigned(w.kind)))
             sc.ack(-1, clock);
     }
+    keepAwake(sc.wantKeepAwake(sf));
     number("ChargeLimitPercent", sf.limit);
     flag("ChargeLimitHeld", sc.held);
     flag("InputSuspended", sc.inputSuspended);
+    flag("ChargingKeepAwake", awake != 0);
     if (sc.lastOpcode) {
         number("StandardLastWriteOpcode", sc.lastOpcode);
         number("StandardLastWriteProperty", sc.lastProperty);
@@ -710,6 +715,9 @@ static IOReturn shutdownCallback(void *, void *, UInt32 messageType, IOService *
     if (messageType == kIOMessageSystemWillPowerOff || messageType == kIOMessageSystemWillRestart) {
         __atomic_store_n(&shuttingDown, true, __ATOMIC_RELEASE);
         __atomic_store_n(&pdStop, true, __ATOMIC_RELEASE);
+        wakeWorker();
+    } else if (messageType == kIOMessageSystemHasPoweredOn) {
+        __atomic_store_n(&systemWoke, true, __ATOMIC_RELEASE);
         wakeWorker();
     }
     return kIOReturnSuccess;
@@ -989,8 +997,9 @@ static void worker(void *, wait_result_t) {
             usbcWake.notify();
             IOLockLock(runtime.lock);
         }
-        bool woke = false;
-        if (!runtime.count && !runtime.wake) {
+        bool woke = __atomic_exchange_n(&systemWoke, false, __ATOMIC_ACQ_REL);
+        uint64_t slept = 0;
+        if (!woke && !runtime.count && !runtime.wake) {
             uint64_t deadline;
             unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
             const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
@@ -1011,29 +1020,35 @@ static void worker(void *, wait_result_t) {
                 IOLockSleepDeadline(runtime.lock, &runtime.wake, deadline, THREAD_UNINT);
             }
             uint64_t wokeAt = uptimeMs();
+            if (__atomic_exchange_n(&systemWoke, false, __ATOMIC_ACQ_REL)) woke = true;
             if (wokeAt > sleepStart + delay + 1500) {
                 woke = true;
-                // mach_absolute_time advances across s2idle retention; shift active
-                // command timestamps by the suspended interval so neither UCSI nor
-                // battery queries falsely time out or quarantine across sleep.
-                uint64_t slept = wokeAt - sleepStart;
+                slept = wokeAt - sleepStart;
+            }
+        }
+        if (woke) {
+            // Shift active command timestamps if mach_absolute_time jumped across sleep,
+            // and always refresh battmgr/UCSI on kIOMessageSystemHasPoweredOn (since
+            // sm8750_pm rewinds mach_absolute_time on s2idle wake).
+            if (slept) {
                 if (session.deadline) session.deadline += slept;
                 asleep += slept;
-                session.model.wake();
                 Sm8750ChargeContract &c = session.contract;
                 if (c.sent_ms) c.sent_ms += slept;
                 if (c.command_ms) c.command_ms += slept;
                 if (c.poll_ms) c.poll_ms += slept;
                 if (c.notify_ms) c.notify_ms += slept;
                 if (c.reset_ms) c.reset_ms += slept;
-                if (ready && (!baldurMode || baldurUcsi) && c.quarantined) {
-                    sm8750_contract_link(&c, true);
-                    c.connector = baldurMode ? baldurUcsiConnector : BALDUR_UCSI_CONNECTOR;
-                }
-                session.refresh = 0;
-                session.slowRefresh = 0;
-                session.contractRefresh = 0;
             }
+            session.model.wake();
+            Sm8750ChargeContract &c = session.contract;
+            if (ready && (!baldurMode || baldurUcsi) && c.quarantined) {
+                sm8750_contract_link(&c, true);
+                c.connector = baldurMode ? baldurUcsiConnector : BALDUR_UCSI_CONNECTOR;
+            }
+            session.refresh = 0;
+            session.slowRefresh = 0;
+            session.contractRefresh = 0;
         }
         runtime.wake = false;
         IOLockUnlock(runtime.lock);

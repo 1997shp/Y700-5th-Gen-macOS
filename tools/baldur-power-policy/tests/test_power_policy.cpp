@@ -165,6 +165,12 @@ static void testBatteryProtectionAndHotAcBypass(void) {
   in.skinMc = 52000;
   d = baldurPowerPolicyDecide(&cfg, &in);
   assert(!d.wantInputSuspend);
+
+  // Display-asleep loop still releases thermal input-suspend once cooled or unplugged
+  assert(!baldurPowerShouldReleaseHotInputSuspendOnSleep(&cfg, true, 45000, true));
+  assert(baldurPowerShouldReleaseHotInputSuspendOnSleep(&cfg, true, 44000, true));
+  assert(baldurPowerShouldReleaseHotInputSuspendOnSleep(&cfg, false, 52000, true));
+  assert(!baldurPowerShouldReleaseHotInputSuspendOnSleep(&cfg, true, 40000, false));
 }
 
 int main(void) {

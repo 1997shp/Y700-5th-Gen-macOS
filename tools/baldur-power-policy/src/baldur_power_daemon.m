@@ -299,6 +299,19 @@ static int runDaemon(const char *configPath) {
             loadConfigFile(configPath, &cfg, &lastMtime);
             if (queryDisplayAsleep()) {
                 cpuTicks.valid = false;
+                if (hotInputSuspended) {
+                    const bool extAsleep = queryExternalPower();
+                    const int skinAsleepMc = extAsleep ? querySkinMilliC() : 0;
+                    if (baldurPowerShouldReleaseHotInputSuspendOnSleep(&cfg, extAsleep, skinAsleepMc, hotInputSuspended)) {
+                        if (setBaldurPowerProperty(CFSTR("baldur-input-suspend"), 0)) {
+                            char ts[32];
+                            formatNow(ts, sizeof(ts));
+                            printf("%s hot-ac-input-suspend: 1 -> 0 (display-asleep skin=%dmC)\n",
+                                   ts, skinAsleepMc);
+                            hotInputSuspended = false;
+                        }
+                    }
+                }
                 sleepInterruptibleSec(30);
                 continue;
             }

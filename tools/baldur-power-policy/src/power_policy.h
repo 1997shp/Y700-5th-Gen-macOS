@@ -266,6 +266,21 @@ static inline BaldurPowerDecision baldurPowerPolicyDecide(const BaldurPowerConfi
   return d;
 }
 
+// While the display is asleep, still release an active thermal input-suspend once the
+// device cools below the resume threshold, external power is removed, or the knob is disabled.
+static inline bool baldurPowerShouldReleaseHotInputSuspendOnSleep(const BaldurPowerConfig *cfg,
+                                                                  bool externalPower,
+                                                                  int skinMc,
+                                                                  bool prevHotInputSuspended) {
+  if (!prevHotInputSuspended) return false;
+  if (!cfg || cfg->acHotInputSuspendMc <= 0 || !externalPower) return true;
+  if (skinMc <= 0) return false;
+  const int resumeMc = (cfg->acHotInputResumeMc < cfg->acHotInputSuspendMc)
+                           ? cfg->acHotInputResumeMc
+                           : (cfg->acHotInputSuspendMc - 3000);
+  return skinMc <= resumeMc;
+}
+
 #ifdef __cplusplus
 }
 #endif
