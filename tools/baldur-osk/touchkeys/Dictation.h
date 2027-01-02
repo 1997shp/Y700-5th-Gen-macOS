@@ -197,14 +197,14 @@ static void beginVoice(void){
     NSUInteger ticket=++turn;
     AVAuthorizationStatus auth=[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
     if(auth==AVAuthorizationStatusAuthorized){startAudio();return;}
-    if(auth!=AVAuthorizationStatusNotDetermined){speechSet(JKDenied,@"请在系统设置中允许麦克风");return;}
+    if(auth!=AVAuthorizationStatusNotDetermined){speechSet(JKDenied,@"麦克风未授权，点此设置");return;}
     speechSet(JKPermission,@"等待麦克风授权");
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL allowed){
         dispatch_async(dispatch_get_main_queue(),^{
             if(turn!=ticket)return;
             if(allowed && sameTarget())startAudio();
             else if(allowed)juniorCancelVoice();
-            else speechSet(JKDenied,@"请在系统设置中允许麦克风");
+            else speechSet(JKDenied,@"麦克风未授权，点此设置");
         });
     }];
 }

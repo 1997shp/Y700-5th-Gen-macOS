@@ -42,6 +42,7 @@
 #import "BaldurGlassCommon.h"
 #import "BaldurTrackpadOverlay.h"
 #import "BaldurLockScreen.h"
+#import "BaldurOskSettings.h"
 #import "BaldurControlCenter.h"
 #import "touchkeys/BaldurKeys.h"
 #import "touchkeys/BaldurKeyBoard.h"
@@ -564,6 +565,7 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
 - (BOOL)sendHidMods:(uint8_t)mods key:(uint8_t)usage;
 - (BOOL)autoPopupEnabled;
 - (void)toggleAutoPopupFromKeyboard;
+- (void)ccOpenOskSettings;
 @end
 
 static BaldurOskApp * __weak gBaldurOskApp = nil;
@@ -618,6 +620,13 @@ void baldurPromptInstallVoiceModel(void) {
             [pb clearContents];
             [pb setString:@"/opt/baldur/bin/baldur-voice-model install" forType:NSPasteboardTypeString];
         }
+    });
+}
+
+void baldurOpenOskSettings(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BaldurOskApp *app = gBaldurOskApp;
+        if (app) [app ccOpenOskSettings];
     });
 }
 
@@ -694,6 +703,7 @@ static const NSTimeInterval kScreenOffSleepSec = 300.0;
     BaldurUnlockStore *_unlockStore;
     BaldurLockScreenController *_lockScreen;
     BaldurUnlockSetupController *_unlockSetup;
+    BaldurOskSettingsController *_oskSettings;
     BaldurControlCenterController *_controlCenter;
     BaldurTrackpadOverlayController *_trackpadOverlay;
 
@@ -1568,6 +1578,13 @@ static BOOL baldurRunSysadminctlScreenLockWithPassword(uid_t targetUid,
         [self hideKeyboard];
     }
     [self refreshControlCenter];
+    [_oskSettings refreshState];
+}
+
+- (void)ccOpenOskSettings {
+    if (getuid() == 0 || _lockScreen.locked || _systemScreenLocked) return;
+    [_controlCenter hide];
+    [_oskSettings show];
 }
 
 - (void)ccToggleHideOskOnExternalKbd {
@@ -1575,6 +1592,7 @@ static BOOL baldurRunSysadminctlScreenLockWithPassword(uid_t targetUid,
     [[NSUserDefaults standardUserDefaults] setBool:_hideOskOnExternalKbd forKey:@"BaldurHideOskOnExtKbd"];
     [self applyExternalKeyboardPolicy:NO];
     [self refreshControlCenter];
+    [_oskSettings refreshState];
 }
 
 - (void)ccToggleUnlockEnabled {
@@ -1591,6 +1609,7 @@ static BOOL baldurRunSysadminctlScreenLockWithPassword(uid_t targetUid,
 - (void)ccTriggerLockNow {
     [_controlCenter hide];
     [_unlockSetup close];
+    [_oskSettings close];
     if (_visible) [self hideKeyboard];
     if (_pillPanel.isVisible) {
         _pillGlass.state = NSVisualEffectStateInactive;
@@ -1845,6 +1864,7 @@ static BOOL baldurRestartMenuEnabled(void) {
         if (_trackpadOverlay.visible) [_trackpadOverlay hide];
         [_controlCenter hide];
         [_unlockSetup close];
+        [_oskSettings close];
         // Fresh panels above the native lock screen, and force visible even if an external USB
         // keyboard was attached before sleep (never strand user at an un-typeable password screen!)
         baldurKeysRecreatePanel();
@@ -2291,6 +2311,7 @@ static BOOL baldurRestartMenuEnabled(void) {
     _docked = !baldurKeysFloating() && !baldurKeysNine();
     [self savePrefs];
     [self refreshControlCenter];
+    [_oskSettings refreshState];
 }
 
 // The floating summon pill. The native lock screen gets a fresh one (handleSystemScreenLockChanged):
@@ -2437,6 +2458,43 @@ static BOOL baldurRestartMenuEnabled(void) {
     _unlockSetup.onTestLockRequested = ^{ [weakSelf ccTriggerLockNow]; };
     _unlockSetup.onDisableNativeScreenLockRequested = ^{ [weakSelf promptDisableNativeScreenLock]; };
     [self syncSystemScreenLockPolicy];
+
+    _oskSettings = [[BaldurOskSettingsController alloc] init];
+    _oskSettings.queryAutoPopup = ^BOOL {
+        BaldurOskApp *s = weakSelf;
+        return s ? s->_autoPopupEnabled : YES;
+    };
+    _oskSettings.onSetAutoPopup = ^(BOOL enabled) {
+        BaldurOskApp *s = weakSelf;
+        if (!s || s->_autoPopupEnabled == enabled) return;
+        [s ccToggleAutoPopup];
+    };
+    _oskSettings.queryHideOnExternalKbd = ^BOOL {
+        BaldurOskApp *s = weakSelf;
+        return s ? s->_hideOskOnExternalKbd : YES;
+    };
+    _oskSettings.onSetHideOnExternalKbd = ^(BOOL enabled) {
+        BaldurOskApp *s = weakSelf;
+        if (!s || s->_hideOskOnExternalKbd == enabled) return;
+        [s ccToggleHideOskOnExternalKbd];
+    };
+    _oskSettings.onLayoutOrModeChanged = ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        s->_docked = !baldurKeysFloating() && !baldurKeysNine();
+        [s savePrefs];
+        [s refreshControlCenter];
+    };
+    _oskSettings.onShowKeyboardTest = ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        s->_autoShown = NO;
+        [s showKeyboard];
+    };
+    _oskSettings.onRequestGrantMicTcc = ^{
+        BaldurOskApp *s = weakSelf;
+        if (s) [s requestRootPowerAction:@"grant-mic-tcc"];
+    };
 
     _trackpadOverlay = [[BaldurTrackpadOverlayController alloc] init];
     _trackpadOverlay.onClosed = ^{

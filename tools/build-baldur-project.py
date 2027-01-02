@@ -282,17 +282,53 @@ ensure_baldur_secure_token
 /usr/bin/defaults write /Library/Preferences/com.apple.keyboardtype keyboardtype -dict-add "1-1575-0" -int 40 "4106-14391-0" -int 40 "64009-13652-0" -int 40 2>/dev/null || :
 
 # Grant TCC permissions to baldur-osk (TouchKeys) and baldur-pen-bridge (stylus pressure/tilt/BLE buttons)
-# so virtual keyboard and active stylus work immediately on first boot without TCC prompts.
+# so virtual keyboard, offline voice dictation, and active stylus work immediately without TCC deadlocks.
+grant_baldur_user_mic_tcc() {{
+    [ -x /usr/bin/sqlite3 ] || return 0
+    _u_changed=0
+    for _udb in \
+        "/private/var/containers/Data/ProtectedSystem"/*/Data/Library/Application\ Support/com.apple.TCC/TCC.db \
+        "/Users/{USER}/Library/Application Support/com.apple.TCC/TCC.db"; do
+        [ -f "$_udb" ] && [ ! -L "$_udb" ] || continue
+        _u_owner=$(/usr/bin/stat -f '%u:%g' "$_udb" 2>/dev/null || echo "")
+        _db_mod=0
+        _has_p=$(/usr/bin/sqlite3 "$_udb" "SELECT auth_value FROM access WHERE service='kTCCServiceMicrophone' AND client='/opt/baldur/libexec/baldur-osk' AND client_type=1;" 2>/dev/null || echo "")
+        if [ "$_has_p" != "2" ]; then
+            /usr/bin/sqlite3 "$_udb" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, flags) VALUES ('kTCCServiceMicrophone', '/opt/baldur/libexec/baldur-osk', 1, 2, 4, 1, NULL, 0);" 2>/dev/null && _db_mod=1
+        fi
+        _has_b=$(/usr/bin/sqlite3 "$_udb" "SELECT auth_value FROM access WHERE service='kTCCServiceMicrophone' AND client='org.baldur.osk' AND client_type=0;" 2>/dev/null || echo "")
+        if [ "$_has_b" != "2" ]; then
+            /usr/bin/sqlite3 "$_udb" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, flags) VALUES ('kTCCServiceMicrophone', 'org.baldur.osk', 0, 2, 4, 1, NULL, 0);" 2>/dev/null && _db_mod=1
+        fi
+        if [ "$_db_mod" -eq 1 ]; then
+            if [ -n "$_u_owner" ]; then
+                /usr/sbin/chown "$_u_owner" "$_udb" "${{_udb}}-wal" "${{_udb}}-shm" "${{_udb}}-journal" 2>/dev/null || :
+            fi
+            _u_changed=1
+            say "granted kTCCServiceMicrophone to baldur-osk in $_udb"
+        fi
+    done
+    if [ "$_u_changed" -eq 1 ]; then
+        /usr/bin/killall tccd 2>/dev/null || :
+    fi
+}}
+
 TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
 if [ -f "$TCC_DB" ] && [ -x /usr/bin/sqlite3 ]; then
     TCC_CHANGED=0
     PEN_TCC_CHANGED=0
     for _svc in kTCCServiceAccessibility kTCCServicePostEvent; do
-        HAS_PERM=$(/usr/bin/sqlite3 "$TCC_DB" "SELECT auth_value FROM access WHERE service='$_svc' AND client='/opt/baldur/libexec/baldur-osk';" 2>/dev/null || echo "")
+        HAS_PERM=$(/usr/bin/sqlite3 "$TCC_DB" "SELECT auth_value FROM access WHERE service='$_svc' AND client='/opt/baldur/libexec/baldur-osk' AND client_type=1;" 2>/dev/null || echo "")
         if [ "$HAS_PERM" != "2" ]; then
-            /usr/bin/sqlite3 "$TCC_DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, flags) VALUES ('$_svc', '/opt/baldur/libexec/baldur-osk', 1, 2, 4, 1, 0);" 2>/dev/null || :
+            /usr/bin/sqlite3 "$TCC_DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, flags) VALUES ('$_svc', '/opt/baldur/libexec/baldur-osk', 1, 2, 4, 1, NULL, 0);" 2>/dev/null || :
             TCC_CHANGED=1
-            say "granted $_svc to baldur-osk"
+            say "granted $_svc (path) to baldur-osk"
+        fi
+        HAS_BID=$(/usr/bin/sqlite3 "$TCC_DB" "SELECT auth_value FROM access WHERE service='$_svc' AND client='org.baldur.osk' AND client_type=0;" 2>/dev/null || echo "")
+        if [ "$HAS_BID" != "2" ]; then
+            /usr/bin/sqlite3 "$TCC_DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq, flags) VALUES ('$_svc', 'org.baldur.osk', 0, 2, 4, 1, NULL, 0);" 2>/dev/null || :
+            TCC_CHANGED=1
+            say "granted $_svc (bundle) to org.baldur.osk"
         fi
     done
     if [ -x /opt/baldur/libexec/baldur-pen-bridge ]; then
@@ -311,6 +347,7 @@ if [ -f "$TCC_DB" ] && [ -x /usr/bin/sqlite3 ]; then
         [ "$PEN_TCC_CHANGED" -eq 1 ] && /bin/launchctl kickstart -k system/org.baldur.pen-bridge 2>/dev/null || :
     fi
 fi
+grant_baldur_user_mic_tcc
 
 # Seed /etc/baldur-pen.conf (never overwrite user customization) and expose baldur-pen CLI
 if [ -f /opt/baldur/etc/baldur-pen.conf ] && [ ! -f /etc/baldur-pen.conf ]; then
@@ -448,6 +485,14 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
             /usr/sbin/ioreg -l -r -c BaldurVkbdCtrlHID -d 2 2>&1 | /usr/bin/grep -v '"Elements" =' | /usr/bin/head -n 35
             echo "--- baldur-osk logs & TCC ---"
             /usr/bin/sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "SELECT service,client,client_type,auth_value FROM access WHERE auth_value=2 OR client LIKE '%baldur%';" 2>&1 || true
+            for _udb in \
+                "/private/var/containers/Data/ProtectedSystem"/*/Data/Library/Application\ Support/com.apple.TCC/TCC.db \
+                "/Users/{USER}/Library/Application Support/com.apple.TCC/TCC.db"; do
+                if [ -f "$_udb" ]; then
+                    echo ">>> user TCC: $_udb"
+                    /usr/bin/sqlite3 "$_udb" "SELECT service,client,client_type,auth_value FROM access WHERE client LIKE '%baldur%';" 2>&1 || true
+                fi
+            done
             for lf in /tmp/baldur-osk*.log; do
                 if [ -f "$lf" ]; then
                     echo ">>> $lf"
@@ -538,6 +583,7 @@ say "done (setupDone=$(/bin/ls -l /private/var/db/.AppleSetupDone 2>&1 | /usr/bi
     }}
     /bin/rm -f /tmp/baldur-power-req /tmp/baldur-reboot-now
     /bin/sleep 20
+    grant_baldur_user_mic_tcc
     dump_diag "t+20s"
     /bin/sleep 25
     dump_diag "t+45s"
@@ -635,6 +681,15 @@ if [ -f /tmp/baldur-power-req ] && [ ! -L /tmp/baldur-power-req ]; then
                     fi
                     ;;
             esac
+            ;;
+        grant-mic-tcc)
+            if [ -x /opt/baldur/bin/baldur-voice-model ]; then
+                if [ ! -L /tmp/baldur-osk-0.log ]; then
+                    /opt/baldur/bin/baldur-voice-model grant-mic >>/tmp/baldur-osk-0.log 2>&1 || :
+                else
+                    /opt/baldur/bin/baldur-voice-model grant-mic >/dev/null 2>&1 || :
+                fi
+            fi
             ;;
     esac
 fi

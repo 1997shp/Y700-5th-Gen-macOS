@@ -69,9 +69,19 @@ PY
 }
 
 run_lint() {
-  echo "=== [lint 1/7] Board contract & UEFI memory map ==="
+  echo "=== [lint 1/7] Board contract, UEFI memory map & baldur-osk Info.plist ==="
   python3 "$ROOT/tools/check-board-contract.py"
   python3 "$ROOT/firmware/baldur/validate_memory_map.py"
+  python3 - "$ROOT/tools/baldur-osk/Info.plist" <<'PY'
+import pathlib, plistlib, sys
+p = pathlib.Path(sys.argv[1])
+info = plistlib.loads(p.read_bytes())
+assert info.get("CFBundleIdentifier") == "org.baldur.osk", f"unexpected CFBundleIdentifier: {info.get('CFBundleIdentifier')!r}"
+assert info.get("CFBundleExecutable") == "baldur-osk", f"unexpected CFBundleExecutable: {info.get('CFBundleExecutable')!r}"
+mic = info.get("NSMicrophoneUsageDescription", "")
+assert isinstance(mic, str) and len(mic.strip()) >= 8, "missing NSMicrophoneUsageDescription"
+print("PASS: baldur-osk Info.plist valid (org.baldur.osk + NSMicrophoneUsageDescription).")
+PY
 
   echo "=== [lint 2/7] Python syntax (py_compile) & AST unused-import check ==="
   python3 - "$ROOT" <<'PY'

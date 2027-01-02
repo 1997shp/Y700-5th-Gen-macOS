@@ -62,6 +62,7 @@
 - (void)ccToggleKeyboardManual;
 - (void)ccToggleKeyboardDockMode;
 - (void)ccToggleAutoPopup;
+- (void)ccOpenOskSettings;
 - (void)ccToggleHideOskOnExternalKbd;
 - (void)ccToggleUnlockEnabled;
 - (void)ccTriggerLockNow;
@@ -131,6 +132,7 @@ typedef enum {
     kCCActToggleOsk,
     kCCActToggleDock,
     kCCActToggleAutoPopup,
+    kCCActOskSettings,
     kCCActUnlockRow,
     kCCActUnlockLockNow,
     kCCActUnlockSetup,
@@ -428,11 +430,13 @@ typedef struct {
     // 2. Row 2: Virtual Keyboard full-width pill (y=58..104)
     NSRect rOsk = NSMakeRect(pad, y, cw, 46.0);
     [self addCard:rOsk radius:20.0];
-    NSRect rOskAuto = NSMakeRect(NSMaxX(rOsk) - 42.0, y + 9.0, 34.0, 28.0);
-    NSRect rOskDock = NSMakeRect(rOskAuto.origin.x - 39.0, y + 9.0, 34.0, 28.0);
-    [self addZone:rOskAuto action:kCCActToggleAutoPopup param:0];
-    [self addZone:rOskDock action:kCCActToggleDock param:0];
-    [self addZone:rOsk     action:kCCActToggleOsk param:0];
+    NSRect rOskSettings = NSMakeRect(NSMaxX(rOsk) - 34.0, y + 9.0, 26.0, 28.0);
+    NSRect rOskAuto     = NSMakeRect(rOskSettings.origin.x - 36.0, y + 9.0, 32.0, 28.0);
+    NSRect rOskDock     = NSMakeRect(rOskAuto.origin.x - 36.0, y + 9.0, 32.0, 28.0);
+    [self addZone:rOskSettings action:kCCActOskSettings param:0];
+    [self addZone:rOskAuto     action:kCCActToggleAutoPopup param:0];
+    [self addZone:rOskDock     action:kCCActToggleDock param:0];
+    [self addZone:rOsk         action:kCCActToggleOsk param:0];
     y += 46.0 + gap;
 
     // 3. Row 3: Touch Unlock full-width pill (y=110..156)
@@ -696,8 +700,9 @@ typedef struct {
     }
     [oskSub drawAtPoint:NSMakePoint(rOsk.origin.x + 44.0, y + 25.0) withAttributes:sAttr];
 
-    NSRect rOskAuto = NSMakeRect(NSMaxX(rOsk) - 42.0, y + 9.0, 34.0, 28.0);
-    NSRect rOskDock = NSMakeRect(rOskAuto.origin.x - 39.0, y + 9.0, 34.0, 28.0);
+    NSRect rOskSettings = NSMakeRect(NSMaxX(rOsk) - 34.0, y + 9.0, 26.0, 28.0);
+    NSRect rOskAuto     = NSMakeRect(rOskSettings.origin.x - 36.0, y + 9.0, 32.0, 28.0);
+    NSRect rOskDock     = NSMakeRect(rOskAuto.origin.x - 36.0, y + 9.0, 32.0, 28.0);
     for (int i = 0; i < 2; ++i) {
         NSRect mr = (i == 0) ? rOskDock : rOskAuto;
         BOOL on = (i == 0) ? st.oskDocked : st.autoPopupEnabled;
@@ -711,6 +716,13 @@ typedef struct {
                                       mi.size.width, mi.size.height)
                   fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
         }
+    }
+    NSImage *oskChev = baldurSymbolImage(@"chevron.right", 12.0, NSFontWeightSemibold, [NSColor colorWithWhite:1.0 alpha:0.65]);
+    if (oskChev) {
+        [oskChev drawInRect:NSMakeRect(round(NSMidX(rOskSettings) - oskChev.size.width * 0.5),
+                                       round(NSMidY(rOskSettings) - oskChev.size.height * 0.5),
+                                       oskChev.size.width, oskChev.size.height)
+                   fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
     }
     y += 46.0 + gap;
 
@@ -961,6 +973,7 @@ typedef struct {
         case kCCActToggleOsk:       [self.delegate ccToggleKeyboardManual]; break;
         case kCCActToggleDock:      [self.delegate ccToggleKeyboardDockMode]; break;
         case kCCActToggleAutoPopup: [self.delegate ccToggleAutoPopup]; break;
+        case kCCActOskSettings:     [self.delegate ccOpenOskSettings]; break;
         case kCCActUnlockRow:
             if (_state.unlockConfigured) [self.delegate ccToggleUnlockEnabled];
             else [self.delegate ccOpenUnlockSetup];

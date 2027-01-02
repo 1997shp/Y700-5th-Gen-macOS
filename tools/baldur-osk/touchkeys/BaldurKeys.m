@@ -415,12 +415,12 @@ static void drawGrid(void) {
 }
 
 static NSString *say(NSString *english, NSString *chinese) { return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? chinese : english; }
-enum { MenuVoice = 3, MenuAutoPopup, MenuRows, MenuRowHeight = 46 };
+enum { MenuVoice = 3, MenuAutoPopup, MenuSettings, MenuRows, MenuRowHeight = 40 };
 static OskRect menuRect(void) {
     const OskKey *k = keyOf(OskGlobe);
     const OskRect g = k ? k->r : (OskRect){0};
-    const double w = 236, h = MenuRows * MenuRowHeight;
-    return (OskRect){fmin(fmax(g.x, OskMargin), gBoard.width - OskMargin - w), g.y - h - 10, w, h};
+    const double w = 248, h = MenuRows * MenuRowHeight;
+    return (OskRect){fmin(fmax(g.x, OskMargin), gBoard.width - OskMargin - w), fmax(4.0, g.y - h - 8), w, h};
 }
 static int menuRowAt(double x, double y) {
     const OskRect m = menuRect();
@@ -440,20 +440,25 @@ static void drawMenu(void) {
     NSString *const names[MenuRows] = {say(@"Pinyin, 26 keys", @"拼音 26键"), say(@"Pinyin, 9 keys", @"拼音 九宫格"),
         @"English",
         baldurVoiceModelAvailable() ? say(@"Voice input", @"语音输入") : say(@"Voice (Install)", @"语音(下载模型)"),
-        say(@"Auto-show", @"自动弹出")};
+        say(@"Auto-show", @"自动弹出"),
+        say(@"Keyboard Settings…", @"键盘与语音设置…")};
     const int now = !gChinese ? 2 : gNine ? 1 : 0;
     for (int i = 0; i < MenuRows; ++i) {
         const NSRect row = NSMakeRect(m.x, m.y + i * MenuRowHeight, m.w, MenuRowHeight);
-        if (i == gMenuRow) fill(NSInsetRect(row, 5, 5), 11, shade(0xdcdde2, 0x555557));
-        [names[i] drawAtPoint:NSMakePoint(m.x + 44, NSMidY(row) - 12) withAttributes:look(18, ink(), 0)];
+        if (i == gMenuRow) fill(NSInsetRect(row, 5, 4), 10, shade(0xdcdde2, 0x555557));
+        [names[i] drawAtPoint:NSMakePoint(m.x + 44, NSMidY(row) - 11) withAttributes:look(17, ink(), 0)];
         if (i == now) symbol(@"checkmark", 15, ink(), m.x + 24, NSMidY(row));
         if(i==MenuVoice || i==MenuAutoPopup){
             const bool on=i==MenuVoice ? voiceActive() : juniorAutoPopupEnabled();
             fill(NSMakeRect(m.x+14,row.origin.y,m.w-28,1),0,shade(0xdcdde2,0x555557));
-            symbol(i==MenuVoice ? @"mic.fill" : @"keyboard",16,ink(),m.x+24,NSMidY(row));
-            double x=NSMaxX(row)-59,y=NSMidY(row);
-            fill(NSMakeRect(x,y-13,44,26),13,on?NSColor.systemGreenColor:shade(0xb6b6bc,0x666669));
-            fill(NSMakeRect(x+(on?20:2),y-11,22,22),11,NSColor.whiteColor);
+            symbol(i==MenuVoice ? @"mic.fill" : @"keyboard",15,ink(),m.x+24,NSMidY(row));
+            double x=NSMaxX(row)-56,y=NSMidY(row);
+            fill(NSMakeRect(x,y-12,42,24),12,on?NSColor.systemGreenColor:shade(0xb6b6bc,0x666669));
+            fill(NSMakeRect(x+(on?20:2),y-10,20,20),10,NSColor.whiteColor);
+        } else if (i == MenuSettings) {
+            fill(NSMakeRect(m.x+14,row.origin.y,m.w-28,1),0,shade(0xdcdde2,0x555557));
+            symbol(@"gearshape.fill", 15, ink(), m.x + 24, NSMidY(row));
+            symbol(@"chevron.right", 13, faint(), NSMaxX(row) - 22, NSMidY(row));
         }
     }
 }
@@ -1248,6 +1253,7 @@ static void lifted(int f, double x, double y, bool taken) {
             gView.needsDisplay = YES;
             if (row==MenuVoice) juniorToggleVoice();
             else if (row==MenuAutoPopup) juniorToggleAutoPopup();
+            else if (row==MenuSettings) baldurOpenOskSettings();
             else if (row >= 0) language(row < 2, row < 2 ? row == 1 : gNine);
             break;
         }
@@ -1278,7 +1284,7 @@ static void contact(int f, CGPoint p, bool down, bool taken) {
                 if(speech==JKReview)commitVoice();
                 else if(speech==JKDenied){
                     juniorCancelVoice();
-                    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"]];
+                    baldurOpenOskSettings();
                 }else if(!speech || speech==JKFailure){
                     juniorCancelVoice();
                     beginVoice();
@@ -1451,6 +1457,18 @@ void baldurKeysRecreatePanel(void) {
 bool baldurKeysFloating(void) { return gFloating; }
 bool baldurKeysNine(void) { return gNine; }
 bool baldurKeysChinese(void) { return gChinese; }
+bool baldurKeysVoicePrefEnabled(void) { return gVoiceEnabled; }
+
+static void teardownVoiceCapture(void) {
+    disableSpeech();
+    voiceDisconnected(NULL, 0, NULL, NULL);
+    if (voiceManager) {
+        IOHIDManagerUnscheduleFromRunLoop(voiceManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+        IOHIDManagerClose(voiceManager, kIOHIDOptionsTypeNone);
+        CFRelease(voiceManager);
+        voiceManager = NULL;
+    }
+}
 
 static void (*gFingers)(const uint8_t *, long);
 void baldurKeysPrepareLift(void (*fingers)(const uint8_t *, long), void (^typed)(void)) {
@@ -1463,29 +1481,65 @@ static void enableVoiceInput(void){
         IOHIDManagerRegisterDeviceRemovalCallback(voiceManager,voiceDisconnected,NULL);
     warmInput();
 }
+void baldurKeysSetVoicePrefEnabled(bool enabled) {
+    gVoiceEnabled = enabled;
+    [gStore setBool:gVoiceEnabled forKey:@"VoiceInputEnabled"];
+    if (!gVoiceEnabled || !baldurVoiceModelAvailable()) {
+        teardownVoiceCapture();
+    }
+    if (gShown) {
+        refresh();
+        if (voiceActive()) enableVoiceInput();
+    }
+    if (gChanged) gChanged();
+}
+void baldurKeysRefreshVoice(void) {
+    if (!voiceActive()) {
+        teardownVoiceCapture();
+    }
+    if (gShown) {
+        refresh();
+        if (voiceActive()) enableVoiceInput();
+    }
+}
+double baldurKeysScale(double *minOut, double *maxOut) {
+    const int n = sizeNow();
+    if (minOut) *minOut = kSize[n].least;
+    if (maxOut) *maxOut = kSize[n].most;
+    return fmin(fmax(gScale[n], kSize[n].least), kSize[n].most);
+}
+void baldurKeysSetScale(double scale) {
+    const int n = sizeNow();
+    gScale[n] = fmin(fmax(scale, kSize[n].least), kSize[n].most);
+    [gStore setDouble:gScale[n] forKey:kSize[n].kept];
+    placeAtReference(gBoard.block && !gSystem.locked());
+    arrange();
+    if (gWay == InLayer) flushLayer();
+    else gView.needsDisplay = YES;
+    keep();
+    if (gChanged) gChanged();
+}
+void baldurKeysResetGeometry(void) {
+    for (int n = 0; n < Sizes; ++n) {
+        gScale[n] = kSize[n].usual;
+        [gStore setDouble:gScale[n] forKey:kSize[n].kept];
+        if (kSize[n].place) [gStore removeObjectForKey:kSize[n].place];
+    }
+    [gStore removeObjectForKey:@"FloatingPosition"];
+    floatingReference = NSZeroRect;
+    place();
+    arrange();
+    if (gWay == InLayer) flushLayer();
+    else gView.needsDisplay = YES;
+    if (gChanged) gChanged();
+}
 bool juniorVoiceEnabled(void){return voiceActive();}
 void juniorToggleVoice(void){
     if(!baldurVoiceModelAvailable()){
         baldurPromptInstallVoiceModel();
         return;
     }
-    gVoiceEnabled=!gVoiceEnabled;
-    [gStore setBool:gVoiceEnabled forKey:@"VoiceInputEnabled"];
-    if(!gVoiceEnabled){
-        disableSpeech();
-        voiceDisconnected(NULL,0,NULL,NULL);
-        if(voiceManager){
-            IOHIDManagerUnscheduleFromRunLoop(voiceManager,CFRunLoopGetMain(),kCFRunLoopCommonModes);
-            IOHIDManagerClose(voiceManager,kIOHIDOptionsTypeNone);
-            CFRelease(voiceManager);
-            voiceManager=NULL;
-        }
-    }
-    if(gShown){
-        refresh();
-        if(voiceActive())enableVoiceInput();
-    }
-    if(gChanged)gChanged();
+    baldurKeysSetVoicePrefEnabled(!gVoiceEnabled);
 }
 void baldurKeysPrepare(void (^closed)(void), void (^changed)(void)) {
     if (gFingers) {

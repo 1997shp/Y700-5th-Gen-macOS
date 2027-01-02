@@ -410,6 +410,11 @@ static void testTouchKeysBoardLayouts(void) {
     double x = 0, y = 0;
     osk_to_desktop(90, 0.25, 0.75, &x, &y);
     assert(fabs(x - 0.25) < 1e-9 && fabs(y - 0.25) < 1e-9);
+
+    // 4. Long-press 中/英 6-row menu (6 * 40pt = 240pt) fits above row 3 (OskGlobe y = OskBar + 3*OskLine = 254pt)
+    const double globeY = OskBar + 3.0 * OskLine;
+    const double menuH = 6.0 * 40.0;
+    assert(globeY - menuH - 8.0 >= 4.0);
 }
 
 int main(void) {

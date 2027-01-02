@@ -11,10 +11,17 @@ void juniorToggleAutoPopup(void);
 NSString *baldurVoiceModelFolder(void);
 bool baldurVoiceModelAvailable(void);
 void baldurPromptInstallVoiceModel(void);
+void baldurOpenOskSettings(void);
 void baldurKeysRecreatePanel(void);
 bool baldurKeysFloating(void);
 bool baldurKeysNine(void);
 bool baldurKeysChinese(void);
+bool baldurKeysVoicePrefEnabled(void);
+void baldurKeysSetVoicePrefEnabled(bool enabled);
+void baldurKeysRefreshVoice(void);
+double baldurKeysScale(double *minOut, double *maxOut);
+void baldurKeysSetScale(double scale);
+void baldurKeysResetGeometry(void);
 // The tablet's own on-screen keyboard: a panel that is made once and then only shown and hidden (Apple's Accessibility Keyboard is a program
 // that starts anew each time). The touch screen's reports drive it, all ten fingers; clicks count only when no finger is about (a mouse).
 // Main thread only, except baldurKeysShown(). Nothing that is typed or touched is ever logged.

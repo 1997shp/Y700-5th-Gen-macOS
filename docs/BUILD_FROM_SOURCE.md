@@ -137,7 +137,8 @@ clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-
   -framework ApplicationServices -framework IOKit -framework QuartzCore \
   -framework Accelerate -framework AVFoundation -framework CoreML -framework CoreMedia \
   -framework AudioToolbox -framework CoreText \
-  -Wl,-dead_strip -Wl,-adhoc_codesign \
+  -Wl,-sectcreate,__TEXT,__info_plist,/work/y700-5th-macos/tools/baldur-osk/Info.plist \
+  -Wl,-dead_strip \
   -o /work/y700-5th-macos/build/baldur-fw/userland/baldur-osk
 clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-ld=lld \
   -O2 -Wall -Wextra -Werror \
@@ -147,6 +148,10 @@ clang -target arm64-apple-macos15.0 -isysroot /work/inputs/MacOSX26.1.sdk -fuse-
   -Wl,-adhoc_codesign \
   -o /work/y700-5th-macos/build/baldur-fw/userland/baldur-pen-bridge
 '
+build/xnu-sm8850/graphics-tools/rcodesign sign --config-file /dev/null \
+  --binary-identifier org.baldur.osk \
+  --info-plist-file tools/baldur-osk/Info.plist \
+  build/baldur-fw/userland/baldur-osk
 ```
 
 ### 3. 编译 Android 端安全切槽工具（`baldur-set-tries1`）
