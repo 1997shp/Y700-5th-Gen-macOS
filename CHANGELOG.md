@@ -2,29 +2,40 @@
 
 ## [v0.3.7] - 2027-01-02
 
-> `v0.3.7` 修复 **息屏与过夜充电停滞、充电限制写入 `0 uA` 导致充电芯片锁死及 `s2idle` 唤醒状态漏刷新** 问题，同时为 `baldur-osk` **嵌入 `Info.plist`、预授用户级麦克风 TCC 权限并新增 TouchKeys 虚拟键盘设置面板**。全量 53 项宿主机 ASan/UBSan 单元测试、`baldur_standard_charge` 与 `check-repo.sh` 已通过，并已重编更新 12 / 16 / 24 GB 三版本 ESP 镜像。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
+> `v0.3.7` 修复 **息屏与过夜充电停滞、充电限制写入 `0 uA` 导致充电芯片锁死及 `s2idle` 唤醒状态漏刷新** 问题，为 `baldur-osk` **嵌入 `Info.plist`、预授用户级麦克风 TCC 权限并新增 TouchKeys 虚拟键盘设置面板**，同时合入 **7 项 PR（`#88` / `#89` / `#90` / `#96` / `#97` / `#98` / `#99`）**，覆盖 **UFS Auto-Hibern8 异常恢复、OSK 文本焦点事件追踪与锁屏唤醒修复、横竖屏保留 HiDPI 缩放与刷新率、睡眠关闭无线模块并在唤醒后自动重连、以及 Adreno 840 Mesa IR3 计算占用率优化**。全量 53 项宿主机 ASan/UBSan 单元测试、`baldur_standard_charge`、`ufs-reset` 与 `check-repo.sh` 已通过，并已重编更新内核、`sm8750-rotated`、`baldur-osk`、`NMAdrenoMetal.bundle` 及 12 / 16 / 24 GB 三版本 ESP 镜像。日常更新仅需通过 `baldur-arm-once.sh` 更新 `macos_esp`（启动异常重启即自动回退 Android）。
 
 ### 息屏充电与休眠唤醒修复
 - **`BaldurPower` 与 `BaldurStandardCharge`（`xnu-kit/drivers/soc/power/BaldurPower.cpp`、`BaldurStandardCharge.h`、`tests/baldur_standard_charge.cpp`）**：
   - 充电限制保持阶段将 `BATT_CHG_CTRL_LIM` 目标值由 `0 uA` 调整为 `100 mA`（`kHoldFccUA = 100000`），避免 Lenovo TB-323FU（Kaanapali SoCCP）在 `0 uA` 下掉回 5 V 或锁死在「未充电」状态；若固件先前停留在 `FCC = 0 uA`，驱动自动恢复最大充电电流。
   - 接入外接电源且处于充电状态时，驱动持有 CPU 电源唤醒断言（IORegistry 属性 `ChargingKeepAwake`），阻止 `s2idle` 中断过夜充电；电池充满、达到充电上限、开启输入挂起或拔出电源后立即释放。
   - 在 `shutdownCallback` 中监听 `kIOMessageSystemHasPoweredOn`，每次 `s2idle` 唤醒均主动刷新 battmgr / UCSI 状态并解除被隔离的合约，避免因 `sm8750_pm` 回拨 `mach_absolute_time` 而漏检唤醒。
-- **`baldur-osk` 息屏自动休眠仲裁（`tools/baldur-osk/BaldurOskCore.h`、`baldur-osk.m`、`tests/baldur_osk_core_test.c`）**：
-  - 新增 `baldur_screen_off_sleep_action` 仲裁逻辑与 `baldurIsExternalPowerConnected` 检测；接入外接电源时不再强制调用 `IOPMSleepSystem` 进入 `s2idle`。
-  - 息屏期间拔出外接电源时，重置完整的空闲等待时间后再尝试休眠；亮屏时同步清除休眠阻塞标记。
+- **`baldur-osk` 息屏休眠与唤醒修复（`tools/baldur-osk/BaldurOskCore.h`、`baldur-osk.m`、`tests/baldur_osk_core_test.c`，含 PR `#97`）**：
+  - 新增 `baldur_screen_off_sleep_action` 仲裁逻辑与 `baldurIsExternalPowerConnected` 检测；接入外接电源时不再强制调用 `IOPMSleepSystem` 进入 `s2idle`，息屏期间拔出电源后重置完整空闲等待时间再尝试休眠。
+  - 合入 PR `#97`：用单调运行时间与代次计数管理息屏自动休眠截止时间（`BaldurScreenOffSleep`），进入系统休眠前取消未触发的 `displaysleepnow` 与过期休眠定时，修复长时间息屏后按电源键唤醒又立即黑屏的问题。
 - **`baldur-power-policy` 息屏温控恢复（`tools/baldur-power-policy/src/power_policy.h`、`baldur_power_daemon.m`、`tests/test_power_policy.cpp`）**：
   - 息屏轮询循环新增 `baldurPowerShouldReleaseHotInputSuspendOnSleep` 检查；机身温度回落至恢复阈值、拔出外接电源或关闭高温停充阈值时及时解除 `baldur-input-suspend`，避免息屏后充电长期停留在挂起状态。
+- **睡眠关闭无线模块并在唤醒后自动重连（PR `#98`，`tools/pack-baldur-esp.py`、`docs/POWER_POLICY_AND_BENCHMARK.md`）**：
+  - 完整 ESP 镜像默认启用 `sm8750-wifi-sleepoff=2`（系统睡眠时关闭无线模块，唤醒后自动重连，打包时可用 `--without wifi-sleepoff` 关闭）。
 
-### 虚拟键盘设置面板与麦克风 TCC 预授权
-- **TouchKeys 设置面板（`tools/baldur-osk/BaldurOskSettings.h`、`BaldurControlCenter.h`、`baldur-osk.m`、`touchkeys/BaldurKeys.h`、`BaldurKeys.m`）**：
-  - 新增按需加载的 Liquid Glass 虚拟键盘与离线语音设置面板（关闭即销毁），可从下拉控制中心虚拟键盘行右侧按钮或键盘长按菜单打开。
-  - 支持配置布局（26 键 / 九宫格 / English）、悬浮或底部停靠模式、缩放比例、自动弹出、外接键盘自动隐藏、语音开关、SenseVoice 模型安装/卸载状态及麦克风权限授权。
-- **内置 `Info.plist` 与用户级麦克风 TCC 预授权（`tools/baldur-osk/Info.plist`、`baldur-voice-model.sh`、`tools/build-baldur-project.py`、`.github/workflows/build-baldur.yml`、`tools/check-repo.sh`）**：
-  - 编译 `baldur-osk` 时将 `Info.plist`（`CFBundleIdentifier = org.baldur.osk`、`NSMicrophoneUsageDescription`）嵌入 `__TEXT,__info_plist` 并绑定签名，纳入 `check-repo.sh` 静态校验。
-  - `firstboot.sh`、`power-helper.sh` 与 `baldur-voice-model grant-mic` 同步为 `org.baldur.osk` 与二进制路径预授 `kTCCServiceAccessibility`、`kTCCServicePostEvent` 及 macOS 27.3 `ProtectedSystem` 用户级 `kTCCServiceMicrophone` 权限。
+### 虚拟键盘设置面板、焦点追踪与触控锁屏修复（含 PR `#89` / `#96`）
+- **TouchKeys 设置面板与内置 `Info.plist` / 麦克风 TCC 预授权（`tools/baldur-osk/BaldurOskSettings.h`、`BaldurControlCenter.h`、`Info.plist`、`baldur-voice-model.sh`、`tools/build-baldur-project.py`）**：
+  - 新增按需加载的 Liquid Glass 虚拟键盘与离线语音设置面板（关闭即销毁），可从下拉控制中心虚拟键盘行右侧按钮或键盘长按菜单打开，支持配置布局（26 键 / 九宫格 / English）、悬浮或底部停靠、缩放比例、自动弹出、外接键盘自动隐藏、语音开关、SenseVoice 模型状态及麦克风权限授权。
+  - 编译 `baldur-osk` 时将 `Info.plist`（`CFBundleIdentifier = org.baldur.osk`、`NSMicrophoneUsageDescription`）嵌入 `__TEXT,__info_plist` 并绑定签名；`firstboot.sh`、`power-helper.sh` 与 `baldur-voice-model grant-mic` 同步预授 `kTCCServiceAccessibility`、`kTCCServicePostEvent` 及 macOS 27.3 `ProtectedSystem` 用户级 `kTCCServiceMicrophone` 权限。
+- **事件驱动文本焦点追踪与手动关闭记忆（PR `#89`，`BaldurOskAXFocus.h`、`BaldurOskCore.h`、`baldur-osk.m`）**：
+  - 改用事件驱动 AX 焦点监听替代高频轮询，记住用户对当前输入框的手动收起状态，并补齐唤醒 `_screenOff` 同步、悬浮面板焦点回退与终端快速路径。
+- **修复 PIN / 手势触控锁屏唤醒时虚拟键盘短暂弹出（PR `#96`，`BaldurOskCore.h`、`baldur-osk.m`）**：
+  - 新增 `baldur_native_keyboard_mode` 抑制无密码唤醒过渡期间的原生锁屏自动弹键，若系统密码界面持续存在满 1 秒再显示手动呼出按钮。
+
+### 存储、旋屏与 GPU 渲染优化（PR `#88` / `#90` / `#99`）
+- **UFS Auto-Hibern8 异常恢复加固（PR `#90`，`xnu-kit/drivers/soc/ufs/`）**：
+  - 将意外 Auto-Hibern8 事件路由至统一恢复链路，加固瞬态错误、IRQ 锁唤醒与休眠恢复处理，补充完整故障注入与重置宿主机单测。
+- **横竖屏切换保留当前 HiDPI 缩放与刷新率（PR `#99`，`sm8750-rotated.m`）**：
+  - 旋转前记录当前显示模式的逻辑分辨率、像素尺寸与刷新率，旋转后优先匹配对应转置模式，保留用户在系统设置或其他工具中设定的缩放与刷新率。
+- **Adreno 840 Mesa IR3 计算着色器寄存器占用优化（PR `#88`，`patches/nativemetal/mesa/0028-a840-compute-occupancy.patch`、`tools/baldur-power-policy/bench/baldur_gpu_bench.m`）**：
+  - 引入不受限 A8xx 计算着色器双倍 wave 寄存器目标启发式，已重编并 4 KiB 签名 `NMAdrenoMetal.bundle`（`sha256=3210bae2...`，构建标记 `d66d8bd5d885`，0 个残余 `x30` PAC 分支）。
 
 ### 镜像与验证
-- 重编并签名 `kernelcollection.bin` 与 `baldur-osk`，刷新 `baldur.trustcache` 与 Project APFS，重新打包 `12 / 16 / 24 GB` 三版本 `baldur-macos-esp-*.img.gz` 并更新 `SHA256SUMS.txt`。
+- 重编并签名 `kernelcollection.bin`、`sm8750-rotated`、`baldur-osk` 与 `NMAdrenoMetal.bundle`，刷新 `baldur.trustcache`（13 Mach-Os）与 Project APFS，重新打包 `12 / 16 / 24 GB` 三版本 `baldur-macos-esp-*.img.gz` 并更新 `SHA256SUMS.txt`。
 
 ## [v0.3.6] - 2027-01-01
 
